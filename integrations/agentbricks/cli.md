@@ -127,8 +127,10 @@ contacting MLflow. It accepts `--limit` to validate only the first records.
 
 Trace search, get, evaluation, feedback, and expectation commands forward their remaining options to
 the installed MLflow CLI. Run `agentbricks eval traces <command> --help` to see that version's options.
-Pass `--tracking-uri` and, for Unity Catalog-backed reads, `--warehouse <id>` on the `traces` group,
-or set `MLFLOW_TRACING_SQL_WAREHOUSE_ID`.
+Use global `agentbricks --output json` before `eval` for machine-readable output. Options after a
+forwarded MLflow command belong to MLflow; its `--output` choices are `table` and `json`. Pass
+`--tracking-uri` and, for Unity Catalog-backed reads, `--warehouse <id>` on the `traces` group, or set
+`MLFLOW_TRACING_SQL_WAREHOUSE_ID`.
 
 | Command | Description |
 | --- | --- |

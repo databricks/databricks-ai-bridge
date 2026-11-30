@@ -194,7 +194,8 @@ def check_thresholds(
     for spec in specs:
         metric = spec["metric"]
         if metric not in metrics:
-            raise AgentCliError(f"Metric {metric!r} is not present in evaluation results.")
+            checks.append({**spec, "actual": None, "passed": False, "missing": True})
+            continue
         actual = float(metrics[metric])
         if not math.isfinite(actual):
             passed = False

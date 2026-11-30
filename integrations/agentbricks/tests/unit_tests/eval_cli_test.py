@@ -166,6 +166,49 @@ def test_dataset_eval_fails_quality_gate_with_nonzero_exit(tmp_path: pathlib.Pat
     assert json.loads(result.stdout)["passed"] is False
 
 
+def test_missing_threshold_metric_preserves_evaluation_results(tmp_path: pathlib.Path):
+    module_name, data = _project(tmp_path)
+    result_file = tmp_path / "results.csv"
+    result = CliRunner().invoke(
+        eval_cli.evaluation,
+        [
+            "--data",
+            str(data),
+            "--predict",
+            f"{module_name}:predict",
+            "--scorer",
+            f"{module_name}:date_matches",
+            "--source",
+            str(tmp_path),
+            "--experiment",
+            "local-eval-missing-threshold",
+            "--tracking-uri",
+            _tracking_uri(tmp_path),
+            "--results-csv",
+            str(result_file),
+            "--threshold",
+            "misspelled_metric>=0.5",
+        ],
+        obj=_Context(),
+    )
+
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.stdout)
+    assert payload["run_id"]
+    assert payload["metrics"]["date_matches/mean"] == pytest.approx(0.5)
+    assert payload["threshold_checks"] == [
+        {
+            "metric": "misspelled_metric",
+            "operator": ">=",
+            "threshold": 0.5,
+            "actual": None,
+            "passed": False,
+            "missing": True,
+        }
+    ]
+    assert result_file.is_file()
+
+
 def test_invalid_threshold_and_existing_csv_fail_before_predictor(tmp_path: pathlib.Path):
     _, data = _project(tmp_path)
     first = CliRunner().invoke(
