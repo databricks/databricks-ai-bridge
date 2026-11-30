@@ -6,6 +6,9 @@ validation before evaluating records. The predictor or an LLM judge may call a h
 cost. Run model-backed evaluations only when requested and when the tracking destination and expected
 cost are understood.
 
+Start with `agentbricks eval demo` to verify the CLI using bundled deterministic predictor and code
+scorers. It writes to local SQLite under `/tmp` by default and makes no hosted model calls.
+
 ## Dataset evaluation
 
 Run from the agent project's Python environment so its dependencies are available. Each non-empty

@@ -98,12 +98,33 @@ uv run agentbricks eval --data eval.jsonl --predict agent.eval:predict \\
 
 ```text
 agentbricks eval [options]
+agentbricks eval demo [options]
 agentbricks eval validate [options]
 agentbricks eval traces <command> [MLflow options]
 agentbricks eval scorers <command> [MLflow options]
 agentbricks eval datasets <command> [options]
 agentbricks eval compare [options]
 ```
+
+#### `agentbricks eval demo`
+
+Run a built-in deterministic sample evaluation to verify the command without project code or hosted
+models. It uses local SQLite at `/tmp/agentbricks-eval-demo.db` by default, regardless of
+`MLFLOW_TRACKING_URI`; it does not contact a Databricks workspace for the evaluation run.
+
+```sh
+agentbricks eval demo
+```
+
+| Option | Values | Default | Required | Description |
+| --- | --- | --- | --- | --- |
+| `--tracking-uri` | MLflow URI | local SQLite under `/tmp` | no | Override the demo tracking store. |
+| `--experiment` | string | `agentbricks-eval-demo` | no | MLflow experiment name. |
+| `--output` (`-o`) | `text` \| `json` | `text` | no | Output format. |
+
+The bundled predictor and code scorers are deterministic. One delivery-date example intentionally
+scores incorrect to demonstrate metric output. The demo does not deploy an agent or invoke a hosted
+judge.
 
 The dataset evaluation options are:
 

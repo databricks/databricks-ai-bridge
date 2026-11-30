@@ -58,6 +58,24 @@ def test_eval_help_shows_explicit_data_predictor_and_scorer_options():
     assert "--config" not in result.stdout
 
 
+def test_demo_runs_deterministic_sample_with_local_sqlite(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+):
+    tracking_uri = _tracking_uri(tmp_path)
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "databricks://must-not-be-used")
+    monkeypatch.setattr(eval_cli, "_demo_tracking_uri", lambda: tracking_uri)
+
+    result = CliRunner().invoke(eval_cli.evaluation, ["demo"], obj=_Context())
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["record_count"] == 4
+    assert payload["metrics"]["order_status_matches/mean"] == pytest.approx(1.0)
+    assert payload["metrics"]["delivery_date_matches/mean"] == pytest.approx(0.75)
+    assert payload["tracking_uri"] == tracking_uri
+    assert payload["run_id"]
+
+
 def test_dataset_eval_requires_data_predictor_and_scorer():
     result = CliRunner().invoke(eval_cli.evaluation, [], obj=_Context())
 

@@ -206,6 +206,15 @@ local runtime so local behavior matches a deployment.
 
 ## Evaluate before deployment
 
+Try the command without a project or hosted model first:
+
+```sh
+agentbricks eval demo
+```
+
+The demo uses deterministic code and a local SQLite tracking store under `/tmp` by default. Pass
+`--tracking-uri` to use a different store.
+
 Run the project predictor against explicit JSONL data and Python scorers. Each record has `inputs`
 passed to the predictor as keyword arguments and optional `expectations` used by scorers:
 
