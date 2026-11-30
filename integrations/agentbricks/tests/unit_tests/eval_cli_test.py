@@ -383,6 +383,33 @@ def test_genai_dependency_error_is_actionable():
         _ = client.module
 
 
+def test_saved_trace_reads_use_warehouse_from_environment(monkeypatch: pytest.MonkeyPatch):
+    trace = object()
+    calls = []
+
+    class _MLflowClient:
+        def __init__(self, *, tracking_uri: str):
+            calls.append(("client", tracking_uri))
+
+        def get_trace(self, trace_id: str):
+            calls.append(("trace", trace_id))
+            return trace
+
+    module = SimpleNamespace(
+        set_tracking_uri=lambda _uri: None,
+        genai=SimpleNamespace(evaluate=lambda **_kwargs: None),
+        get_experiment=lambda _experiment_id: SimpleNamespace(
+            tags={"mlflow.experiment.databricksTraceDestinationPath": "cat.schema.traces"}
+        ),
+        MlflowClient=_MLflowClient,
+    )
+    monkeypatch.setenv("MLFLOW_TRACING_SQL_WAREHOUSE_ID", "warehouse-123")
+    client = MLflowEvalClient(None, tracking_uri="databricks", mlflow_loader=lambda: module)
+
+    assert client.get_trace("tr-1", experiment_id="experiment-1") is trace
+    assert calls == [("client", "databricks"), ("trace", "tr-1")]
+
+
 def test_threshold_parser_rejects_invalid_specs():
     with pytest.raises(AgentCliError, match="Invalid threshold"):
         parse_thresholds(["accuracy=0.9"])

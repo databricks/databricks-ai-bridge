@@ -100,7 +100,8 @@ class MLflowEvalClient:
             lambda: module.get_experiment(experiment_id),
         )
         trace_client = MLflowTraceClient(self._profile, mlflow_loader=lambda: module)
-        trace_client.require_warehouse_for_uc_read(experiment, self._warehouse_id)
+        warehouse_id = trace_client.resolve_warehouse_id(self._warehouse_id)
+        trace_client.require_warehouse_for_uc_read(experiment, warehouse_id)
 
     def get_trace(self, trace_id: str, *, experiment_id: str) -> Any:
         self._require_experiment_read_access(experiment_id)
