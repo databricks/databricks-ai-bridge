@@ -9,7 +9,6 @@ import os
 import pathlib
 import subprocess
 import sys
-import tempfile
 from typing import Any
 
 import click
@@ -35,50 +34,6 @@ class EvalContext:
     source: pathlib.Path
     tracking_uri: str | None = None
     warehouse_id: str | None = None
-
-
-_DEMO_EXPERIMENT = "agentbricks-eval-demo"
-_DEMO_RECORDS = [
-    {
-        "inputs": {"order_id": "1001"},
-        "expectations": {"status": "shipped", "delivery_date": "2026-12-01"},
-    },
-    {
-        "inputs": {"order_id": "1002"},
-        "expectations": {"status": "processing", "delivery_date": "2026-12-02"},
-    },
-    {
-        "inputs": {"order_id": "1003"},
-        "expectations": {"status": "delivered", "delivery_date": "2026-11-30"},
-    },
-    {
-        "inputs": {"order_id": "1004"},
-        "expectations": {"status": "delayed", "delivery_date": "2026-12-05"},
-    },
-]
-_DEMO_PREDICTIONS = {
-    "1001": {"status": "shipped", "delivery_date": "2026-12-01"},
-    "1002": {"status": "processing", "delivery_date": "2026-12-03"},
-    "1003": {"status": "delivered", "delivery_date": "2026-11-30"},
-    "1004": {"status": "delayed", "delivery_date": "2026-12-05"},
-}
-
-
-def _demo_predict(order_id: str) -> dict[str, str]:
-    return _DEMO_PREDICTIONS[order_id]
-
-
-def _demo_order_status_matches(outputs: dict[str, Any], expectations: dict[str, Any]) -> bool:
-    return outputs.get("status") == expectations.get("status")
-
-
-def _demo_delivery_date_matches(outputs: dict[str, Any], expectations: dict[str, Any]) -> bool:
-    return outputs.get("delivery_date") == expectations.get("delivery_date")
-
-
-def _demo_tracking_uri() -> str:
-    path = pathlib.Path(tempfile.gettempdir()) / "agentbricks-eval-demo.db"
-    return f"sqlite:///{path.as_posix()}"
 
 
 def _context(
@@ -123,7 +78,6 @@ def _render_evaluation(
     trace_ids: list[str] | None = None,
     threshold_checks: list[dict[str, Any]] | None = None,
     results_csv: pathlib.Path | None = None,
-    tracking_uri: str | None = None,
 ) -> bool:
     metrics = _result_metrics(result)
     checks = threshold_checks or []
@@ -142,8 +96,6 @@ def _render_evaluation(
         payload["threshold_checks"] = checks
     if results_csv is not None:
         payload["results_csv"] = str(results_csv)
-    if tracking_uri is not None:
-        payload["tracking_uri"] = tracking_uri
 
     if context.output == "json":
         render.emit_json(payload)
@@ -160,8 +112,6 @@ def _render_evaluation(
         fields["Traces"] = len(trace_ids)
     if results_csv is not None:
         fields["Results CSV"] = results_csv
-    if tracking_uri is not None:
-        fields["Tracking URI"] = tracking_uri
     if passed:
         render.success("Evaluation complete", fields=fields)
     else:
@@ -353,52 +303,6 @@ def evaluation(
         results_csv=results_csv,
     ):
         raise click.exceptions.Exit(1)
-
-
-@evaluation.command("demo")
-@click.option(
-    "--tracking-uri",
-    default=None,
-    help="Override the local SQLite tracking store used by the demo.",
-)
-@click.option(
-    "--experiment",
-    "experiment_name",
-    default=_DEMO_EXPERIMENT,
-    show_default=True,
-    help="MLflow experiment name for demo results.",
-)
-@click.pass_obj
-def demo(context: EvalContext, tracking_uri: str | None, experiment_name: str) -> None:
-    """Run a deterministic, model-free sample evaluation using local SQLite by default."""
-    context = dataclasses.replace(
-        context,
-        tracking_uri=tracking_uri or context.tracking_uri or _demo_tracking_uri(),
-    )
-    client = _client(context)
-    scorer = client.module.genai.scorers.scorer
-    scorers = [
-        scorer(name="order_status_matches")(_demo_order_status_matches),
-        scorer(name="delivery_date_matches")(_demo_delivery_date_matches),
-    ]
-    output_context = (
-        contextlib.redirect_stdout(sys.stderr)
-        if context.output == "json"
-        else contextlib.nullcontext()
-    )
-    with output_context:
-        result, record_count = _service(context).evaluate_records(
-            _DEMO_RECORDS,
-            _demo_predict,
-            scorers,
-            experiment_name=experiment_name,
-        )
-    _render_evaluation(
-        context,
-        result,
-        record_count=record_count,
-        tracking_uri=context.tracking_uri,
-    )
 
 
 @evaluation.command("validate")

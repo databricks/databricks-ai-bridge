@@ -56,7 +56,6 @@ _EXAMPLES: dict[CommandPath, tuple[Example, ...]] = {
         ("agentbricks dev --app-port 8002", "run a second agent alongside it"),
     ),
     ("eval",): (
-        ("agentbricks eval demo", "try a deterministic local evaluation sample"),
         (
             "agentbricks eval --data eval.jsonl --predict agent.eval:predict --scorer agent.eval:matches",
             "evaluate project code against a local dataset",
@@ -66,9 +65,6 @@ _EXAMPLES: dict[CommandPath, tuple[Example, ...]] = {
             "check dataset shape without running the agent",
         ),
         ("agentbricks eval traces --help", "inspect or score saved traces"),
-    ),
-    ("eval", "demo"): (
-        ("agentbricks eval demo", "run the deterministic sample with local SQLite"),
     ),
     ("eval", "validate"): (
         ("agentbricks eval validate --data eval.jsonl", "validate records without MLflow access"),

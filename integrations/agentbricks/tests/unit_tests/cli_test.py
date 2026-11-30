@@ -182,11 +182,9 @@ def test_help_examples_recommend_the_default_happy_path():
         ),
         ("dev",): ("agentbricks dev",),
         ("eval",): (
-            "agentbricks eval demo",
             "agentbricks eval --data eval.jsonl --predict agent.eval:predict --scorer agent.eval:matches",
             "agentbricks eval validate --data eval.jsonl",
         ),
-        ("eval", "demo"): ("agentbricks eval demo",),
         ("memory",): (
             "agentbricks memory stores create --display-name agent-memory",
             "agentbricks memory bind agent-memory",

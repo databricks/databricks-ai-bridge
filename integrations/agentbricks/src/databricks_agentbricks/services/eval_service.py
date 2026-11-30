@@ -35,21 +35,6 @@ class EvalService:
         records = load_eval_records(data_path, limit=limit)
         predict_fn = load_python_reference(predict_ref, self._source)
         scorers = [self._load_scorer(reference) for reference in scorer_refs]
-        return self.evaluate_records(
-            records,
-            predict_fn,
-            scorers,
-            experiment_name=experiment_name,
-        )
-
-    def evaluate_records(
-        self,
-        records: Sequence[dict[str, Any]],
-        predict_fn: Callable[..., Any],
-        scorers: Sequence[Any],
-        *,
-        experiment_name: str | None = None,
-    ) -> tuple[Any, int]:
         self._client.set_experiment(name=experiment_name)
         return self._client.evaluate(records, scorers, predict_fn), len(records)
 
