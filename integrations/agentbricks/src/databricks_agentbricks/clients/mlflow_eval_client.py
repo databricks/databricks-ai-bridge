@@ -1,0 +1,172 @@
+"""MLflow GenAI evaluation and saved-trace operations for the CLI."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable, Sequence
+from typing import Any, Optional
+
+from databricks_agentbricks.clients.mlflow_trace_client import MLflowTraceClient
+from databricks_agentbricks.clients.tracing_client import _mlflow, _workspace_uri
+from databricks_agentbricks.errors import AgentCliError
+
+
+class MLflowEvalClient:
+    """Lazy MLflow adapter for evaluation, trace lookup, and run comparison."""
+
+    def __init__(
+        self,
+        profile: Optional[str],
+        tracking_uri: str | None = None,
+        *,
+        warehouse_id: str | None = None,
+        mlflow_loader: Callable[[], Any] = _mlflow,
+    ) -> None:
+        self._profile = profile
+        self._requested_tracking_uri = tracking_uri
+        self._warehouse_id = warehouse_id
+        self._mlflow_loader = mlflow_loader
+        self._module: Any | None = None
+
+    @property
+    def tracking_uri(self) -> str:
+        return (
+            self._requested_tracking_uri
+            or os.environ.get("MLFLOW_TRACKING_URI")
+            or _workspace_uri(self._profile)
+        )
+
+    @property
+    def module(self) -> Any:
+        if self._module is None:
+            try:
+                mlflow = self._mlflow_loader()
+            except ImportError as error:
+                raise AgentCliError(
+                    "GenAI evaluation requires the full MLflow package.",
+                    hint=(
+                        "Run this command in the agent project's environment with MLflow installed, "
+                        "or install `databricks-agentbricks[eval]`."
+                    ),
+                ) from error
+            try:
+                genai = getattr(mlflow, "genai", None)
+            except ImportError as error:
+                raise AgentCliError(
+                    "GenAI evaluation requires the full MLflow package.",
+                    hint=(
+                        "Run this command in the agent project's environment with MLflow installed, "
+                        "or install `databricks-agentbricks[eval]`."
+                    ),
+                ) from error
+            if genai is None or not callable(getattr(genai, "evaluate", None)):
+                raise AgentCliError(
+                    "This MLflow installation does not provide GenAI evaluation.",
+                    hint=(
+                        "Run eval in the agent project's environment, or install "
+                        "`databricks-agentbricks[eval]`."
+                    ),
+                )
+            mlflow.set_tracking_uri(self.tracking_uri)
+            self._module = mlflow
+        return self._module
+
+    @staticmethod
+    def _mlflow_call(message: str, callback: Callable[[], Any]) -> Any:
+        from mlflow.exceptions import MlflowException
+
+        try:
+            return callback()
+        except MlflowException as error:
+            raise AgentCliError(f"{message}: {error}") from error
+
+    def evaluate(
+        self,
+        data: Any,
+        scorers: Sequence[Any],
+        predict_fn: Callable[..., Any] | None = None,
+    ) -> Any:
+        kwargs: dict[str, Any] = {"data": data, "scorers": list(scorers)}
+        if predict_fn is not None:
+            kwargs["predict_fn"] = predict_fn
+        return self._mlflow_call(
+            "MLflow evaluation failed", lambda: self.module.genai.evaluate(**kwargs)
+        )
+
+    def _require_experiment_read_access(self, experiment_id: str) -> None:
+        module = self.module
+        experiment = self._mlflow_call(
+            f"Could not read MLflow experiment {experiment_id!r}",
+            lambda: module.get_experiment(experiment_id),
+        )
+        trace_client = MLflowTraceClient(self._profile, mlflow_loader=lambda: module)
+        trace_client.require_warehouse_for_uc_read(experiment, self._warehouse_id)
+
+    def get_trace(self, trace_id: str, *, experiment_id: str) -> Any:
+        self._require_experiment_read_access(experiment_id)
+        return self._mlflow_call(
+            f"Could not read MLflow trace {trace_id!r}",
+            lambda: self.module.MlflowClient(tracking_uri=self.tracking_uri).get_trace(trace_id),
+        )
+
+    def search_traces(
+        self,
+        experiment_id: str,
+        *,
+        run_id: str | None = None,
+        max_results: int = 100,
+    ) -> list[Any]:
+        self._require_experiment_read_access(experiment_id)
+        result = self._mlflow_call(
+            f"Could not search traces in MLflow experiment {experiment_id!r}",
+            lambda: self.module.MlflowClient(tracking_uri=self.tracking_uri).search_traces(
+                locations=[experiment_id],
+                run_id=run_id,
+                max_results=max_results,
+                include_spans=True,
+            ),
+        )
+        return list(result)
+
+    def set_experiment(self, *, name: str | None = None, experiment_id: str | None = None) -> None:
+        if name is not None:
+            self._mlflow_call(
+                f"Could not select MLflow experiment {name!r}",
+                lambda: self.module.set_experiment(experiment_name=name),
+            )
+        elif experiment_id is not None:
+            self._mlflow_call(
+                f"Could not select MLflow experiment {experiment_id!r}",
+                lambda: self.module.set_experiment(experiment_id=experiment_id),
+            )
+
+    def get_run_metrics(self, run_id: str) -> dict[str, float]:
+        run = self._mlflow_call(
+            f"Could not read MLflow run {run_id!r}",
+            lambda: self.module.MlflowClient(tracking_uri=self.tracking_uri).get_run(run_id),
+        )
+        return dict(run.data.metrics)
+
+    def create_dataset_from_traces(
+        self, name: str, experiment_id: str, traces: Sequence[Any]
+    ) -> Any:
+        dataset = self._mlflow_call(
+            f"Could not create MLflow evaluation dataset {name!r}",
+            lambda: self.module.genai.datasets.create_dataset(
+                name=name, experiment_id=experiment_id
+            ),
+        )
+        return self._mlflow_call(
+            f"Could not add traces to MLflow evaluation dataset {name!r}",
+            lambda: dataset.merge_records(list(traces)),
+        )
+
+    def subprocess_environment(self) -> dict[str, str]:
+        environment = os.environ.copy()
+        environment["MLFLOW_TRACKING_URI"] = self.tracking_uri
+        environment["MLFLOW_DISABLE_AGENT_HINT"] = "1"
+        if self._profile:
+            environment["DATABRICKS_CONFIG_PROFILE"] = self._profile
+        if self._warehouse_id:
+            environment["MLFLOW_TRACING_SQL_WAREHOUSE_ID"] = self._warehouse_id
+        return environment

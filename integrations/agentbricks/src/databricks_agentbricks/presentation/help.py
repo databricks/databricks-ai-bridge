@@ -17,7 +17,7 @@ CommandPath = tuple[str, ...]
 # `_group.AgentBricksGroup`).
 _COMMAND_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("SETUP", ("login", "logout", "init", "doctor")),
-    ("DEVELOP", ("dev", "tools", "memory", "sessions", "tracing")),
+    ("DEVELOP", ("dev", "tools", "memory", "sessions", "tracing", "eval")),
     ("SHIP", ("deploy", "deployments")),
     ("EXPERIMENTAL", ("experimental",)),
 )
@@ -54,6 +54,60 @@ _EXAMPLES: dict[CommandPath, tuple[Example, ...]] = {
     ("dev",): (
         ("agentbricks dev", "run the agent locally with a chat UI"),
         ("agentbricks dev --app-port 8002", "run a second agent alongside it"),
+    ),
+    ("eval",): (
+        (
+            "agentbricks eval --data eval.jsonl --predict agent.eval:predict --scorer agent.eval:matches",
+            "evaluate project code against a local dataset",
+        ),
+        (
+            "agentbricks eval validate --data eval.jsonl",
+            "check dataset shape without running the agent",
+        ),
+        ("agentbricks eval traces --help", "inspect or score saved traces"),
+    ),
+    ("eval", "validate"): (
+        ("agentbricks eval validate --data eval.jsonl", "validate records without MLflow access"),
+    ),
+    ("eval", "traces"): (
+        (
+            "agentbricks eval traces evaluate-local --experiment-id <id> --run-id <id> --scorer agent.eval:matches",
+            "score saved traces without rerunning the predictor",
+        ),
+    ),
+    ("eval", "traces", "evaluate-local"): (
+        (
+            "agentbricks eval traces evaluate-local --experiment-id <id> --run-id <id> --scorer agent.eval:matches",
+            "score traces from an MLflow run",
+        ),
+    ),
+    ("eval", "scorers"): (
+        ("agentbricks eval scorers list --builtin", "discover built-in MLflow scorers"),
+    ),
+    ("eval", "datasets"): (
+        ("agentbricks eval datasets list --experiment-id <id>", "list evaluation datasets"),
+        (
+            "agentbricks eval datasets create-from-traces --name support --experiment-id <id> --run-id <id>",
+            "create a dataset from saved traces",
+        ),
+    ),
+    ("eval", "datasets", "create-from-traces"): (
+        (
+            "agentbricks eval datasets create-from-traces --name support --experiment-id <id> --run-id <id>",
+            "create a dataset from saved traces",
+        ),
+    ),
+    ("eval", "datasets", "export-traces"): (
+        (
+            "agentbricks eval datasets export-traces --experiment-id <id> --trace-id <id> --output-file eval.jsonl",
+            "export inputs for manual expectation curation",
+        ),
+    ),
+    ("eval", "compare"): (
+        (
+            "agentbricks eval compare --baseline-run-id <id> --candidate-run-id <id> --metric accuracy --direction higher --max-regression 0.05",
+            "compare runs and enforce a regression gate",
+        ),
     ),
     ("memory",): (
         ("agentbricks memory stores create --display-name agent-memory", "create a memory store"),
@@ -663,6 +717,7 @@ _SHORT_HELP: dict[CommandPath, str] = {
     ("sessions",): "Manage an agent's conversation sessions",
     ("tools",): "Discover integrations and manage tool bindings",
     ("tracing",): "Set up and inspect agent tracing",
+    ("eval",): "Evaluate datasets and saved traces",
 }
 
 

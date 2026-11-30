@@ -1,0 +1,65 @@
+# Evaluate agent behavior
+
+`agentbricks eval` runs a project-local predictor against explicit data and scorers. Evaluation does
+not deploy the agent, but it writes an MLflow run. MLflow may invoke the predictor once for input
+validation before evaluating records. The predictor or an LLM judge may call a hosted model and incur
+cost. Run model-backed evaluations only when requested and when the tracking destination and expected
+cost are understood.
+
+## Dataset evaluation
+
+Run from the agent project's Python environment so its dependencies are available. Each non-empty
+JSONL line must contain an `inputs` object and may contain an `expectations` object. The predictor
+receives each input field as a keyword argument:
+
+```json
+{"inputs":{"question":"When does my order arrive?"},"expectations":{"expected_delivery_date":"Friday"}}
+```
+
+Use the project's predictor and deterministic code scorers where possible. The CLI does not create a
+predictor or infer expected answers:
+
+```sh
+uv run agentbricks eval \
+  --data eval.jsonl \
+  --predict agent.eval:predict \
+  --scorer agent.eval:delivery_date_matches \
+  --experiment my-agent-eval
+```
+
+Repeat `--scorer` for additional Python scorers or MLflow built-in scorers. Run
+`agentbricks eval validate --data eval.jsonl` first to check JSONL structure without importing the
+project or contacting MLflow. `--limit` evaluates only the first records. `--threshold
+metric>=value` or `--threshold metric<=value` makes a metric a quality gate. `--results-csv` writes
+per-record output to a new private CSV and never overwrites an existing file.
+
+## Saved traces
+
+Score traces from an MLflow run or selected trace IDs without invoking the predictor again:
+
+```sh
+uv run agentbricks eval traces evaluate-local \
+  --experiment-id <experiment-id> \
+  --run-id <run-id> \
+  --scorer agent.eval:delivery_date_matches
+```
+
+For Unity Catalog-backed experiments, pass `--warehouse <id>` on the `traces` group or set
+`MLFLOW_TRACING_SQL_WAREHOUSE_ID`. MLflow's `traces search`, `get`, `evaluate`, `log-feedback`, and
+`log-expectation` commands are forwarded to the installed MLflow CLI. Use
+`agentbricks eval scorers list --builtin` to discover scorers. A judge scorer may call a hosted model.
+
+## Build and compare datasets
+
+`agentbricks eval datasets export-traces` writes selected trace inputs to a new private JSONL file
+and writes a trace ID manifest beside it. The export has no expectations. Review and label records
+before treating them as a golden dataset. `datasets create-from-traces` creates an MLflow dataset
+from selected traces.
+
+`agentbricks eval compare` compares one metric across two MLflow runs and exits nonzero when the
+candidate regresses more than `--max-regression` in the selected `--direction`. Check the metric and
+direction before using it as a release gate.
+
+Evaluation does not require a deploy or a project binding change. If project imports are unavailable,
+use the project's declared environment, for example `uv run agentbricks eval`, instead of installing
+project dependencies globally.
