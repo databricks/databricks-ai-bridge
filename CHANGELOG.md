@@ -1,5 +1,10 @@
 # CHANGELOG
 
+## databricks-anthropic 0.1.0 (unreleased)
+
+### New Features
+- databricks-anthropic: new package that runs Claude Managed Agents self-hosted sessions in Databricks Sandbox. Each session's tools run in their own sandbox with a Databricks identity, served by a Databricks App dispatcher (service mode, or user mode with on-behalf-of sign-in) or by the `databricks-anthropic` CLI on a laptop or VM; Genie One tools run inside the sandbox; optional per-identity Databricks managed memory (`run --memory`) (#844)
+
 ## databricks-langchain 0.23.0 databricks-openai 0.19.0 (2026-11-18)
 
 ### New Features

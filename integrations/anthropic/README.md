@@ -230,6 +230,7 @@ They cover sessions with and without Genie One, resume, memory stores, cleanup, 
 Each run uses a unique sandbox prefix and deletes only what it created.
 
 ## License
-This project is licensed under the [MIT License](LICENSE).
+This project is licensed under the Apache License 2.0. See
+[LICENSE.txt](https://github.com/databricks/databricks-ai-bridge/blob/main/LICENSE.txt).
 
 Thank you for using Databricks Anthropic!
