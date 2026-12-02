@@ -33,8 +33,8 @@ a profile, the Databricks SDK's default authentication resolution is used. See
 
 ## Global options
 
-These options apply to every command. Pass them before the command name, for example
-`agentbricks -p my-profile -o json sessions stores list`.
+These options apply to every command. `--profile` goes before the command name; `--output` goes
+before or after it, for example `agentbricks -p my-profile sessions stores list -o json`.
 
 | Option | Values | Default | Description |
 | --- | --- | --- | --- |
@@ -216,6 +216,7 @@ A memory store is the managed store that holds this memory; each entry is a smal
 | --- | --- |
 | [`memory stores`](#agentbricks-memory-stores) | Workspace-scoped managed memory stores. |
 | [`memory entries`](#agentbricks-memory-entries) | Memory entries within a store, partitioned by actor. |
+| [`memory changes`](#agentbricks-memory-changes) | Inspect memory write history. |
 | [`memory pipeline`](#agentbricks-memory-pipeline) | Distill session history into long-term memory. |
 | [`memory bind`](#agentbricks-memory-bind) | Bind memory STORE to the agent by declaring it in agent.toml. |
 | [`memory unbind`](#agentbricks-memory-unbind) | Remove the memory store binding from the agent's agent.toml. |
@@ -621,6 +622,86 @@ _Options_
 | --- | --- | --- | --- | --- |
 | `--source <SOURCE>` | path | `.` | no | Agent project containing agent.toml. |
 
+#### `agentbricks memory changes`
+
+Inspect memory write history. Existing `--profile` authentication and global `-o json` apply.
+These commands only read history; restoring a version requires a new memory entry update.
+
+`list` returns change metadata a page at a time; `get` returns one whole change, including its
+immutable entry versions. On a terminal, text output offers the next page. JSON returns one page
+and preserves the complete API response, including `next_page_token`; pass it to `--page-token`
+with the same store and filters to continue.
+
+| Subcommand | RPC / REST endpoint | Description |
+| --- | --- | --- |
+| `memory changes list` | `ListMemoryChanges` / `GET /api/2.0/agents/memory-stores/{store}/changes` | Change metadata without entry contents. |
+| `memory changes get CHANGE_ID` | `GetMemoryChange` / `GET /api/2.0/agents/memory-stores/{store}/changes/{change_id}` | One change: its header and the entry versions it wrote, including content and predecessor links. |
+
+##### `agentbricks memory changes list`
+
+```sh
+agentbricks -p my-workspace memory changes list --store support-memory \
+  --actor-id customer-1004 --source-type dreamer --path /preferences/ --page-size 20
+```
+
+| Option | Values | Default | Required | Description |
+| --- | --- | --- | --- | --- |
+| `--store` | Store ID or `memory-stores/ID` | - | yes | Store whose changes to list. |
+| `--actor-id` | text | all actors | no | Changes touching an entry belonging to this actor. |
+| `--source-type` | `agent`, `dreamer`, `unspecified`, or a full `MANAGED_MEMORY_ENTRY_SOURCE_TYPE_*` enum | all sources | no | Case-insensitive source filter. `unspecified` selects that source only. |
+| `--path`, `--path-prefix` | absolute entry-path prefix | all paths | no | Literal prefix sent as `path_prefix`; `%`, `_`, and `*` are literal, not wildcards. |
+| `--memory-entry-id` | entry ID | all entries | no | Changes touching this entry: its version history, including after it was deleted. |
+| `--page-size` | integer, 1–100 | 10 | no | Maximum change headers per page. |
+| `--page-token` | opaque token | - | no | Continue from a `next_page_token` returned by `-o json`, with the same store and filters. |
+
+Changes are listed newest first. When actor, path, and entry filters are combined, the same
+touched entry must match all of them. Counts describe the entire change, including entries outside
+those filters. Path filters must be absolute, like `/preferences/tools.md`, and contain no
+repeated slashes or `.` / `..` segments. Text output shows the change ID, source, actor,
+reference, entry counts, and time. The reference names its kind: `session:<id>`, `run:<id>`, or
+`request:<id>`. List responses carry no actor, so the actor column costs one extra request per
+listed change.
+
+##### `agentbricks memory changes get`
+
+```sh
+agentbricks -p my-workspace -o json memory changes get CHANGE_ID --store support-memory
+```
+
+`CHANGE_ID` is the final ID segment, not a full change resource name.
+
+| Option | Values | Default | Required | Description |
+| --- | --- | --- | --- | --- |
+| `--store` | Store ID or `memory-stores/ID` | - | yes | Store containing the change. |
+
+Get has no filters or paging. Text output includes provenance, description, summary, and
+`previous_change_id`; JSON retains all fields as returned, including absent or empty content for
+tombstones and metadata-only changes.
+
+Text output shows what the change did. Under each entry, a `<path> diff` box holds its content as
+a diff against the version named by its `previous_change_id`: removed lines start with `-`, added
+lines with `+`, and unchanged lines are indented. A new entry shows every line as added and a
+delete shows every line as removed. Each entry with a predecessor costs one extra request, and
+the command fails without printing if a predecessor cannot be read. JSON output makes no extra
+requests and has no diff; to compare in a script, fetch the predecessor yourself:
+
+```sh
+agentbricks -o json memory changes get PREVIOUS_CHANGE_ID --store support-memory
+```
+
+For an entry's whole history, list by entry identity, using the final segment of its
+`memory_entry` name, then get each change:
+
+```sh
+agentbricks -o json memory changes list --store support-memory --memory-entry-id ENTRY_ID
+```
+
+Use entry identity instead of the current path, which may differ from an earlier version's path.
+A missing predecessor marks the start of recorded history, including a baseline; it does not
+prove the entry never existed before recording began. These commands do not modify history
+pointers, and only text `get` fetches predecessors. Preview, permission, and invalid-token errors exit nonzero;
+with `-o json`, errors are JSON on stderr and stdout stays empty.
+
 #### `agentbricks memory pipeline`
 
 Manage pipelines that distill session history into long-term memory.
@@ -633,7 +714,7 @@ Manage pipelines that distill session history into long-term memory.
 | [`memory pipeline update`](#agentbricks-memory-pipeline-update) | Update a pipeline's display name, instructions, model, or trigger. |
 | [`memory pipeline delete`](#agentbricks-memory-pipeline-delete) | Delete a Dreamer memory pipeline and its backing job. |
 | [`memory pipeline run`](#agentbricks-memory-pipeline-run) | Manually run a Dreamer memory pipeline. |
-| [`memory pipeline pause`](#agentbricks-memory-pipeline-pause) | Pause scheduled runs; active runs continue and manual runs remain available. |
+| [`memory pipeline pause`](#agentbricks-memory-pipeline-pause) | Pause scheduled or always-on runs; active runs continue and manual runs remain available. |
 | [`memory pipeline resume`](#agentbricks-memory-pipeline-resume) | Enable scheduled runs, automatically about every 24 hours. |
 | [`memory pipeline runs`](#agentbricks-memory-pipeline-runs) | Inspect memory pipeline runs. |
 
@@ -650,7 +731,7 @@ agentbricks memory pipeline create --memory-store TEXT --session-store TEXT [opt
 | `--model` | string | - | no | Model service used for Dreamer distillation. |
 | `--display-name` | string | - | no | Optional human-readable pipeline name. |
 | `--instructions` | string | - | no | Instructions steering distillation: inline text or @path to a UTF-8 file. |
-| `--trigger <manual\|scheduled>` | `manual` \| `scheduled` | `manual` | no | How runs start: only when you start one, or also automatically about every 24 hours. |
+| `--trigger <manual\|scheduled\|always-on>` | `manual` \| `scheduled` \| `always-on` | `manual` | no | How runs start: only when you start one, also automatically about every 24 hours, or always-on (distill as sessions update, plus daily maintenance). |
 
 ```bash
 agentbricks memory pipeline create --memory-store agent-memory --session-store agent-sessions \
@@ -663,6 +744,17 @@ Create a pipeline that also runs automatically about every 24 hours:
 agentbricks memory pipeline create --memory-store agent-memory --session-store agent-sessions \
   --trigger scheduled
 ```
+
+Create an always-on pipeline, which distills each actor's sessions as they update and runs
+maintenance daily:
+
+```bash
+agentbricks memory pipeline create --memory-store agent-memory --session-store agent-sessions \
+  --trigger always-on
+```
+
+`always-on` requires always-on extraction to be enabled in the workspace; otherwise the API
+returns `FEATURE_DISABLED`.
 
 ##### `agentbricks memory pipeline list`
 
@@ -693,7 +785,7 @@ agentbricks memory pipeline update NAME [options]
 | --- | --- | --- | --- | --- |
 | `--display-name` | string | - | no | New human-readable pipeline name. |
 | `--model` | string | - | no | Model service for distillation; empty string clears the override. |
-| `--trigger <manual\|scheduled>` | `manual` \| `scheduled` | - | no | How runs start: only when you start one, or also automatically about every 24 hours. |
+| `--trigger <manual\|scheduled\|always-on>` | `manual` \| `scheduled` \| `always-on` | - | no | How runs start: only when you start one, also automatically about every 24 hours, or always-on (distill as sessions update, plus daily maintenance). |
 | `--instructions` | string | - | no | Instructions steering distillation: inline text or @path to a UTF-8 file. |
 
 Load complex instructions from a UTF-8 file (also supported by `create`):
@@ -707,8 +799,9 @@ Instructions are sent as `dreamer_policy.instructions` with that leaf field in t
 `--model ""` clears the override. Create and update send only `dreamer_policy.model`;
 updates use the `dreamer_policy.model` field mask. There is no legacy top-level model fallback.
 List and detail views accept either model location, preferring the nested value when present.
-`--trigger` updates `dreamer_policy.trigger`: `manual` maps to `MANUAL_ONLY`, and
-`scheduled` maps to `SCHEDULED`. Omit the flag to preserve the current trigger.
+`--trigger` updates `dreamer_policy.trigger`: `manual` maps to `MANUAL_ONLY`, `scheduled`
+maps to `SCHEDULED`, and `always-on` maps to `ALWAYS_ON`. Omit the flag to preserve the current
+trigger.
 
 ##### `agentbricks memory pipeline pause`
 
@@ -716,7 +809,7 @@ List and detail views accept either model location, preferring the nested value 
 agentbricks memory pipeline pause NAME
 ```
 
-Set `dreamer_policy.trigger` to `MANUAL_ONLY` to stop scheduled runs. Active runs continue;
+Set `dreamer_policy.trigger` to `MANUAL_ONLY` to stop scheduled or always-on runs. Active runs continue;
 manual `run` calls remain available. `NAME` accepts a pipeline id or full resource name.
 Returns an error if the pipeline is already manual-only (paused).
 
@@ -728,7 +821,9 @@ agentbricks memory pipeline resume NAME
 
 Set `dreamer_policy.trigger` to `SCHEDULED` to enable automatic runs about every 24 hours.
 This also enables scheduling for a pipeline originally created as manual-only.
-Returns an error if the pipeline is already scheduled (resumed).
+Returns an error if the pipeline is already scheduled or always-on (resumed), so `resume`
+never downgrades an always-on pipeline. To return a paused pipeline to always-on, use
+`update --trigger always-on`.
 Both commands update only the trigger and support the global `--output json` option.
 
 ##### `agentbricks memory pipeline delete`
@@ -775,7 +870,8 @@ agentbricks --profile dogfood memory pipeline runs get \
 
 `NAME` must be `memory-pipelines/<pipeline-id>/runs/<numeric-run-id>`. This command calls
 `GET /api/2.0/agents/{NAME}` using the selected profile and the complete run resource name.
-Text output renders pipeline run details; global `--output json` returns the native
+Text output renders pipeline run details, including actors succeeded, skipped, and failed and
+entries written from the run's `stats`; global `--output json` returns the native
 `PipelineRun` response. It no longer invokes `databricks jobs get-run` or returns the Jobs JSON schema.
 
 ##### `agentbricks memory pipeline run`
@@ -1416,7 +1512,7 @@ default = "system.ai.claude-haiku-4-5"
 
 [experimental.model_services.writer]
 name = "main.my_agent.writer_llm"
-default = "system.ai.claude-sonnet-4-5"
+default = "system.ai.claude-sonnet-5-5"
 ```
 
 `agentbricks deploy` creates each service if it's missing (routed to its binding's default model), grants the app's service principal EXECUTE on it, and wires it in as `AGENT_MODEL_SERVICE_<ROLE>`; the agent reads it with `resolve_model_service("<role>")`. After that, switching the model behind a service takes effect without a code change or redeploy, and `models upgrade` searches every role's model, plus the prompts bound with [`experimental prompts`](#agentbricks-experimental-prompts), together. Upgrade runs and switches are recorded in `.agentbricks/model_upgrades.json`; switches can be rolled back.
@@ -1479,7 +1575,7 @@ agentbricks experimental models list
 
 #### `agentbricks experimental models status`
 
-Show each bound model service and the model it routes to now, the last recorded switch, and the latest upgrade run: the job's state and, once it has finished, each role's per-model scores and recommendation.
+Show each bound model service and the model it routes to now, the last recorded switch, and the latest upgrade run: the job's state and, once it has finished, each role's per-model scores and recommendation, and how the median quality, latency, and cost moved.
 
 ```
 agentbricks experimental models status [options]
@@ -1531,13 +1627,13 @@ _Options_
 
 #### `agentbricks experimental models upgrade`
 
-Search candidate models for every bound role together, and with `--prompt` rewritten versions of the agent's MLflow Prompt Registry prompts, as a serverless Databricks job. Every combination is scored on the whole agent, so a cheaper router that hurts the writer's answers loses. The search never runs on your machine (it can take hours), so this command uploads the project to `/Workspace/Users/<you>/agentbricks_model_upgrades/<name>` (its own folder, separate from the deployed app's source), submits a one-time run, and returns. The job's environment installs the uploaded project from its `pyproject.toml` plus `databricks-agentbricks[upgrade]`.
+Search candidate models for every bound role together, along with rewritten versions of the agent's MLflow Prompt Registry prompts (those bound with `prompts bind`, or the ones `--prompt` names). Every combination is scored on the whole agent, so a cheaper router that hurts the writer's answers loses. By default the search runs as a serverless Databricks job, because it can take hours: this command uploads the project to `/Workspace/Users/<you>/agentbricks_model_upgrades/<name>` (its own folder, separate from the deployed app's source), submits a one-time run, and returns. The job's environment installs the uploaded project from its `pyproject.toml` plus `databricks-agentbricks[upgrade]`.
 
-The job imports the `predict_fn`, eval data, and scorers you name from the project (`module:attr` references, the same inputs `optimize_prompts_and_models` takes) and runs the whole agent on each eval record per candidate combination, against temporary `<service>_exp_<id>` copies of the model services (production traffic is untouched). Each search uses its own copies and deletes only those copies when it exits, so overlapping jobs can evaluate independently. It sets each `AGENT_MODEL_SERVICE_<ROLE>` before importing your code, so every LLM call that uses `resolve_model_service("<role>")` hits its copy. The winner balances quality, latency, and cost (`--quality-weight`, `--latency-weight`, `--cost-weight`); at equal quality the cheaper models win. The run logs to the MLflow experiment `<trace experiment>-model-upgrades`, never to the agent's own trace experiment.
+The job imports the `predict_fn`, eval data, and scorers you name from the project (`module:attr` references, the same inputs `optimize_prompts_and_models` takes) and runs the whole agent on each eval record per candidate combination, against temporary copies of the model services (production traffic is untouched): one `<service>_exp_<id>_<model>` copy per service and candidate model, each of which always serves that model, so switching candidates redirects calls instead of waiting for a service to change models. Each search uses its own copies and deletes only those copies when it exits, so overlapping jobs can evaluate independently. It sets each `AGENT_MODEL_SERVICE_<ROLE>` before importing your code, so every LLM call that uses `resolve_model_service("<role>")` hits its copy. The winner balances quality, latency, and cost (`--quality-weight`, `--latency-weight`, `--cost-weight`); at equal quality the cheaper models win. The run logs to the MLflow experiment `<trace experiment>-model-upgrades`, never to the agent's own trace experiment.
 
 Nothing changes until the recommendation is applied. By default the command returns once the job is submitted: check on it with `agentbricks experimental models status`, then run `agentbricks experimental models apply`. `--apply ask` waits for the result and asks before changing anything, and `--apply auto` applies it without asking. `--run-on local` runs the search in this process instead of a job, which needs the `upgrade` extra and the project's dependencies installed locally.
 
-When the run finishes, the command prints a summary: a table of each role's current and recommended model, each role's candidate scores, the change in the combined quality, latency, and cost score, the prompts that were rewritten, and the MLflow run that recorded it.
+When the run finishes, the command prints a summary: a table of each role's current and recommended model, each role's candidate scores, the change in the combined quality, latency, and cost score, the median quality, latency, and cost per request of the current setup and of the recommendation on the validation records, the prompts that were rewritten, and the MLflow run that recorded it. Under `-o json` the medians are `baseline_metrics` and `best_metrics` (`quality`, `latency_s`, `cost_usd`) on the report.
 
 ```
 agentbricks experimental models upgrade --candidates MODEL --predict REF --train-data REF --val-data REF --scorer REF [options]
@@ -1548,7 +1644,7 @@ _Options_
 | Option | Values | Default | Required | Description |
 | --- | --- | --- | --- | --- |
 | `--candidates <ROLE=MODEL,...>` (`-c`) | string | - | for a model search | `system.ai.*` models to evaluate for one role, e.g. `router=claude-haiku-4-5,gpt-5-4-nano`. Repeat per role; the `ROLE=` prefix is optional when only one role is bound. Roles you don't list keep their current model. Each role's current model is always its baseline. Omit to optimize the agent's prompts only. |
-| `--prompt <URI>` | `prompts:/` URI | prompts bound in agent.toml | no | Prompt Registry prompt to optimize alongside the models (e.g. `prompts:/main.my_agent.system@production`). Repeat for more. Defaults to the prompts bound with `prompts bind`, at `@production`. The agent must load it with `load_prompt` and call `.format()` on every call. |
+| `--prompt <URI>` | `prompts:/` URI | prompts bound in agent.toml | no | Prompt Registry prompt to optimize alongside the models (e.g. `prompts:/main.my_agent.system@production`). Repeat for more. Defaults to the prompts bound with `prompts bind`, at `@production`. Must name an alias, not a version (`.../name/3` is rejected): apply moves the alias. The agent must load it with `load_prompt` and call `.format()` on every call. |
 | `--models-only` | flag | - | no | Search models only, leaving the agent's prompts as they are. |
 | `--predict <REF>` | `module:attr` | - | yes | Your agent's `predict_fn`: a sync callable taking one eval record's `inputs` dict. |
 | `--train-data <REF>` | `module:attr` | - | yes | Training records: a list of `{"inputs": ..., "expectations": ...}`. |
@@ -1681,7 +1777,7 @@ _Options_
 
 | Option | Values | Default | Required | Description |
 | --- | --- | --- | --- | --- |
-| `--source <SOURCE>` | path | `.` | no | Local source directory for the deployment (containing app.yaml). Defaults to the current directory. |
+| `--source <SOURCE>` | path | `.` | no | Project directory (with app.yaml). Defaults to the current directory. |
 | `--pip-index-url <PIP_INDEX_URL>` | string | `https://pypi.org/simple/` | no | Base URL of the Python Package Index. Defaults to public PyPI. |
 | `--workspace-path <WORKSPACE_PATH>` | string | - | no | Workspace destination for the synced source (defaults to a per-user path). |
 | `--instances <INSTANCES>` | integer range | - | no | Number of deployment instances. |
@@ -1690,7 +1786,7 @@ _Options_
 | `--allow-user-scope-update` | flag | - | no | Allow Agent Bricks to add missing user API scopes to an existing App from managed-tool inference and `[auth.user]` additions. Once added, later deploys do not need this flag. |
 | `--no-wait` | flag | - | no | Run the quick checks, then finish the deploy in a background process and exit. Follow it with `agentbricks deployments wait`. |
 
-`deploy` refuses to start while another deploy of the same app is still running from the project. It records its progress in `.agentbricks/deploy-<app>.json`, and a `--no-wait` deploy logs to `.agentbricks/deploy-<app>.log`. Long steps print `• <step>… M:SS` every 15 seconds: on stderr when output isn't a terminal or under `-o json` (whose stdout is exactly one JSON document), and in the spinner on a terminal. After rollout, `deploy` waits up to 5 minutes for the app to stop returning 502/503/504 (`• Waiting for the agent to answer…`), then prints `Deployed`; if it never answers, it exits 1 and points at `agentbricks deployments logs <app>`. When the profile can't call the app (a PAT, or 401/403), it prints `Couldn't check the agent answers: <reason>.` on stderr and still succeeds. The `-o json` result includes `"ready"`: `true` once the app answered, `null` when it couldn't be checked. With `--no-wait`, text output is `Deploy of <app> started in the background. Next: agentbricks deployments wait <app>` and `-o json` output is `{"deployment", "status": "started", "log", "state_file"}`.
+`deploy` exits 1 before deploying or creating any resources when the source has no app.yaml, or its app.yaml can't be parsed or still has a placeholder command. `deploy` refuses to start while another deploy of the same app is still running from the project. It records its progress in `.agentbricks/deploy-<app>.json`, and a `--no-wait` deploy logs to `.agentbricks/deploy-<app>.log`. Long steps print `• <step>… M:SS` every 15 seconds: on stderr when output isn't a terminal or under `-o json` (whose stdout is exactly one JSON document), and in the spinner on a terminal. After rollout, `deploy` waits up to 5 minutes for the app to stop returning 502/503/504 (`• Waiting for the agent to answer…`), then prints `Deployed`; if it never answers, it exits 1 and points at `agentbricks deployments logs <app>`. When the profile can't call the app (a PAT, or 401/403), or network errors prevent checking it throughout the readiness wait, it prints `Couldn't check the agent answers: <reason>.` on stderr and still succeeds. The `-o json` result includes `"ready"`: `true` once the app answered, `null` when it couldn't be checked. With `--no-wait`, text output is `Deploy of <app> started in the background. Next: agentbricks deployments wait <app>` and `-o json` output is `{"deployment", "status": "started", "log", "state_file"}`.
 
 ### `agentbricks deployments`
 
@@ -1920,7 +2016,7 @@ Warm-up has its own user identity. `{{uuid}}` is an alias for the current reques
 agents, use request_id as the invocation idempotency key and user_id as the session ID: reusing a
 fixed invocation ID can replay cached results. App routing defaults to the same per-user identity.
 
-With `--output json` before `endpoint`, stdout is the Agent Bricks summary object, identical to
+With `--output json`, stdout is the Agent Bricks summary object, identical to
 `summary.json`. Progress stays on stderr. The summary includes
 successful-only latency, all-completed latency, TTFT/usage coverage, and incomplete counts.
 Runtime usage sums distinct model messages, updating rather than recounting repeated message IDs.

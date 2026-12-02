@@ -7,9 +7,45 @@ Inspect the project's `agent.toml` before listing workspace resources or creatin
 A declaration does not prove the resource exists or that the deployed app can access it.
 Deployment reconciles declared stores and app grants.
 
-Memory store display names are not unique identifiers. Use the store ID or resource name returned
-by the CLI; session stores use their store name. Workspace-wide lists can include other projects'
-resources. Do not select a store solely because its display name resembles this project.
+Memory store display names are unique within a workspace. `memory bind` takes the display name;
+commands that take `--store` take the Store ID or resource name the CLI returns. Session stores use
+their store name. Workspace-wide lists include other projects' stores, so use the store declared in
+`agent.toml` rather than one whose name merely resembles this project.
+
+## Seeding memory and local dev
+
+Memory and session stores are off by default in `agentbricks dev`, even when a store is bound. The
+chat app shows "Not connected" for memory locally, and the stores connect after
+`agentbricks deploy`. Setting `AGENT_MEMORY_STORE` (the Store ID) or `AGENT_SESSION_STORE`
+(the store name) in the project's `.env` uses real stores locally.
+
+- Empty store: `agentbricks memory bind <name>`, then `agentbricks deploy <name>`. Deploy creates
+  the store if it doesn't exist and grants the app's service principal access.
+- Store with existing memories: `agentbricks memory stores create --name <name>` (prints a Store
+  ID), `agentbricks memory entries create --store <Store ID> --actor-id you@example.com --path
+  /preferences/style.md --content "..."`, then `memory bind <name>` and `deploy`. `--path` is the
+  entry's key in the store, not a file. `--actor-id` is the user the memory belongs to; the deployed
+  chat app uses the signed-in user's email. `--store` takes the Store ID, and `bind` takes the store
+  name.
+- An existing store is reused as is; deploy changes only the app's own grant. Use the store
+  permission commands below to give teammates access.
+
+## Inspect memory write history
+
+When memory history is enabled, use `agentbricks memory changes list --store <Store ID>` to find
+write provenance across agent tools, Dreamer, and manual/API writes. Narrow by actor, source,
+literal path prefix, or entry id. List returns metadata one page at a time; with `-o json`,
+repeat with the returned `next_page_token` and unchanged filters until the token is absent.
+`memory changes get <change-id> --store <Store ID>` returns one whole change: its header and the
+entry versions it wrote. Use `-o json` for complete structured responses.
+
+Text `changes get` shows each entry's content as a diff against its previous version. To compare
+in JSON, run `changes get` on an entry's `previous_change_id`. For an
+entry's whole history, run `changes list --memory-entry-id` with the final segment of its
+`memory_entry` resource name. Do not rely on the current path to identify earlier versions: paths
+can change. A missing predecessor marks the start of recorded history, which may be a baseline.
+History inspection does not restore content; restoring requires a new entry update and creates
+another version.
 
 ## Store permissions
 
