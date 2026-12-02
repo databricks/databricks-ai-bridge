@@ -24,6 +24,32 @@ missing cases with focused checks in an isolated test workspace. Confirm selecte
 tests actually execute and assert the intended boundary. Do not promise exhaustive
 coverage or run unrelated suites just to inflate evidence.
 
+## Reuse and maintain verification journeys
+
+Discover existing `verify-<surface>` skills alongside TESTING.md and the test
+harness. Reuse a journey by user surface (UI, CLI, API), rather than creating a
+new skill per PR. A reusable journey records setup/readiness, user steps, the
+observable pass criterion, evidence/cleanup, and its last proven date, revision,
+environment and artifact. An unexecuted procedure is a draft, not known-good
+coverage; an old proven record does not validate the current PR head.
+
+Before depending on a new live check, establish that its harness can drive the
+surface. For a claimed regression fix, compare with the base where feasible:
+confirm the same assertion distinguishes the broken behavior from the fix. Do
+not require a new-feature success path to exist on the base. Drive the behavior
+through its supported user boundary; setup fixtures may seed prerequisites but
+must not write the result that the journey is meant to prove.
+
+When a journey fails, distinguish **product regression**, **harness cannot drive
+working behavior**, **procedure stale after an intentional contract change**, and
+**environment/access blocked**. Use observed user behavior and authoritative
+contracts to classify it; a suspected harness failure remains unverified until
+confirmed. Never relax the pass criterion to make a failure disappear. Report
+product defects even if a harness defect also exists. A repair to a verification
+skill belongs in a separately authorized maintenance change, with a successful
+rerun of the affected journey before updating its proven record; a review does
+not edit its own criteria or the reviewed implementation.
+
 ## Execute in the appropriate environment
 
 - Run relevant unit/integration checks first. For service changes with existing
@@ -100,6 +126,9 @@ Include these labeled items in every review:
 When posting is authorized, refresh the PR head and update one summary comment
 owned by this workflow (identify it with a stable marker); do not overwrite another
 reviewer's comments. Keep actionable defects inline and link the evidence summary.
+If publishing times out or returns an uncertain result, read the server-side
+review/comment state and match the owned marker and reviewed SHA before retrying.
+An unknown publication result is not proof that nothing was posted.
 Do not post an approval merely because tests passed. Preserve existing approval
 policy, unresolved findings, and human-review requirements. When required evidence
 is missing, report the gap in the verdict; do not claim E2E validation is complete.
@@ -120,3 +149,12 @@ Use the team's CI failure diagnosis skill for failed checks and test-plan guidan
 for a complex cross-component change. Load only applicable skills. If unavailable,
 use the documented repository harness or report the missing capability. Do not
 install plugins or import another team's unrelated style rules as part of review.
+
+## Source of the journey-maintenance procedure
+
+Adapted from Andrew Shieh's
+[create-verification-skill](https://github.com/databricks-eng/experimental-andrew-shieh/blob/2a0578d5210b4d6357bc99092ea0a4391d52d91c/ai/skills/create-verification-skill/SKILL.md),
+[maintain-verification-skill](https://github.com/databricks-eng/experimental-andrew-shieh/blob/2a0578d5210b4d6357bc99092ea0a4391d52d91c/ai/skills/maintain-verification-skill/SKILL.md),
+and [review-pr](https://github.com/databricks-eng/experimental-andrew-shieh/blob/2a0578d5210b4d6357bc99092ea0a4391d52d91c/ai/skills/review-pr/SKILL.md).
+These are provenance links, not runtime dependencies or authority to change this
+workflow's permissions, approval policy, or Git history.
