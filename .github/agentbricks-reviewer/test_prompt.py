@@ -64,6 +64,9 @@ class PromptTest(unittest.TestCase):
             skill = workspace / ".claude/skills/agentbricks-review/SKILL.md"
             skill.parent.mkdir(parents=True)
             skill.write_text((self.root / skill.relative_to(workspace)).read_text())
+            evidence = skill.parent / "references/validation-evidence.md"
+            evidence.parent.mkdir()
+            evidence.write_text("Trusted validation procedure sentinel.\n")
             root_rules = "# General rules\n\nGENERAL-001\n"
             scoped_rules = "# Example team rules\n\nEXAMPLE-001\n"
             (workspace / "REVIEW.md").write_text(root_rules)
@@ -82,6 +85,7 @@ class PromptTest(unittest.TestCase):
         self.assertIn('<review_rules source="packages/example/REVIEW.md">', prompt)
         self.assertNotIn("name: agentbricks-review", prompt)
         self.assertIn("# Part 1: Coordinator process", prompt)
+        self.assertEqual(prompt.count("Trusted validation procedure sentinel."), 1)
 
     def test_agentbricks_change_loads_its_automation_policy(self):
         prompt = self.build_prompt(["integrations/agentbricks/src/example.py"])

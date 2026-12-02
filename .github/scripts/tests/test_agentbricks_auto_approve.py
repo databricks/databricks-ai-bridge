@@ -467,6 +467,35 @@ class ApproachTest(unittest.TestCase):
         self.assertNotIn("Approach", gate.details(review()))
 
 
+class EvidenceOverviewTest(unittest.TestCase):
+    def test_evidence_is_visible_without_overriding_a_validation_gap(self):
+        text = review(uncertain="Required retry journey could not run.") + """
+
+**Intent of the PR:** Recover an interrupted invocation.
+
+**Documentation updated:** runtime/retries.md
+
+**Documentation/code drift:** None found.
+
+### Tests
+**Validation evidence:** Blocked for head abc123.
+[CLI transcript](https://example.test/artifacts/transcript)
+
+### Scope
+No unrelated changes.
+"""
+        decision = gate.decide(text, diff(CODE))
+        visible = gate.overview(text, decision)
+        self.assertFalse(decision["approve"])
+        self.assertIn("Recover an interrupted invocation.", visible)
+        self.assertIn("**Documentation updated:** runtime/retries.md", visible)
+        self.assertIn("**Documentation/code drift:** None found.", visible)
+        self.assertIn("Blocked for head abc123.", visible)
+        self.assertIn("[CLI transcript](https://example.test/artifacts/transcript)", visible)
+        self.assertNotIn("No unrelated changes.", visible)
+        self.assertIn("No unrelated changes.", gate.details(text))
+
+
 class DetailsTest(unittest.TestCase):
     def test_details_hold_rules_and_summary_without_repeating_the_overview(self):
         text = review().replace("## Summary\n", "**Review rules:** `REVIEW.md` · checked: BRIDGE-001\n\n## Summary\n\n"
