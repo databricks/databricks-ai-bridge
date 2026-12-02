@@ -41,9 +41,17 @@ def _session(session_id: str = "s-1") -> Session:
 
 
 def test_set_session_store_binds_the_store_and_returns_the_client() -> None:
-    client = SessionStoreClient(cast(Any, SimpleNamespace(api_client=_ScriptedApi())))
+    api = _ScriptedApi({"session_id": "s-1"}, {"session_id": "s-1"})
+    client = SessionStoreClient(cast(Any, SimpleNamespace(api_client=api)))
 
     assert client.set_session_store("store-a") is client
+    client.get_session(session_id="s-1")
+    client.set_session_store("store-b").get_session(session_id="s-1")
+
+    assert [path for _, path, _, _ in api.calls] == [
+        "/api/2.0/agents/session-stores/store-a/sessions/s-1",
+        "/api/2.0/agents/session-stores/store-b/sessions/s-1",
+    ]
 
 
 def test_set_session_store_rejects_an_empty_name() -> None:
