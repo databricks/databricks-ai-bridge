@@ -62,7 +62,8 @@ class Gate:
 class Script:
     """Answer successive calls from a list; once it runs out, each further call waits until cancelled.
 
-    An exception answer is raised and a ``Gate`` answer waits until it is opened.
+    An exception answer is raised and a ``Gate`` answer waits until it is opened. Each call is
+    recorded as its positional arguments followed by ``(name, value)`` pairs for keyword arguments.
     """
 
     def __init__(self, *answers: Any) -> None:
@@ -71,7 +72,7 @@ class Script:
         self._answers = list(answers)
 
     async def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        self.calls.append((*args, *kwargs.values()))
+        self.calls.append((*args, *kwargs.items()))
         try:
             if not self._answers:
                 await asyncio.Event().wait()

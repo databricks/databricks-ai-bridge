@@ -143,7 +143,7 @@ async def test_a_failed_queued_scan_is_logged_and_the_next_scan_still_schedules_
 
 
 @pytest.mark.asyncio
-async def test_a_refused_recovery_claim_is_not_retried_even_when_a_handoff_asked_for_a_retry(
+async def test_a_refused_recovery_claim_is_not_repeated(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     LoopClock.install(monkeypatch)
@@ -161,8 +161,14 @@ async def test_a_refused_recovery_claim_is_not_retried_even_when_a_handoff_asked
 
         # A's session handoff finds b queued while b's recovery claim is still deciding.
         executor.ensure_scheduled(_invocation("a", session_id="s"))
-        await until(lambda: store.get.calls == [("s",)] and "a" not in executor._tasks)
+        await until(
+            lambda: store.get.calls == [(("session_id", "s"),)] and "a" not in executor._tasks
+        )
         assert executor._claim_retries == {"b"}
+        # Today's behavior, not a contract: the handoff's retry request is dropped once b's recovery
+        # attempt ends, so b waits for the next queued scan.
+        # TODO: assert b's first-attempt claim runs right after once a retry requested while a
+        # recovery attempt is in flight is rescheduled (open draft PR #859 does this).
 
         refused.open()
         await until(recovery.done)
