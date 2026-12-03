@@ -42,7 +42,8 @@ format.
 
 For execution-authorized local/agent reviews, automatically run relevant checks and
 E2E journeys using [validation and evidence](references/validation-evidence.md),
-including LiteSwap only for supported services. Post findings and readable evidence
+using package tests, built-wheel CLI suites, and affected live API/workspace tests.
+LiteSwap does not apply to this repository. Post findings and readable evidence
 when posting is authorized. CI in `agentbricks-reviewer.yml` is a static reviewer:
 its network and credential restrictions still apply. Report unavailable required
 validation under **Uncertain findings**, with the concrete affected behavior and
