@@ -325,7 +325,7 @@ def test_every_command_accepts_output_and_lists_it_in_help(root):
         assert "-o, --output [text|json]" in result.stdout, path
 
 
-def test_mlflow_passthrough_forwards_mlflow_output_and_help(monkeypatch, root):
+def test_mlflow_passthrough_forwards_mlflow_output(monkeypatch, root):
     from databricks_agentbricks.cli import eval as eval_cli
 
     received = []
@@ -336,13 +336,27 @@ def test_mlflow_passthrough_forwards_mlflow_output_and_help(monkeypatch, root):
     )
     result = CliRunner().invoke(
         root,
+        ["eval", "traces", "search", "--experiment-id", "123", "--output", "json"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert received == [(["traces", "search"], ("--experiment-id", "123", "--output", "json"))]
+
+
+def test_mlflow_passthrough_help_keeps_mlflow_output_choices(monkeypatch, root):
+    from databricks_agentbricks.cli import eval as eval_cli
+
+    received = []
+    monkeypatch.setattr(eval_cli, "_run_mlflow_cli", lambda *args: received.append(args))
+    result = CliRunner().invoke(
+        root,
         ["eval", "traces", "search", "--experiment-id", "123", "--output", "json", "--help"],
     )
 
     assert result.exit_code == 0, result.output
-    assert received == [
-        (["traces", "search"], ("--experiment-id", "123", "--output", "json", "--help"))
-    ]
+    assert received == []
+    assert "--output [table|json]" in result.output
+    assert "-o, --output [text|json]" not in result.output
 
 
 def test_passthrough_uses_global_json_output_for_supported_mlflow_commands(monkeypatch, root):

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 from typing import Any
@@ -16,7 +18,10 @@ import click
 from databricks_agentbricks.clients.mlflow_eval_client import MLflowEvalClient
 from databricks_agentbricks.errors import AgentCliError
 from databricks_agentbricks.presentation import render
-from databricks_agentbricks.presentation.group import AgentBricksPassthroughCommand
+from databricks_agentbricks.presentation.group import (
+    AgentBricksCommand,
+    AgentBricksPassthroughCommand,
+)
 from databricks_agentbricks.services.eval_service import (
     EvalService,
     check_thresholds,
@@ -160,7 +165,7 @@ def _run_mlflow_cli(context: EvalContext, command: list[str], arguments: tuple[s
         forwarded = (*arguments, "--output", "json")
     try:
         result = subprocess.run(
-            [sys.executable, "-m", "mlflow", *command, *forwarded],
+            [sys.executable, "-c", _MLFLOW_LAUNCHER, *command, *forwarded],
             check=False,
             env=_client(context).subprocess_environment(),
         )
@@ -170,9 +175,204 @@ def _run_mlflow_cli(context: EvalContext, command: list[str], arguments: tuple[s
         raise click.exceptions.Exit(result.returncode)
 
 
-def _mlflow_passthrough(group: click.Group, name: str, command: list[str], help_text: str) -> None:
+# Every delegated group (`traces`, `scorers`, `datasets`) has the same name under `agentbricks eval` as
+# in MLflow, so this prog name makes MLflow's own usage errors name the command the user ran instead
+# of `python -m mlflow`.
+_MLFLOW_PROG_NAME = "agentbricks eval"
+_MLFLOW_LAUNCHER = f"from mlflow.cli import cli; cli.main(prog_name={_MLFLOW_PROG_NAME!r})"
+_HELP_TOKENS = ("-h", "--help")
+
+
+@dataclasses.dataclass(frozen=True)
+class _MLflowPassthrough:
+    """An MLflow command exposed under `agentbricks eval`, with help written for agentbricks.
+
+    MLflow's docstrings name `mlflow` commands and use Sphinx markup that Click rewraps, so help shows
+    this description and the Agent Bricks examples while the option list still comes from the
+    installed MLflow command.
+    """
+
+    name: str
+    command: tuple[str, str]
+    short_help: str
+    help: str
+    # Replacement help keyed by parameter name, for MLflow help that mis-renders or is missing.
+    option_help: dict[str, str] = dataclasses.field(default_factory=dict)
+    # Still forwarded but left out of help, such as deprecated options that agentbricks replaces.
+    hidden_options: frozenset[str] = frozenset()
+
+
+_ANNOTATED_TRACE_HELP = {"trace_id": "Trace to annotate."}
+
+_PASSTHROUGHS: tuple[_MLflowPassthrough, ...] = (
+    _MLflowPassthrough(
+        "search",
+        ("traces", "search"),
+        "Search saved traces in an experiment.",
+        "Search saved traces in an experiment by run, model, or filter expression.",
+        option_help={
+            "filter_string": (
+                "Filter expression, for example \"run_id = 'abc' AND status = 'OK'\". Fields: "
+                "run_id, status, timestamp_ms, execution_time_ms, name, metadata.<key>, and "
+                "tags.<key>. Wrap keys that contain dots in backticks."
+            ),
+        },
+        # Deprecated in MLflow; `agentbricks eval traces --warehouse` sets the same warehouse.
+        hidden_options=frozenset({"sql_warehouse_id"}),
+    ),
+    _MLflowPassthrough(
+        "get",
+        ("traces", "get"),
+        "Show one saved trace as JSON.",
+        "Print one saved trace as JSON. Use `--extract-fields` to keep only selected fields.",
+        option_help={"trace_id": "Trace to show."},
+    ),
+    _MLflowPassthrough(
+        "evaluate",
+        ("traces", "evaluate"),
+        "Score saved traces with MLflow scorers.",
+        "Score saved traces with built-in scorers or scorers registered in the experiment, such as "
+        "a judge from `agentbricks eval scorers register-llm-judge`. Judge scorers call a hosted "
+        "model and may incur cost. To score with local Python scorers, use "
+        "`agentbricks eval traces evaluate-local`.",
+    ),
+    _MLflowPassthrough(
+        "log-feedback",
+        ("traces", "log-feedback"),
+        "Attach feedback to a saved trace.",
+        "Attach feedback, such as a score or label with a rationale, to a saved trace or one of "
+        "its spans.",
+        option_help=_ANNOTATED_TRACE_HELP,
+    ),
+    _MLflowPassthrough(
+        "log-expectation",
+        ("traces", "log-expectation"),
+        "Attach a ground-truth label to a saved trace.",
+        "Attach an expectation, a ground-truth label, to a saved trace or one of its spans.",
+        option_help=_ANNOTATED_TRACE_HELP,
+    ),
+    _MLflowPassthrough(
+        "list",
+        ("scorers", "list"),
+        "List registered or built-in scorers.",
+        "List the scorers registered in an experiment, or every built-in scorer with `--builtin`. "
+        "Pass a built-in scorer name to `agentbricks eval --scorer`.",
+    ),
+    _MLflowPassthrough(
+        "register-llm-judge",
+        ("scorers", "register-llm-judge"),
+        "Register an LLM judge in an experiment.",
+        "Register a named LLM judge, written as plain-language instructions, in an experiment. "
+        "Registering an existing name adds a new version. Score saved traces with it by name "
+        "through `agentbricks eval traces evaluate --scorers <name>`.\n\n"
+        "The judge model is saved at registration. Without `--model`, MLflow picks its default "
+        "judge model for the tracking URI. A judge calls a hosted model when it scores and may "
+        "incur cost.",
+        option_help={
+            "instructions": (
+                "Grading instructions. Must reference at least one of `{{ inputs }}`, "
+                "`{{ outputs }}`, `{{ expectations }}`, or `{{ trace }}`."
+            ),
+            "model": (
+                "Judge model URI, for example `databricks` or `openai:/gpt-4`. Defaults to "
+                "MLflow's default judge model."
+            ),
+            "extra_headers": (
+                "JSON object of HTTP headers to send to the model provider, for example "
+                '\'{"X-API-Key": "<key>"}\'. Not saved with the judge.'
+            ),
+        },
+    ),
+    _MLflowPassthrough(
+        "list",
+        ("datasets", "list"),
+        "List evaluation datasets in an experiment.",
+        "List the evaluation datasets associated with an experiment.",
+    ),
+)
+
+
+def _installed_mlflow_command(command: tuple[str, str]) -> click.Command:
+    os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
+    try:
+        from mlflow.cli import cli
+    except ImportError as error:
+        raise AgentCliError(
+            "The MLflow CLI is not installed.",
+            hint="Install `databricks-agentbricks[eval]` or run in the agent project's environment.",
+        ) from error
+    group = cli.commands.get(command[0])
+    delegate = group.commands.get(command[1]) if isinstance(group, click.Group) else None
+    if delegate is None:
+        raise AgentCliError(
+            f"The installed MLflow does not provide `{_MLFLOW_PROG_NAME} {' '.join(command)}`.",
+            hint="Upgrade MLflow, or install `databricks-agentbricks[eval]`.",
+        )
+    return delegate
+
+
+def _agentbricks_option_help(text: str | None) -> str | None:
+    """Drop MLflow's reST literals and `mlflow` command names from option help."""
+    if not text:
+        return text
+    text = text.replace("``", "`")
+    return re.sub(r"\bmlflow (traces|scorers|datasets)\b", rf"{_MLFLOW_PROG_NAME} \1", text)
+
+
+def _group_options_note(ctx: click.Context) -> str:
+    note = "Options come from the installed MLflow version."
+    group = ctx.parent
+    if group is None:
+        return note
+    options = [
+        option
+        for param in group.command.params
+        if isinstance(param, click.Option) and param.expose_value
+        for option in param.opts
+        if option.startswith("--")
+    ]
+    if not options:
+        return note
+    spelled = " or ".join(f"`{option}`" for option in options)
+    return f"{note} Pass {spelled} on `{group.command_path}`, before `{ctx.info_name}`."
+
+
+def _help_view(
+    ctx: click.Context, spec: _MLflowPassthrough, delegate: click.Command
+) -> click.Command:
+    """A parse-only twin of `delegate` that renders agentbricks help and usage errors."""
+    params = []
+    for param in delegate.params:
+        param = copy.copy(param)
+        if isinstance(param, click.Option):
+            param.help = _agentbricks_option_help(
+                spec.option_help.get(param.name or "", param.help)
+            )
+            param.hidden = param.hidden or param.name in spec.hidden_options
+        params.append(param)
+    view = AgentBricksCommand(
+        ctx.info_name,
+        params=params,
+        help=f"{spec.help}\n\n{_group_options_note(ctx)}",
+        epilog=ctx.command.epilog,
+        context_settings={"help_option_names": list(_HELP_TOKENS)},
+    )
+    view.context_class = ctx.command.context_class
+    return view
+
+
+def _requests_help(arguments: tuple[str, ...]) -> bool:
+    for argument in arguments:
+        if argument == "--":
+            return False
+        if argument in _HELP_TOKENS:
+            return True
+    return False
+
+
+def _mlflow_passthrough(group: click.Group, spec: _MLflowPassthrough) -> None:
     @group.command(
-        name,
+        spec.name,
         cls=AgentBricksPassthroughCommand,
         add_help_option=False,
         context_settings={
@@ -180,12 +380,25 @@ def _mlflow_passthrough(group: click.Group, name: str, command: list[str], help_
             "help_option_names": [],
             "ignore_unknown_options": True,
         },
-        help=help_text,
+        help=spec.help,
+        short_help=spec.short_help,
     )
     @click.argument("mlflow_args", nargs=-1, type=click.UNPROCESSED)
-    @click.pass_obj
-    def delegated(context: EvalContext, mlflow_args: tuple[str, ...]) -> None:
-        _run_mlflow_cli(context, command, mlflow_args)
+    @click.pass_context
+    def delegated(ctx: click.Context, mlflow_args: tuple[str, ...]) -> None:
+        if _requests_help(mlflow_args):
+            # Parsing with the twin prints its help and exits. When `--help` is an option's value
+            # instead, parsing reports a usage error under the agentbricks command or succeeds and
+            # the call is forwarded unchanged.
+            view = _help_view(ctx, spec, _installed_mlflow_command(spec.command))
+            view.make_context(ctx.info_name, list(mlflow_args), parent=ctx.parent)
+        _run_mlflow_cli(ctx.obj, list(spec.command), mlflow_args)
+
+
+def _register_passthroughs(group: click.Group) -> None:
+    for spec in _PASSTHROUGHS:
+        if spec.command[0] == group.name:
+            _mlflow_passthrough(group, spec)
 
 
 @click.group(name="eval", invoke_without_command=True)
@@ -305,7 +518,7 @@ def evaluation(
         raise click.exceptions.Exit(1)
 
 
-@evaluation.command("validate")
+@evaluation.command("validate", short_help="Check dataset shape without running code.")
 @click.option(
     "--data",
     required=True,
@@ -344,13 +557,19 @@ def traces(ctx: click.Context, tracking_uri: str | None, warehouse_id: str | Non
     ctx.obj = _context(ctx.obj, tracking_uri=tracking_uri, warehouse_id=warehouse_id)
 
 
-@traces.command("evaluate-local")
+@traces.command("evaluate-local", short_help="Score saved traces with local scorers.")
 @click.option("--experiment-id", required=True, help="Experiment containing the saved traces.")
 @click.option(
     "--trace-id", "trace_ids", multiple=True, help="Trace ID to score; repeat for multiple traces."
 )
 @click.option("--run-id", default=None, help="Score traces associated with this MLflow run.")
-@click.option("--max-results", type=click.IntRange(min=1), default=100, show_default=True)
+@click.option(
+    "--max-results",
+    type=click.IntRange(min=1),
+    default=100,
+    show_default=True,
+    help="Most traces to read for `--run-id`.",
+)
 @click.option(
     "--scorer",
     "scorer_refs",
@@ -391,22 +610,7 @@ def evaluate_local_traces(
         raise click.exceptions.Exit(1)
 
 
-for _name, _command, _description in (
-    ("search", ["traces", "search"], "Search traces using the installed MLflow CLI options."),
-    ("get", ["traces", "get"], "Get a trace using the installed MLflow CLI options."),
-    (
-        "evaluate",
-        ["traces", "evaluate"],
-        "Evaluate traces using MLflow's installed scorer options.",
-    ),
-    ("log-feedback", ["traces", "log-feedback"], "Log feedback using MLflow's installed options."),
-    (
-        "log-expectation",
-        ["traces", "log-expectation"],
-        "Log expectations using MLflow's installed options.",
-    ),
-):
-    _mlflow_passthrough(traces, _name, _command, _description)
+_register_passthroughs(traces)
 
 
 @evaluation.group()
@@ -419,15 +623,7 @@ def scorers(ctx: click.Context, tracking_uri: str | None) -> None:
     ctx.obj = _context(ctx.obj, tracking_uri=tracking_uri)
 
 
-_mlflow_passthrough(
-    scorers, "list", ["scorers", "list"], "List registered or built-in MLflow scorers."
-)
-_mlflow_passthrough(
-    scorers,
-    "register-llm-judge",
-    ["scorers", "register-llm-judge"],
-    "Register an MLflow LLM judge scorer.",
-)
+_register_passthroughs(scorers)
 
 
 @evaluation.group()
@@ -446,9 +642,7 @@ def datasets(ctx: click.Context, tracking_uri: str | None, warehouse_id: str | N
     ctx.obj = _context(ctx.obj, tracking_uri=tracking_uri, warehouse_id=warehouse_id)
 
 
-_mlflow_passthrough(
-    datasets, "list", ["datasets", "list"], "List evaluation datasets using MLflow options."
-)
+_register_passthroughs(datasets)
 
 
 def _selected_traces(
@@ -472,14 +666,20 @@ def _selected_traces(
     return selected
 
 
-@datasets.command("create-from-traces")
+@datasets.command("create-from-traces", short_help="Create a dataset from saved traces.")
 @click.option("--name", required=True, help="Name for the new evaluation dataset.")
 @click.option("--experiment-id", required=True, help="Experiment containing the source traces.")
 @click.option(
     "--trace-id", "trace_ids", multiple=True, help="Trace ID to add; repeat for multiple traces."
 )
 @click.option("--run-id", default=None, help="Add traces associated with this MLflow run.")
-@click.option("--max-results", type=click.IntRange(min=1), default=100, show_default=True)
+@click.option(
+    "--max-results",
+    type=click.IntRange(min=1),
+    default=100,
+    show_default=True,
+    help="Most traces to read for `--run-id`.",
+)
 @click.pass_obj
 def create_dataset_from_traces(
     context: EvalContext,
@@ -509,7 +709,7 @@ def create_dataset_from_traces(
         )
 
 
-@datasets.command("export-traces")
+@datasets.command("export-traces", short_help="Export trace inputs to JSONL for labeling.")
 @click.option("--experiment-id", required=True, help="Experiment containing the source traces.")
 @click.option(
     "--trace-id",
@@ -585,7 +785,7 @@ def _write_private_text(path: pathlib.Path, content: str) -> None:
         output.write(content)
 
 
-@evaluation.command("compare")
+@evaluation.command("compare", short_help="Compare two runs and gate on regression.")
 @click.option(
     "--tracking-uri", default=None, help="MLflow tracking URI; defaults to the selected workspace."
 )

@@ -126,19 +126,21 @@ contacting MLflow. It accepts `--limit` to validate only the first records.
 #### `agentbricks eval traces`
 
 Trace search, get, evaluation, feedback, and expectation commands forward their remaining options to
-the installed MLflow CLI. Run `agentbricks eval traces <command> --help` to see that version's options.
-Use global `agentbricks --output json` before `eval` for machine-readable output. Options after a
-forwarded MLflow command belong to MLflow; its `--output` choices are `table` and `json`. Pass
-`--tracking-uri` and, for Unity Catalog-backed reads, `--warehouse <id>` on the `traces` group, or set
-`MLFLOW_TRACING_SQL_WAREHOUSE_ID`.
+the installed MLflow CLI. `agentbricks eval traces <command> --help` (or `-h`) lists that MLflow
+version's options with Agent Bricks descriptions and examples, and usage errors name the
+`agentbricks` command. Use global `agentbricks --output json` before `eval` for machine-readable
+output. Options after a forwarded MLflow command belong to MLflow; its `--output` choices are `table`
+and `json`. Pass `--tracking-uri` and, for Unity Catalog-backed reads, `--warehouse <id>` on the
+`traces` group, or set `MLFLOW_TRACING_SQL_WAREHOUSE_ID`. Help for `traces search` omits MLflow's
+deprecated `--sql-warehouse-id`; use `--warehouse` on the `traces` group instead.
 
 | Command | Description |
 | --- | --- |
-| `traces search` | Search traces using MLflow. |
-| `traces get` | Get a trace using MLflow. |
-| `traces evaluate` | Evaluate traces with MLflow scorers. This may call a hosted judge model. |
-| `traces log-feedback` | Attach feedback to a trace using MLflow. |
-| `traces log-expectation` | Attach expectations to a trace using MLflow. |
+| `traces search` | Search saved traces in an experiment by run, model, or filter expression. |
+| `traces get` | Print one saved trace as JSON. |
+| `traces evaluate` | Score saved traces with built-in or registered MLflow scorers. Judge scorers call a hosted model. |
+| `traces log-feedback` | Attach feedback, such as a score or label with a rationale, to a saved trace or span. |
+| `traces log-expectation` | Attach a ground-truth label to a saved trace or span. |
 | `traces evaluate-local` | Score saved traces with local Python scorers without rerunning the predictor. |
 
 ```sh
@@ -148,20 +150,32 @@ uv run agentbricks eval traces evaluate-local --experiment-id <experiment-id> \\
 
 `traces evaluate-local` requires `--experiment-id`, one or more `--scorer module:callable` options,
 and exactly one trace selector: repeat `--trace-id`, or pass `--run-id`. The run selector accepts
-`--max-results` (default: 100). It re-scores recorded trace inputs and outputs without calling the
-predictor.
+`--max-results` (default: 100), the most traces to read for `--run-id`. It re-scores recorded trace
+inputs and outputs without calling the predictor.
 
 #### `agentbricks eval scorers`
 
-`scorers list` and `scorers register-llm-judge` forward their options to the installed MLflow CLI.
-Use `agentbricks eval scorers list --builtin` to discover MLflow's built-in scorers. Registering or
-running a judge may call a hosted model.
+`scorers list` and `scorers register-llm-judge` forward their options to the installed MLflow CLI,
+with help and usage errors under the `agentbricks` command as for `traces`. Pass `--tracking-uri` on
+the `scorers` group.
+
+| Command | Description |
+| --- | --- |
+| `scorers list` | List the scorers registered in an experiment, or every built-in scorer with `--builtin`. |
+| `scorers register-llm-judge` | Register a named LLM judge, written as plain-language instructions, in an experiment. |
+
+`scorers register-llm-judge` requires `--name`, `--instructions`, and `--experiment-id`. The
+instructions must reference at least one of `{{ inputs }}`, `{{ outputs }}`, `{{ expectations }}`, or
+`{{ trace }}`. Registering an existing name adds a new version. The judge model is saved at
+registration; without `--model`, MLflow picks its default judge model for the tracking URI. Score
+saved traces with a registered judge through `agentbricks eval traces evaluate --scorers <name>`. A
+judge calls a hosted model when it scores and may incur cost.
 
 #### `agentbricks eval datasets`
 
 | Command | Description |
 | --- | --- |
-| `datasets list` | List MLflow evaluation datasets. |
+| `datasets list` | List the evaluation datasets associated with an experiment. |
 | `datasets create-from-traces` | Create an MLflow dataset from selected traces. |
 | `datasets export-traces` | Export selected trace inputs to a private JSONL file for manual expectation curation. |
 

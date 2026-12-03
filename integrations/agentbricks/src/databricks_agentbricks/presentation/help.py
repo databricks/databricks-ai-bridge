@@ -70,9 +70,58 @@ _EXAMPLES: dict[CommandPath, tuple[Example, ...]] = {
         ("agentbricks eval validate --data eval.jsonl", "validate records without MLflow access"),
     ),
     ("eval", "traces"): (
+        ("agentbricks eval traces search --experiment-id <id> --run-id <id>", "find saved traces"),
         (
             "agentbricks eval traces evaluate-local --experiment-id <id> --run-id <id> --scorer agent.eval:matches",
             "score saved traces without rerunning the predictor",
+        ),
+    ),
+    ("eval", "traces", "search"): (
+        ("agentbricks eval traces search --experiment-id <id>", "list recent traces"),
+        (
+            "agentbricks eval traces search --experiment-id <id> --run-id <id> --output json",
+            "traces from one evaluation run, as JSON",
+        ),
+        (
+            "agentbricks eval traces search --experiment-id <id> --filter-string \"status = 'ERROR'\"",
+            "only failed traces",
+        ),
+        (
+            "agentbricks --profile my-workspace eval traces --warehouse <id> search --experiment-id <id>",
+            "Unity Catalog-backed experiment",
+        ),
+    ),
+    ("eval", "traces", "get"): (
+        ("agentbricks eval traces get --trace-id <id>", "print the whole trace"),
+        (
+            'agentbricks eval traces get --trace-id <id> --extract-fields "info.trace_id,info.assessments.*"',
+            "print selected fields",
+        ),
+    ),
+    ("eval", "traces", "evaluate"): (
+        (
+            "agentbricks eval traces evaluate --experiment-id <id> --trace-ids <id>,<id> --scorers Correctness,Safety",
+            "score with built-in judges",
+        ),
+        (
+            "agentbricks eval traces evaluate --experiment-id <id> --trace-ids <id> --scorers my_judge",
+            "score with a registered judge",
+        ),
+    ),
+    ("eval", "traces", "log-feedback"): (
+        (
+            'agentbricks eval traces log-feedback --trace-id <id> --name relevance --value 0.9 --rationale "On topic"',
+            "record a score",
+        ),
+        (
+            "agentbricks eval traces log-feedback --trace-id <id> --name quality --value good --source-type HUMAN",
+            "record a reviewer's label",
+        ),
+    ),
+    ("eval", "traces", "log-expectation"): (
+        (
+            "agentbricks eval traces log-expectation --trace-id <id> --name expected_answer --value Paris",
+            "record the expected answer",
         ),
     ),
     ("eval", "traces", "evaluate-local"): (
@@ -83,6 +132,34 @@ _EXAMPLES: dict[CommandPath, tuple[Example, ...]] = {
     ),
     ("eval", "scorers"): (
         ("agentbricks eval scorers list --builtin", "discover built-in MLflow scorers"),
+        (
+            'agentbricks eval scorers register-llm-judge --name polite --instructions "Is {{ outputs }} polite? Answer yes or no." --experiment-id <id>',
+            "register an LLM judge",
+        ),
+    ),
+    ("eval", "scorers", "list"): (
+        ("agentbricks eval scorers list --builtin", "built-in scorers"),
+        (
+            "agentbricks eval scorers list --experiment-id <id>",
+            "scorers registered in an experiment",
+        ),
+    ),
+    ("eval", "scorers", "register-llm-judge"): (
+        (
+            'agentbricks eval scorers register-llm-judge --name polite --instructions "Is {{ outputs }} polite? Answer yes or no." --experiment-id <id>',
+            "register a judge with the default model",
+        ),
+        (
+            'agentbricks eval scorers register-llm-judge --name on_topic --instructions "Does {{ outputs }} answer {{ inputs }}?" --model databricks --experiment-id <id>',
+            "register a judge with a chosen model",
+        ),
+    ),
+    ("eval", "datasets", "list"): (
+        ("agentbricks eval datasets list --experiment-id <id>", "datasets in an experiment"),
+        (
+            "agentbricks eval datasets list --experiment-id <id> --filter-string \"name LIKE 'qa_%'\"",
+            "datasets whose names start with qa_",
+        ),
     ),
     ("eval", "datasets"): (
         ("agentbricks eval datasets list --experiment-id <id>", "list evaluation datasets"),

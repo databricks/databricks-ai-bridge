@@ -6,6 +6,7 @@ import json
 import pathlib
 from types import SimpleNamespace
 
+import click
 import mlflow
 import pytest
 from click.testing import CliRunner
@@ -302,7 +303,7 @@ def test_saved_traces_can_be_rescored_without_predictor(tmp_path: pathlib.Path):
     assert payload["run_id"] != initial_payload["run_id"]
 
 
-def test_mlflow_passthrough_keeps_mlflow_help_and_output_flags(monkeypatch: pytest.MonkeyPatch):
+def test_mlflow_passthrough_forwards_mlflow_options(monkeypatch: pytest.MonkeyPatch):
     calls: list[tuple[list[str], tuple[str, ...]]] = []
     monkeypatch.setattr(
         eval_cli,
@@ -312,14 +313,71 @@ def test_mlflow_passthrough_keeps_mlflow_help_and_output_flags(monkeypatch: pyte
 
     result = CliRunner().invoke(
         eval_cli.evaluation,
-        ["traces", "search", "--experiment-id", "123", "--output", "json", "--help"],
+        ["traces", "search", "--experiment-id", "123", "--output", "json"],
         obj=_Context(),
     )
 
     assert result.exit_code == 0, result.output
-    assert calls == [
-        (["traces", "search"], ("--experiment-id", "123", "--output", "json", "--help"))
-    ]
+    assert calls == [(["traces", "search"], ("--experiment-id", "123", "--output", "json"))]
+
+
+@pytest.mark.parametrize("spec", eval_cli._PASSTHROUGHS, ids=lambda spec: " ".join(spec.command))
+@pytest.mark.parametrize("help_flag", ["--help", "-h"])
+def test_mlflow_passthrough_help_names_only_agentbricks_commands(
+    monkeypatch: pytest.MonkeyPatch, spec, help_flag: str
+):
+    import databricks_agentbricks.cli.app as app
+
+    calls: list[object] = []
+    monkeypatch.setattr(eval_cli, "_run_mlflow_cli", lambda *args: calls.append(args))
+    command_path = ["eval", *spec.command]
+
+    result = CliRunner().invoke(app.agentbricks, [*command_path, help_flag])
+
+    assert result.exit_code == 0, result.output
+    assert calls == []
+    assert f"Usage: agentbricks {' '.join(command_path)} [OPTIONS]" in result.output
+    assert spec.help.split("\n\n")[0][:40] in result.output
+    assert "EXAMPLES" in result.output
+    # The option list still comes from MLflow, but not MLflow's command names or reST markup.
+    assert "--experiment-id" in result.output or "--trace-id" in result.output
+    for leaked in ("mlflow traces", "mlflow scorers", "mlflow datasets", "python -m mlflow"):
+        assert leaked not in result.output
+    assert "``" not in result.output
+    assert "code-block" not in result.output
+
+
+def test_mlflow_passthrough_help_hides_options_agentbricks_replaces(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import databricks_agentbricks.cli.app as app
+
+    monkeypatch.setattr(eval_cli, "_run_mlflow_cli", lambda *args: None)
+
+    result = CliRunner().invoke(app.agentbricks, ["eval", "traces", "search", "--help"])
+
+    assert result.exit_code == 0, result.output
+    assert "--sql-warehouse-id" not in result.output
+    assert "`--warehouse` on `agentbricks eval traces`, before `search`" in result.output
+
+
+def test_mlflow_passthrough_forwards_help_token_used_as_option_value(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    calls: list[tuple[list[str], tuple[str, ...]]] = []
+    monkeypatch.setattr(
+        eval_cli,
+        "_run_mlflow_cli",
+        lambda _context, command, args: calls.append((command, args)),
+    )
+    arguments = ("--name", "--help", "--instructions", "Is {{ outputs }} polite?", "-x", "1")
+
+    result = CliRunner().invoke(
+        eval_cli.evaluation, ["scorers", "register-llm-judge", *arguments], obj=_Context()
+    )
+
+    assert result.exit_code == 0, result.output
+    assert calls == [(["scorers", "register-llm-judge"], arguments)]
 
 
 def test_root_json_output_is_forwarded_to_mlflow(
@@ -336,6 +394,20 @@ def test_root_json_output_is_forwarded_to_mlflow(
     eval_cli._run_mlflow_cli(context, ["traces", "search"], ("--experiment-id", "123"))
 
     assert calls[0][-4:] == ["--experiment-id", "123", "--output", "json"]
+
+
+def test_mlflow_usage_errors_name_the_agentbricks_command(
+    capfd: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+):
+    context = eval_cli.EvalContext(None, "text", tmp_path, tracking_uri=_tracking_uri(tmp_path))
+
+    with pytest.raises(click.exceptions.Exit) as exited:
+        eval_cli._run_mlflow_cli(context, ["traces", "get"], ())
+
+    stderr = capfd.readouterr().err
+    assert exited.value.exit_code == 2
+    assert "Try 'agentbricks eval traces get --help' for help." in stderr
+    assert "python -m mlflow" not in stderr
 
 
 def test_compare_checks_one_metric_and_returns_failure_for_regression(
