@@ -470,3 +470,65 @@ def test_progress_done_message_goes_to_stderr_in_json_mode(monkeypatch):
         pass
     assert buf.getvalue() == ""
     assert err_buf.getvalue().splitlines()[-1] == "  Agent compute is running (waited 0s)"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        10**20,
+        -(10**20),
+        float("nan"),
+        float("inf"),
+        "99999999999999999999",
+        "9" * 400,
+        "9" * 5000,
+        "²",
+        "①",
+    ],
+    ids=[
+        "huge",
+        "huge-negative",
+        "nan",
+        "inf",
+        "huge-string",
+        "400-digit-string",
+        "5000-digit-string",
+        "superscript-digit",
+        "circled-digit",
+    ],
+)
+def test_out_of_range_epoch_millis_render_as_a_dash(value):
+    assert timefmt.parse_timestamp(value) is None
+    assert timefmt.relative(value) == "—"
+    assert timefmt.absolute(value) == "—"
+
+
+@pytest.fixture
+def local_zone(monkeypatch):
+    if not hasattr(time, "tzset"):
+        pytest.skip("time.tzset is not available on this platform")
+
+    def use(zone):
+        monkeypatch.setenv("TZ", zone)
+        time.tzset()
+
+    yield use
+    monkeypatch.undo()
+    time.tzset()
+
+
+@pytest.mark.parametrize(
+    ("zone", "value"),
+    [
+        ("EST5", -62_135_596_800_000),
+        ("EST5", "0001-01-01T00:00:00Z"),
+        ("IST-5:30", 253_402_300_799_000),
+        ("IST-5:30", "9999-12-31T23:59:59Z"),
+    ],
+    ids=["year-1-millis-west", "year-1-iso-west", "year-9999-millis-east", "year-9999-iso-east"],
+)
+def test_absolute_shows_a_dash_when_the_local_time_is_out_of_range(local_zone, zone, value):
+    local_zone(zone)
+
+    assert timefmt.parse_timestamp(value) is not None
+    assert timefmt.absolute(value) == "—"
