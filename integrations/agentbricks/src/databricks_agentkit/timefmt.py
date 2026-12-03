@@ -26,10 +26,15 @@ def parse_timestamp(value: TimestampValue) -> Optional[datetime]:
     if isinstance(value, datetime):
         return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
     if isinstance(value, (int, float)):
-        return datetime.fromtimestamp(value / 1000.0, tz=timezone.utc)
+        return _from_epoch_millis(value)
     if isinstance(value, str):
         if value.isdigit():
-            return datetime.fromtimestamp(int(value) / 1000.0, tz=timezone.utc)
+            try:
+                millis = int(value)
+            except ValueError:
+                # isdigit() also accepts digits int() rejects ("²", "①") and over-long strings.
+                return None
+            return _from_epoch_millis(millis)
         iso = value.replace("Z", "+00:00")
         try:
             dt = datetime.fromisoformat(iso)
@@ -37,6 +42,14 @@ def parse_timestamp(value: TimestampValue) -> Optional[datetime]:
             return None
         return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
     return None
+
+
+def _from_epoch_millis(millis: Union[int, float]) -> Optional[datetime]:
+    try:
+        return datetime.fromtimestamp(millis / 1000.0, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        # NaN, infinity, or an instant outside the platform's representable range.
+        return None
 
 
 def relative(value: TimestampValue, *, now: Optional[datetime] = None) -> str:
@@ -81,5 +94,9 @@ def absolute(value: TimestampValue) -> str:
     dt = parse_timestamp(value)
     if dt is None:
         return "—"
-    local = dt.astimezone()
+    try:
+        local = dt.astimezone()
+    except (OverflowError, OSError, ValueError):
+        # The local time falls outside datetime's range (year 1 west of UTC, year 9999 east of it).
+        return "—"
     return f"{local.strftime('%b')} {local.day}, {local.strftime('%Y, %I:%M %p')}"
