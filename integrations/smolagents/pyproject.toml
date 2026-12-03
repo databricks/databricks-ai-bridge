@@ -22,6 +22,11 @@ dependencies = [
 sandbox = [
     "databricks-sdk[sandbox]>=0.157.0",
 ]
+# Genie One (Databricks managed MCP) tools. mcp<1.22 does not import with current pydantic (floor matches the
+# anthropic integration); mcp 2.0 rewrote the streamable-http transport.
+mcp = [
+    "mcp>=1.24,<2",
+]
 
 [dependency-groups]
 dev = [
