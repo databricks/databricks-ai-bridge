@@ -129,17 +129,41 @@ class MLflowEvalClient:
         )
         return list(result)
 
-    def set_experiment(self, *, name: str | None = None, experiment_id: str | None = None) -> None:
+    def set_experiment(
+        self, *, name: str | None = None, experiment_id: str | None = None
+    ) -> str | None:
+        """Select the run's experiment and return its id, or `None` to keep MLflow's active one."""
         if name is not None:
-            self._mlflow_call(
+            experiment = self._mlflow_call(
                 f"Could not select MLflow experiment {name!r}",
                 lambda: self.module.set_experiment(experiment_name=name),
             )
-        elif experiment_id is not None:
+            return str(experiment.experiment_id)
+        if experiment_id is not None:
             self._mlflow_call(
                 f"Could not select MLflow experiment {experiment_id!r}",
                 lambda: self.module.set_experiment(experiment_id=experiment_id),
             )
+            return experiment_id
+        return None
+
+    def get_registered_scorer(self, name: str, experiment_id: str | None) -> Any | None:
+        """Latest version of a scorer registered in the experiment, or `None` if there is none.
+
+        `experiment_id=None` searches MLflow's active experiment.
+        """
+        from mlflow.exceptions import MlflowException
+        from mlflow.protos.databricks_pb2 import RESOURCE_DOES_NOT_EXIST, ErrorCode
+
+        module = self.module
+        try:
+            return module.genai.scorers.get_scorer(name=name, experiment_id=experiment_id)
+        except MlflowException as error:
+            # Tracking stores report a missing scorer differently; MLflow's own CLI matches the text.
+            missing = error.error_code == ErrorCode.Name(RESOURCE_DOES_NOT_EXIST)
+            if missing or "not found" in str(error).lower():
+                return None
+            raise AgentCliError(f"Could not read registered scorer {name!r}: {error}") from error
 
     def get_run_metrics(self, run_id: str) -> dict[str, float]:
         run = self._mlflow_call(

@@ -263,8 +263,9 @@ _PASSTHROUGHS: tuple[_MLflowPassthrough, ...] = (
         ("scorers", "register-llm-judge"),
         "Register an LLM judge in an experiment.",
         "Register a named LLM judge, written as plain-language instructions, in an experiment. "
-        "Registering an existing name adds a new version. Score saved traces with it by name "
-        "through `agentbricks eval traces evaluate --scorers <name>`.\n\n"
+        "Registering an existing name adds a new version. Use it by name with "
+        "`agentbricks eval --scorer <name>`, `agentbricks eval traces evaluate-local --scorer "
+        "<name>`, or `agentbricks eval traces evaluate --scorers <name>`.\n\n"
         "The judge model is saved at registration. Without `--model`, MLflow picks its default "
         "judge model for the tracking URI. A judge calls a hosted model when it scores and may "
         "incur cost.",
@@ -415,7 +416,10 @@ def _register_passthroughs(group: click.Group) -> None:
     "--scorer",
     "scorer_refs",
     multiple=True,
-    help="Python scorer as `module:callable` or an MLflow built-in scorer. Repeat for multiple scorers.",
+    help=(
+        "Python scorer as `module:callable`, an MLflow built-in scorer, or a judge registered in "
+        "the run's experiment. Repeat for multiple scorers."
+    ),
 )
 @click.option(
     "--experiment",
@@ -575,7 +579,10 @@ def traces(ctx: click.Context, tracking_uri: str | None, warehouse_id: str | Non
     "scorer_refs",
     multiple=True,
     required=True,
-    help="Local scorer as `module:callable`.",
+    help=(
+        "Python scorer as `module:callable`, an MLflow built-in scorer, or a judge registered in "
+        "the experiment. Repeat for multiple scorers."
+    ),
 )
 @click.pass_obj
 def evaluate_local_traces(

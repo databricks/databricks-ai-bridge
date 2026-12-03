@@ -82,7 +82,15 @@ deploy the agent. It writes evaluation runs to MLflow. MLflow may invoke the pre
 validation before evaluating records. A predictor or judge scorer may call a hosted model and incur
 cost. Run from the agent project's Python environment so its dependencies are available. Standalone
 CLI environments can install full GenAI evaluation support with
-`pip install 'databricks-agentbricks[eval]'`.
+`pip install 'databricks-agentbricks[eval]'`. LLM judges that use the Databricks-managed judge model,
+MLflow's default when tracking to a workspace, need the `databricks-agents` package. The `eval` extra
+includes it; in a project environment without it, `agentbricks eval` stops before running the
+predictor and says what to install.
+
+A `--scorer` without a `:` names an MLflow built-in scorer or a scorer registered in the run's
+experiment, such as a judge from `agentbricks eval scorers register-llm-judge`. Built-in names win when
+both exist, as in `agentbricks eval traces evaluate`. Dataset evaluation looks in the `--experiment`
+experiment, or MLflow's active experiment without it.
 
 Each non-empty JSONL line must contain an `inputs` object and may contain an `expectations` object.
 The predictor receives the fields in `inputs` as keyword arguments:
@@ -111,7 +119,7 @@ The dataset evaluation options are:
 | --- | --- | --- | --- | --- |
 | `--data` | JSONL path | - | yes | Dataset with `inputs` and optional `expectations` records. |
 | `--predict` | `module:callable` | - | yes | Project predictor called for each record. |
-| `--scorer` | `module:callable` or built-in name | - | yes | Scorer to run. Repeat for multiple scorers. |
+| `--scorer` | `module:callable`, built-in name, or registered scorer name | - | yes | Scorer to run. Repeat for multiple scorers. |
 | `--experiment`, `--experiment-name` | string | MLflow active/default experiment | no | Experiment for this evaluation run. |
 | `--tracking-uri` | MLflow URI | `MLFLOW_TRACKING_URI` or selected workspace | no | Tracking destination. |
 | `--source` | path | `.` | no | Project directory used to import the predictor and scorers. |
@@ -148,7 +156,8 @@ uv run agentbricks eval traces evaluate-local --experiment-id <experiment-id> \\
   --run-id <run-id> --scorer agent.eval:delivery_date_matches
 ```
 
-`traces evaluate-local` requires `--experiment-id`, one or more `--scorer module:callable` options,
+`traces evaluate-local` requires `--experiment-id`, one or more `--scorer` options (resolved as for
+dataset evaluation, with registered scorers read from `--experiment-id`),
 and exactly one trace selector: repeat `--trace-id`, or pass `--run-id`. The run selector accepts
 `--max-results` (default: 100), the most traces to read for `--run-id`. It re-scores recorded trace
 inputs and outputs without calling the predictor.
@@ -167,9 +176,10 @@ the `scorers` group.
 `scorers register-llm-judge` requires `--name`, `--instructions`, and `--experiment-id`. The
 instructions must reference at least one of `{{ inputs }}`, `{{ outputs }}`, `{{ expectations }}`, or
 `{{ trace }}`. Registering an existing name adds a new version. The judge model is saved at
-registration; without `--model`, MLflow picks its default judge model for the tracking URI. Score
-saved traces with a registered judge through `agentbricks eval traces evaluate --scorers <name>`. A
-judge calls a hosted model when it scores and may incur cost.
+registration; without `--model`, MLflow picks its default judge model for the tracking URI. Use a
+registered judge by name with `agentbricks eval --scorer <name>`, `agentbricks eval traces
+evaluate-local --scorer <name>`, or `agentbricks eval traces evaluate --scorers <name>`. A judge calls
+a hosted model when it scores and may incur cost.
 
 #### `agentbricks eval datasets`
 

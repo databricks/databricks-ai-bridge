@@ -27,7 +27,10 @@ uv run agentbricks eval \
   --experiment my-agent-eval
 ```
 
-Repeat `--scorer` for additional Python scorers or MLflow built-in scorers. Run
+Repeat `--scorer` for additional Python scorers, MLflow built-in scorers, or judges registered in the
+run's experiment with `agentbricks eval scorers register-llm-judge`. A judge that uses the
+Databricks-managed model needs `databricks-agents`; if the CLI reports it missing, add it with the
+project's package manager instead of installing it globally. Run
 `agentbricks eval validate --data eval.jsonl` first to check JSONL structure without importing the
 project or contacting MLflow. `--limit` evaluates only the first records. `--threshold
 metric>=value` or `--threshold metric<=value` makes a metric a quality gate. `--results-csv` writes

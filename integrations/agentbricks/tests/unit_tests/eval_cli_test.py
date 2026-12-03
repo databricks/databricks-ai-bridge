@@ -2,19 +2,28 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import pathlib
 from types import SimpleNamespace
 
 import click
 import mlflow
+import mlflow.genai.judges.utils as judge_utils
 import pytest
 from click.testing import CliRunner
+from mlflow.genai.judges import make_judge
+from mlflow.genai.scorers import Correctness, Safety
 
 import databricks_agentbricks.cli.eval as eval_cli
+import databricks_agentbricks.services.eval_service as eval_service
 from databricks_agentbricks.clients.mlflow_eval_client import MLflowEvalClient
 from databricks_agentbricks.errors import AgentCliError
-from databricks_agentbricks.services.eval_service import load_eval_records, parse_thresholds
+from databricks_agentbricks.services.eval_service import (
+    EvalService,
+    load_eval_records,
+    parse_thresholds,
+)
 
 
 class _Context:
@@ -485,3 +494,128 @@ def test_saved_trace_reads_use_warehouse_from_environment(monkeypatch: pytest.Mo
 def test_threshold_parser_rejects_invalid_specs():
     with pytest.raises(AgentCliError, match="Invalid threshold"):
         parse_thresholds(["accuracy=0.9"])
+
+
+def _experiment(tmp_path: pathlib.Path, name: str) -> str:
+    mlflow.set_tracking_uri(_tracking_uri(tmp_path))
+    return mlflow.create_experiment(name)
+
+
+def _service(tmp_path: pathlib.Path) -> EvalService:
+    return EvalService(MLflowEvalClient(None, tracking_uri=_tracking_uri(tmp_path)), tmp_path)
+
+
+def test_dataset_eval_scores_with_scorer_registered_in_run_experiment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+):
+    module_name, data = _project(tmp_path)
+    experiment_id = _experiment(tmp_path, "registered-scorer-eval")
+    # Local tracking stores only run registered code scorers when this is enabled.
+    monkeypatch.setenv("MLFLOW_SERVER_ENABLE_CUSTOM_SCORERS", "true")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    importlib.import_module(module_name).date_matches.register(experiment_id=experiment_id)
+
+    result = CliRunner().invoke(
+        eval_cli.evaluation,
+        [
+            "--data",
+            str(data),
+            "--predict",
+            f"{module_name}:predict",
+            "--scorer",
+            "date_matches",
+            "--source",
+            str(tmp_path),
+            "--experiment",
+            "registered-scorer-eval",
+            "--tracking-uri",
+            _tracking_uri(tmp_path),
+            "--threshold",
+            "date_matches/mean>=0.4",
+        ],
+        obj=_Context(),
+    )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["metrics"]["date_matches/mean"] == pytest.approx(0.5)
+    assert payload["threshold_checks"][0]["passed"] is True
+
+
+def test_scorer_names_resolve_built_ins_before_registered_judges(tmp_path: pathlib.Path):
+    experiment_id = _experiment(tmp_path, "registered-judges")
+    for name in ("polite", "safety"):
+        make_judge(
+            name=name,
+            instructions="Is {{ outputs }} polite? Answer yes or no.",
+            model="openai:/gpt-4.1-mini",
+            feedback_value_type=str,
+        ).register(experiment_id=experiment_id)
+
+    polite, safety = _service(tmp_path)._load_scorers(["polite", "safety"], experiment_id)
+
+    assert polite.name == "polite"
+    assert polite.instructions == "Is {{ outputs }} polite? Answer yes or no."
+    assert isinstance(safety, Safety)
+
+
+def test_unknown_scorer_name_points_at_experiment(tmp_path: pathlib.Path):
+    experiment_id = _experiment(tmp_path, "no-judges")
+
+    with pytest.raises(AgentCliError, match=f"judge registered in experiment {experiment_id}"):
+        _service(tmp_path)._load_scorers(["missing_judge"], experiment_id)
+
+
+def test_databricks_judge_without_databricks_agents_fails_before_predictor(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+):
+    calls = tmp_path / "predictor-calls.txt"
+    module_name = f"eval_backend_{tmp_path.name.replace('-', '_')}"
+    (tmp_path / f"{module_name}.py").write_text(
+        "def predict(question):\n"
+        f"    open({str(calls)!r}, 'a').write(question)\n"
+        "    return question\n",
+        encoding="utf-8",
+    )
+    data = tmp_path / "eval.jsonl"
+    data.write_text('{"inputs":{"question":"hi"}}\n', encoding="utf-8")
+    monkeypatch.setattr(eval_service, "_databricks_agents_installed", lambda: False)
+    # The Databricks-managed judge is MLflow's default model when tracking to a workspace.
+    monkeypatch.setattr(judge_utils, "get_default_model", lambda: "databricks")
+
+    result = CliRunner().invoke(
+        eval_cli.evaluation,
+        [
+            "--data",
+            str(data),
+            "--predict",
+            f"{module_name}:predict",
+            "--scorer",
+            "correctness",
+            "--source",
+            str(tmp_path),
+            "--tracking-uri",
+            _tracking_uri(tmp_path),
+        ],
+        obj=_Context(),
+    )
+
+    assert result.exit_code != 0
+    assert "requires the `databricks-agents` package" in result.output
+    assert "databricks-agentbricks[eval]" in result.output
+    assert not calls.exists()
+
+
+def test_judge_backend_check_ignores_code_scorers_and_other_models(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+):
+    module_name, _data = _project(tmp_path)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    code_scorer = importlib.import_module(module_name).date_matches
+    monkeypatch.setattr(eval_service, "_databricks_agents_installed", lambda: False)
+
+    eval_service.require_judge_backends(
+        ["code", "openai_judge"], [code_scorer, Correctness(model="openai:/gpt-4.1-mini")]
+    )
+    with pytest.raises(AgentCliError, match="'pinned' uses the Databricks-managed judge"):
+        eval_service.require_judge_backends(["pinned"], [Correctness(model="databricks")])

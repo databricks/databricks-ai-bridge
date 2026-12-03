@@ -37,7 +37,10 @@ loadtest = [
     "locust>=2.31",
 ]
 # The base CLI includes mlflow-skinny; GenAI evaluation requires the full MLflow APIs.
+# databricks-agents backs the Databricks-managed judge, MLflow's default judge model when
+# tracking to a Databricks workspace.
 eval = [
+    "databricks-agents>=1.9.3",
     "mlflow>=3.18.0",
 ]
 # Framework adapters are optional; the CLI, store SDK, and HTTP runtime install by default.

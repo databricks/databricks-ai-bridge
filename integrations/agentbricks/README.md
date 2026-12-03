@@ -218,12 +218,14 @@ uv run agentbricks eval \
   --experiment my-agent-eval
 ```
 
-Repeat `--scorer` for additional Python scorers or built-in MLflow scorer names. Use
+Repeat `--scorer` for additional Python scorers, built-in MLflow scorer names, or the names of judges
+registered in the run's experiment with `agentbricks eval scorers register-llm-judge`. Use
 `agentbricks eval validate --data eval.jsonl` to check the data format without importing the agent.
 You can also score existing MLflow traces without rerunning the predictor. Evaluation creates MLflow
 runs. A predictor or judge scorer may call hosted models and incur cost. Standalone CLI installations
 can install full GenAI evaluation support with `pip install 'databricks-agentbricks[eval]'`; generated
-projects already include MLflow in their framework dependencies. See the [CLI reference](cli.md#agentbricks-eval).
+projects already include MLflow in their framework dependencies. LLM judges that use the Databricks-managed judge model, MLflow's default when tracking to a workspace, need the `databricks-agents` package. The `eval` extra includes it; in a project environment without it, `agentbricks eval` stops before running the predictor and says what to install. See the
+[CLI reference](cli.md#agentbricks-eval).
 
 Memory and session stores are off by default in `agentbricks dev`, even when a store is bound in
 `agent.toml`: the chat app shows "Not connected" for memory, and conversation state stays in

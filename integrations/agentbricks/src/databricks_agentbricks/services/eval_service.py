@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import json
 import math
 import os
@@ -34,8 +35,9 @@ class EvalService:
     ) -> tuple[Any, int]:
         records = load_eval_records(data_path, limit=limit)
         predict_fn = load_python_reference(predict_ref, self._source)
-        scorers = [self._load_scorer(reference) for reference in scorer_refs]
-        self._client.set_experiment(name=experiment_name)
+        # Registered judges resolve in the experiment this run writes to, so select it first.
+        experiment_id = self._client.set_experiment(name=experiment_name)
+        scorers = self._load_scorers(scorer_refs, experiment_id)
         return self._client.evaluate(records, scorers, predict_fn), len(records)
 
     def evaluate_traces(
@@ -68,29 +70,56 @@ class EvalService:
                     )
         if not traces:
             raise AgentCliError("No traces matched the selection.")
-        scorers = [self._load_scorer(reference) for reference in scorer_refs]
         self._client.set_experiment(experiment_id=experiment_id)
+        scorers = self._load_scorers(scorer_refs, experiment_id)
         return self._client.evaluate(traces, scorers), traces
 
-    def _load_scorer(self, reference: str) -> Any:
+    def _load_scorers(self, references: Sequence[str], experiment_id: str | None) -> list[Any]:
+        scorers = [self._load_scorer(reference, experiment_id) for reference in references]
+        # Sets the tracking URI that MLflow's default judge model depends on.
+        self._client.module  # noqa: B018
+        require_judge_backends(references, scorers)
+        return scorers
+
+    def _builtin_scorer(self, reference: str) -> Any | None:
+        scorers_module = getattr(self._client.module.genai, "scorers", None)
+        scorer_base = getattr(scorers_module, "Scorer", None)
+        if scorers_module is None or scorer_base is None:
+            return None
+        names = (reference, "".join(part.capitalize() for part in reference.split("_")))
+        for name in names:
+            value = getattr(scorers_module, name, None)
+            # The module also exports helpers such as `get_scorer`; only scorers count.
+            if isinstance(value, scorer_base) or (
+                isinstance(value, type) and issubclass(value, scorer_base)
+            ):
+                return value
+        return None
+
+    def _load_scorer(self, reference: str, experiment_id: str | None) -> Any:
         if ":" in reference:
             scorer = load_python_reference(reference, self._source)
         else:
-            scorers_module = getattr(self._client.module.genai, "scorers", None)
-            if scorers_module is None:
-                raise AgentCliError(
-                    f"Unknown scorer {reference!r}.",
-                    hint="Use a Python scorer as `module:callable` or list installed scorers.",
-                )
-            names = (reference, "".join(part.capitalize() for part in reference.split("_")))
-            scorer = next(
-                (getattr(scorers_module, name) for name in names if hasattr(scorers_module, name)),
-                None,
-            )
+            # Built-ins win over a registered judge with the same name, as in MLflow's
+            # `traces evaluate`, so a name means the same scorer in both commands.
+            scorer = self._builtin_scorer(reference)
             if scorer is None:
+                scorer = self._client.get_registered_scorer(reference, experiment_id)
+            if scorer is None:
+                where = (
+                    f"experiment {experiment_id}"
+                    if experiment_id
+                    else "the active MLflow experiment"
+                )
+                listed = experiment_id or "<id>"
                 raise AgentCliError(
-                    f"Unknown built-in scorer {reference!r}.",
-                    hint="Run `agentbricks eval scorers list --builtin` to list installed scorers.",
+                    f"Unknown scorer {reference!r}: not a built-in scorer or a judge registered "
+                    f"in {where}.",
+                    hint=(
+                        "Run `agentbricks eval scorers list --builtin` or `agentbricks eval scorers "
+                        f"list --experiment-id {listed}`, or pass a Python scorer as "
+                        "`module:callable`."
+                    ),
                 )
         if isinstance(scorer, type):
             try:
@@ -103,6 +132,50 @@ class EvalService:
         if not callable(scorer):
             raise AgentCliError(f"Scorer {reference!r} is not callable.")
         return scorer
+
+
+# MLflow's name for the Databricks-managed judge, its default model under a Databricks tracking URI.
+_DATABRICKS_JUDGE_MODEL = "databricks"
+
+
+def _databricks_agents_installed() -> bool:
+    try:
+        return importlib.util.find_spec("databricks.agents") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _judge_model(scorer: Any) -> str | None:
+    """The model an LLM judge scores with, or `None` for code scorers."""
+    from mlflow.genai.judges.base import Judge
+
+    if not isinstance(scorer, Judge) or not hasattr(scorer, "model"):
+        return None
+    if scorer.model:
+        return scorer.model
+    from mlflow.genai.judges.utils import get_default_model
+
+    return get_default_model()
+
+
+def require_judge_backends(references: Sequence[str], scorers: Sequence[Any]) -> None:
+    """Fail before the predictor runs when a judge's model backend is not installed.
+
+    Without this, MLflow reports the missing backend only when the judge scores, after the
+    predictor has already been called (and possibly billed) for every record.
+    """
+    if _databricks_agents_installed():
+        return
+    for reference, scorer in zip(references, scorers, strict=True):
+        if _judge_model(scorer) == _DATABRICKS_JUDGE_MODEL:
+            raise AgentCliError(
+                f"Scorer {reference!r} uses the Databricks-managed judge model, which requires "
+                "the `databricks-agents` package.",
+                hint=(
+                    "Install `databricks-agentbricks[eval]`, or add `databricks-agents` to the "
+                    "agent project's dependencies (for example `uv add databricks-agents`)."
+                ),
+            )
 
 
 def load_eval_records(path: pathlib.Path, *, limit: int | None = None) -> list[dict[str, Any]]:
