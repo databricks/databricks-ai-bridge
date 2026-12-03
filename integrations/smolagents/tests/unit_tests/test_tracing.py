@@ -83,3 +83,12 @@ def test_model_call_is_a_chat_model_span(monkeypatch):
     ]
     assert record[0].inputs["messages"] == 1
     assert record[0].outputs["content"] == "pong" and record[0].outputs["output_tokens"] == 1
+
+
+def test_sandbox_code_action_is_a_span(monkeypatch, executor):
+    module, record = fake_mlflow()
+    monkeypatch.setitem(sys.modules, "mlflow", module)
+    executor("x = 2\nx * 21")
+    span = record[-1]
+    assert (span.span_type, span.name) == ("TOOL", "DatabricksSandbox.run_code")
+    assert span.inputs == {"code": "x = 2\nx * 21"} and span.outputs["output"] == "'42'"
