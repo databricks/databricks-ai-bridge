@@ -40,14 +40,12 @@ format.
 
 ## Validation mode
 
-For execution-authorized local/agent reviews, automatically run relevant checks and
-E2E journeys using [validation and evidence](references/validation-evidence.md),
-using package tests, built-wheel CLI suites, and affected live API/workspace tests.
-LiteSwap does not apply to this repository. Post findings and readable evidence
-when posting is authorized. CI in `agentbricks-reviewer.yml` is a static reviewer:
-its network and credential restrictions still apply. Report unavailable required
-validation under **Uncertain findings**, with the concrete affected behavior and
-needed evidence; do not describe static inspection as an E2E pass.
+For authorized execution, prioritize actual CLI/API/UI functional E2E for new and
+regressed behavior using [validation and evidence](references/validation-evidence.md).
+Unit checks support diagnosis and edge cases; required CI still applies. Bridge uses
+built-wheel CLI and live workspace/API suites, not LiteSwap. The CI reviewer remains
+static: report missing required functional evidence under **Uncertain findings**.
+Post readable evidence when authorized.
 
 # Part 1: Coordinator process
 
