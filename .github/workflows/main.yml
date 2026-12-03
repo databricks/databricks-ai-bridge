@@ -351,6 +351,28 @@ jobs:
           uv run --resolution ${{ matrix.uv-resolution }} \
             --exact --group tests pytest --cov --cov-report=term tests/unit_tests
 
+  smolagents_test:
+    runs-on: ubuntu-latest
+    name: "smolagents_test (python: ${{ matrix.python-version }}, uv: ${{ matrix.uv-resolution }})"
+    strategy:
+      matrix:
+        python-version: ["3.10"]
+        uv-resolution: ["lowest-direct", "highest"]
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - name: Install uv
+        uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ matrix.python-version }}
+      - name: Run tests
+        working-directory: integrations/smolagents
+        run: |
+          uv run --resolution ${{ matrix.uv-resolution }} \
+            --exact --group tests --all-extras pytest --cov --cov-report=term tests/unit_tests
+
   agentbricks_test:
     runs-on: ubuntu-latest
     name: "agentbricks_test (python: ${{ matrix.python-version }}, uv: ${{ matrix.uv-resolution }})"
