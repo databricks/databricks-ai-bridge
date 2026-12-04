@@ -28,7 +28,8 @@ uv run agentbricks eval \
 ```
 
 Repeat `--scorer` for additional Python scorers, MLflow built-in scorers, or judges registered in the
-run's experiment with `agentbricks eval scorers register-llm-judge`. A judge that uses the
+run's experiment with `agentbricks eval scorers register-llm-judge`. A yes/no judge logs a
+`<name>/mean` metric, the share of "yes" answers, for `--threshold` and `compare`. A judge that uses the
 Databricks-managed model needs `databricks-agents`; if the CLI reports it missing, add it with the
 project's package manager instead of installing it globally. Run
 `agentbricks eval validate --data eval.jsonl` first to check JSONL structure without importing the

@@ -178,8 +178,11 @@ instructions must reference at least one of `{{ inputs }}`, `{{ outputs }}`, `{{
 `{{ trace }}`. Registering an existing name adds a new version. The judge model is saved at
 registration; without `--model`, MLflow picks its default judge model for the tracking URI. Use a
 registered judge by name with `agentbricks eval --scorer <name>`, `agentbricks eval traces
-evaluate-local --scorer <name>`, or `agentbricks eval traces evaluate --scorers <name>`. A judge calls
-a hosted model when it scores and may incur cost.
+evaluate-local --scorer <name>`, or `agentbricks eval traces evaluate --scorers <name>`. In
+`agentbricks eval` and `traces evaluate-local`, a judge that answers "yes" or "no" logs a
+`<name>/mean` metric ("yes" counts as 1, "no" as 0, and other answers are left out), so
+`--threshold <name>/mean>=0.8` and `agentbricks eval compare --metric <name>/mean` work on it. A judge
+calls a hosted model when it scores and may incur cost.
 
 #### `agentbricks eval datasets`
 

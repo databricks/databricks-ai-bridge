@@ -75,7 +75,10 @@ class EvalService:
         return self._client.evaluate(traces, scorers), traces
 
     def _load_scorers(self, references: Sequence[str], experiment_id: str | None) -> list[Any]:
-        scorers = [self._load_scorer(reference, experiment_id) for reference in references]
+        scorers = [
+            with_yes_no_mean(self._load_scorer(reference, experiment_id))
+            for reference in references
+        ]
         # Sets the tracking URI that MLflow's default judge model depends on.
         self._client.module  # noqa: B018
         require_judge_backends(references, scorers)
@@ -143,6 +146,21 @@ def _databricks_agents_installed() -> bool:
         return importlib.util.find_spec("databricks.agents") is not None
     except (ImportError, ValueError):
         return False
+
+
+def with_yes_no_mean(scorer: Any) -> Any:
+    """Give a text-verdict LLM judge a `<name>/mean` metric, so `--threshold` and `compare` work.
+
+    `make_judge` (and so `agentbricks eval scorers register-llm-judge`) gives judges that return
+    text no aggregations, so MLflow logs no run metric for them. It takes no aggregations
+    argument, so the empty list is never a user's choice. MLflow's mean counts "yes" as 1 and
+    "no" as 0 and leaves out other text, matching the built-in yes/no judges.
+    """
+    from mlflow.genai.judges.base import Judge
+
+    if isinstance(scorer, Judge) and scorer.aggregations == []:
+        return scorer.model_copy(update={"aggregations": ["mean"]})
+    return scorer
 
 
 def _judge_model(scorer: Any) -> str | None:

@@ -634,3 +634,78 @@ def test_judge_backend_check_ignores_code_scorers_and_other_models(
     )
     with pytest.raises(AgentCliError, match="'pinned' uses the Databricks-managed judge"):
         eval_service.require_judge_backends(["pinned"], [Correctness(model="databricks")])
+
+
+def test_text_verdict_judge_yields_a_thresholdable_mean_metric(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+):
+    import mlflow.genai.judges.instructions_judge as instructions_judge
+    from mlflow.entities import Feedback
+
+    experiment_id = _experiment(tmp_path, "text-verdict-judge")
+    # `register-llm-judge` registers text-verdict judges, which MLflow gives no aggregations.
+    make_judge(
+        name="polite",
+        instructions="Is {{ outputs }} polite? Answer yes or no.",
+        model="openai:/gpt-4.1-mini",
+        feedback_value_type=str,
+    ).register(experiment_id=experiment_id)
+    # Stands in for the hosted judge model so the test makes no network call.
+    monkeypatch.setattr(
+        instructions_judge,
+        "invoke_judge_model",
+        lambda *args, **kwargs: Feedback(
+            name="polite", value="no" if "rude" in str(args) + str(kwargs) else "yes"
+        ),
+    )
+    module_name = f"eval_verdict_{tmp_path.name.replace('-', '_')}"
+    (tmp_path / f"{module_name}.py").write_text(
+        "def predict(question):\n    return 'rude' if 'rude' in question else 'thanks'\n",
+        encoding="utf-8",
+    )
+    data = tmp_path / "eval.jsonl"
+    data.write_text(
+        '{"inputs":{"question":"hi"}}\n{"inputs":{"question":"be rude"}}\n', encoding="utf-8"
+    )
+
+    def run(threshold: str):
+        return CliRunner().invoke(
+            eval_cli.evaluation,
+            [
+                "--data",
+                str(data),
+                "--predict",
+                f"{module_name}:predict",
+                "--scorer",
+                "polite",
+                "--source",
+                str(tmp_path),
+                "--experiment",
+                "text-verdict-judge",
+                "--tracking-uri",
+                _tracking_uri(tmp_path),
+                "--threshold",
+                threshold,
+            ],
+            obj=_Context(),
+        )
+
+    passing, failing = run("polite/mean>=0.5"), run("polite/mean>=0.9")
+
+    assert passing.exit_code == 0, passing.output
+    assert json.loads(passing.stdout)["metrics"] == {"polite/mean": pytest.approx(0.5)}
+    assert failing.exit_code == 1, failing.output
+    assert json.loads(failing.stdout)["threshold_checks"][0]["actual"] == pytest.approx(0.5)
+
+
+def test_yes_no_mean_leaves_other_scorers_unchanged():
+    numeric_judge = make_judge(
+        name="score",
+        instructions="Rate {{ outputs }} from 1 to 5.",
+        model="openai:/gpt-4.1-mini",
+        feedback_value_type=int,
+    )
+    built_in = Correctness(model="openai:/gpt-4.1-mini")
+
+    assert eval_service.with_yes_no_mean(numeric_judge).aggregations == ["mean"]
+    assert eval_service.with_yes_no_mean(built_in).aggregations is None
