@@ -127,7 +127,10 @@ class Scope:
                 hint=f"Supported scope kinds: {', '.join(sorted(supported_kinds))}.",
             )
         if self.permission not in _SUPPORTED_PERMISSIONS:
-            raise AgentCliError(f"Unsupported sandbox permission {self.permission!r}.")
+            raise AgentCliError(
+                f"Unsupported sandbox permission {self.permission!r}.",
+                hint=f"Supported permissions: {', '.join(sorted(_SUPPORTED_PERMISSIONS))}.",
+            )
         _three_part_name(self.value, f"{self.kind} scope")
 
     @classmethod
@@ -197,10 +200,13 @@ class ToolSpec:
             raise AgentCliError(str(exc)) from exc
         kind = self.source.kind
         if self.auth is not None and self.auth not in ("user", "app"):
-            raise AgentCliError("Tool auth must be 'user' or 'app'.")
+            raise AgentCliError(
+                f"Tool {self.id!r}: auth must be 'user' or 'app', got {self.auth!r}."
+            )
         if kind != "sandbox" and self.policy.databricks_access_token_included:
             raise AgentCliError(
-                "Only sandbox bindings accept policy.databricks_access_token_included."
+                f"Tool {self.id!r}: only sandbox bindings accept "
+                "policy.databricks_access_token_included."
             )
         if kind in {"genie_one", "genie_agent"}:
             return
@@ -208,26 +214,33 @@ class ToolSpec:
             raise AgentCliError(f"Invalid tool id {self.id!r}.")
         if kind == "sandbox":
             if self.source.service != "system.ai.sandbox":
-                raise AgentCliError("Sandbox tools must bind system.ai.sandbox.")
+                raise AgentCliError(
+                    f"Tool {self.id!r}: sandbox tools must bind system.ai.sandbox, "
+                    f"got {self.source.service!r}."
+                )
         elif kind == "mcp":
             if self.source.service is None:
-                raise AgentCliError("MCP tools require a service.")
+                raise AgentCliError(f"Tool {self.id!r}: MCP tools require a service.")
             _three_part_name(self.source.service, "MCP service")
             if self.policy.downscope:
-                raise AgentCliError("Generic MCP tools do not accept sandbox scopes.")
+                raise AgentCliError(
+                    f"Tool {self.id!r}: generic MCP tools do not accept sandbox scopes."
+                )
         elif kind == "uc_function":
             if self.source.function is None:
-                raise AgentCliError("UC function tools require a function name.")
+                raise AgentCliError(f"Tool {self.id!r}: UC function tools require a function name.")
             _three_part_name(self.source.function, "UC function")
             if self.policy.downscope:
-                raise AgentCliError("UC function tools do not accept sandbox scopes.")
+                raise AgentCliError(
+                    f"Tool {self.id!r}: UC function tools do not accept sandbox scopes."
+                )
         elif kind == "python":
             raise AgentCliError(
                 "Python tools are code-first and cannot be declared in agent.toml.",
                 hint="Remove this entry and wire the tool through framework-native agent code.",
             )
         else:
-            raise AgentCliError(f"Unsupported tool source kind {kind!r}.")
+            raise AgentCliError(f"Tool {self.id!r}: unsupported tool source kind {kind!r}.")
 
     @classmethod
     def sandbox(
@@ -393,16 +406,16 @@ def _tool_from_manifest(value: object) -> ToolSpec:
     if not isinstance(value, Mapping):
         raise AgentCliError("Each agent.toml tool must be a TOML table.")
     value = cast(Mapping[str, Any], value)
+    tool_id = _required_string(value.get("id"), "an id")
     source = value.get("source")
     if not isinstance(source, Mapping):
-        raise AgentCliError("Each agent.toml tool must declare a source table.")
+        raise AgentCliError(f"agent.toml tool {tool_id!r} must declare a source table.")
     source = cast(Mapping[str, Any], source)
-    kind = _required_string(source.get("kind"), "a source kind")
+    kind = _required_string(source.get("kind"), f"a source kind for tool {tool_id!r}")
     policy_value = value.get("policy", {})
     if not isinstance(policy_value, Mapping):
-        raise AgentCliError("Tool policy must be a TOML table.")
+        raise AgentCliError(f"Tool {tool_id!r}: policy must be a TOML table.")
     policy_value = cast(Mapping[str, Any], policy_value)
-    tool_id = _required_string(value.get("id"), "an id")
     try:
         tool_manifest.validate_genie_source(
             tool_id, source, has_downscope="downscope" in policy_value
@@ -411,14 +424,19 @@ def _tool_from_manifest(value: object) -> ToolSpec:
         raise AgentCliError(str(exc)) from exc
     downscope_value = policy_value.get("downscope", [])
     if not isinstance(downscope_value, list):
-        raise AgentCliError("Tool policy downscope must be an array.")
+        raise AgentCliError(f"Tool {tool_id!r}: policy downscope must be an array.")
     if downscope_value and not tool_manifest.SANDBOX_DOWNSCOPE_ENABLED:
         raise AgentCliError(tool_manifest.downscope_unsupported_message(tool_id))
     databricks_access_token_included = policy_value.get("databricks_access_token_included", False)
     if not isinstance(databricks_access_token_included, bool):
-        raise AgentCliError("Tool policy databricks_access_token_included must be a boolean.")
+        raise AgentCliError(
+            f"Tool {tool_id!r}: policy databricks_access_token_included must be a boolean."
+        )
     if kind != "sandbox" and "databricks_access_token_included" in policy_value:
-        raise AgentCliError("Only sandbox bindings accept policy.databricks_access_token_included.")
+        raise AgentCliError(
+            f"Tool {tool_id!r}: only sandbox bindings accept "
+            "policy.databricks_access_token_included."
+        )
     return ToolSpec(
         id=tool_id,
         source=ToolSource(

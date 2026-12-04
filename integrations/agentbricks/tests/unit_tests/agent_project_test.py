@@ -609,6 +609,64 @@ def test_tool_spec_rejects_invalid_resources(factory, message: str):
         factory()
 
 
+_TWO_TOOLS = """schema_version = 1
+
+[agent]
+framework = "langgraph"
+server = "agentbricks"
+
+[[tools]]
+id = "web"
+source = {{ kind = "mcp", service = "system.ai.web_search" }}
+
+[[tools]]
+{second}
+"""
+
+
+@pytest.mark.parametrize(
+    ("second_tool", "message"),
+    [
+        (
+            'id = "lookup"\nauth = "admin"\nsource = { kind = "mcp", service = "main.tools.mcp" }',
+            "Tool 'lookup': auth must be 'user' or 'app', got 'admin'.",
+        ),
+        (
+            'id = "lookup"\nsource = { kind = "mcp" }',
+            "Tool 'lookup': MCP tools require a service.",
+        ),
+        (
+            'id = "lookup"\nsource = { service = "main.tools.mcp" }',
+            "agent.toml must declare a source kind for tool 'lookup'.",
+        ),
+        (
+            'id = "lookup"\nsource = { kind = "uc_function" }',
+            "Tool 'lookup': UC function tools require a function name.",
+        ),
+        (
+            'id = "lookup"\nsource = { kind = "sandbox", service = "main.tools.sandbox" }',
+            "Tool 'lookup': sandbox tools must bind system.ai.sandbox, got 'main.tools.sandbox'.",
+        ),
+    ],
+)
+def test_load_names_the_tool_whose_entry_is_invalid(
+    tmp_path: pathlib.Path, second_tool: str, message: str
+):
+    _write_manifest(tmp_path, _TWO_TOOLS.format(second=second_tool))
+
+    with pytest.raises(AgentCliError) as error:
+        AgentProject.load(tmp_path)
+
+    assert error.value.message == message
+
+
+def test_scope_lists_the_supported_permissions_when_rejecting_one():
+    with pytest.raises(AgentCliError, match="Unsupported sandbox permission 'write'") as error:
+        Scope.volume("main.default.files", permission="write")
+
+    assert error.value.hint == "Supported permissions: read_only, read_write."
+
+
 def test_load_rejects_unsupported_schema_before_mutation(tmp_path: pathlib.Path):
     path = _write_manifest(tmp_path, 'schema_version = 2\n\n[agent]\nframework = "openai"\n')
     before = path.read_text(encoding="utf-8")
