@@ -293,18 +293,26 @@ class DatabricksSessionStoreSaver(BaseCheckpointSaver[str]):
         before: RunnableConfig | None = None,
         limit: Optional[int] = None,
     ) -> Iterator[CheckpointTuple]:
-        """Yield stored checkpoints newest-first, honoring ``before``/``limit``."""
+        """Yield stored checkpoints newest-first, honoring the config's ``checkpoint_id``,
+        ``filter`` (metadata equality), ``before`` and ``limit`` like LangGraph's InMemorySaver."""
         if config is None:
             raise ValueError("config with a thread_id is required to list checkpoints")
         thread_id, actor_id, checkpoint_ns = _parse_config(config)
         session = self._resolve_session(thread_id, actor_id, checkpoint_ns)
         checkpoints, writes_by_ckpt, channel_data = self._read(session)
 
+        config_checkpoint_id = get_checkpoint_id(config)
         before_id = get_checkpoint_id(before) if before else None
         count = 0
         for checkpoint_id in sorted(checkpoints, reverse=True):
+            if config_checkpoint_id and checkpoint_id != config_checkpoint_id:
+                continue
             if before_id and checkpoint_id >= before_id:
                 continue
+            if filter:
+                metadata = self._deserialize(checkpoints[checkpoint_id]["metadata"])
+                if not all(metadata.get(key) == value for key, value in filter.items()):
+                    continue
             if limit is not None and count >= limit:
                 break
             yield self._build_tuple(
