@@ -3,6 +3,11 @@
 from typing import Any
 
 import pytest
+
+# The unit job installs only the `tests` group; langgraph comes with the `langgraph` extra, which the
+# framework job installs.
+pytest.importorskip("langgraph", reason="Requires databricks-agentbricks[langgraph]")
+
 from langgraph.checkpoint.base import BaseCheckpointSaver, empty_checkpoint
 from langgraph.checkpoint.memory import InMemorySaver
 from template_history_fixtures import SessionStoreTransport
