@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import pathlib
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import click
@@ -515,9 +518,17 @@ def test_dataset_eval_scores_with_scorer_registered_in_run_experiment(
     monkeypatch.syspath_prepend(str(tmp_path))
     importlib.import_module(module_name).date_matches.register(experiment_id=experiment_id)
 
-    result = CliRunner().invoke(
-        eval_cli.evaluation,
+    # A fresh process, as in real use: MLflow refuses to run registered scorer code in a process it
+    # has classified as a tracking server, and it classifies once, when `mlflow.server` is first
+    # imported with uvicorn already loaded. Other tests in this process can leave both behind.
+    result = subprocess.run(
         [
+            sys.executable,
+            "-c",
+            "from databricks_agentbricks.cli import main; main()",
+            "--output",
+            "json",
+            "eval",
             "--data",
             str(data),
             "--predict",
@@ -533,10 +544,14 @@ def test_dataset_eval_scores_with_scorer_registered_in_run_experiment(
             "--threshold",
             "date_matches/mean>=0.4",
         ],
-        obj=_Context(),
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "AGENTBRICKS_DISABLE_AGENT_HINT": "1"},
+        timeout=300,
     )
 
-    assert result.exit_code == 0, result.output
+    assert result.returncode == 0, result.stdout + result.stderr
     payload = json.loads(result.stdout)
     assert payload["metrics"]["date_matches/mean"] == pytest.approx(0.5)
     assert payload["threshold_checks"][0]["passed"] is True
