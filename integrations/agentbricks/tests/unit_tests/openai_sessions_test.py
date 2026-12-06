@@ -5,6 +5,8 @@ from typing import Any, cast
 
 import pytest
 
+pytest.importorskip("agents", reason="Requires databricks-agentbricks[openai]")
+
 from databricks_agentkit.openai.sessions import DatabricksSessionStore
 from databricks_agentkit.runtime.session_store_client import SessionStoreClient
 
