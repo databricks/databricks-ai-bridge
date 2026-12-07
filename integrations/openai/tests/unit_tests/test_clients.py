@@ -33,6 +33,7 @@ def mock_workspace_client():
 
     # Mock the authenticate method to return headers
     mock_client.config.authenticate.return_value = {"Authorization": "Bearer test-token-123"}
+    mock_client.config.workspace_id = None
 
     return mock_client
 
@@ -44,6 +45,7 @@ def mock_workspace_client_with_oauth():
     mock_client.config.host = "https://test.databricks.com"
     mock_client.config.authenticate.return_value = {"Authorization": "Bearer oauth-token"}
     mock_client.config.oauth_token.return_value = "oauth-token"
+    mock_client.config.workspace_id = None
 
     # Mock app lookup
     mock_app = MagicMock()
@@ -60,6 +62,7 @@ def mock_workspace_client_no_oauth():
     mock_client.config.host = "https://test.databricks.com"
     mock_client.config.authenticate.return_value = {"Authorization": "Bearer pat-token"}
     mock_client.config.oauth_token.side_effect = Exception("No OAuth token available")
+    mock_client.config.workspace_id = None
 
     return mock_client
 
@@ -77,6 +80,7 @@ class TestDatabricksOpenAI:
             mock_client = MagicMock(spec=WorkspaceClient)
             mock_client.config.host = "https://default.databricks.com"
             mock_client.config.authenticate.return_value = {"Authorization": "Bearer default-token"}
+            mock_client.config.workspace_id = None
             mock_ws_client_class.return_value = mock_client
 
             client = DatabricksOpenAI()
@@ -98,6 +102,7 @@ class TestDatabricksOpenAI:
             mock_client = MagicMock(spec=WorkspaceClient)
             mock_client.config.host = "https://default.databricks.com"
             mock_client.config.authenticate.return_value = {"Authorization": "Bearer token"}
+            mock_client.config.workspace_id = None
             mock_ws_client_class.return_value = mock_client
 
             client = DatabricksOpenAI()
@@ -147,6 +152,7 @@ class TestAsyncDatabricksOpenAI:
             mock_client = MagicMock(spec=WorkspaceClient)
             mock_client.config.host = "https://default.databricks.com"
             mock_client.config.authenticate.return_value = {"Authorization": "Bearer default-token"}
+            mock_client.config.workspace_id = None
             mock_ws_client_class.return_value = mock_client
 
             client = AsyncDatabricksOpenAI()
@@ -186,6 +192,99 @@ class TestAsyncDatabricksOpenAI:
             ).follow_redirects
             is False
         )
+
+
+_WORKSPACE_ID_HEADER = "X-Databricks-Workspace-Id"
+_UNIFIED_WORKSPACE_ID = "1234567890"
+
+
+def _authenticate_request(http_client, extra_headers: dict[str, str] | None = None):
+    request = Request(
+        "POST",
+        "https://test.databricks.com/serving-endpoints/chat/completions",
+        headers=extra_headers,
+    )
+    assert http_client.auth is not None
+    return next(http_client.auth.auth_flow(request))
+
+
+class TestWorkspaceIdHeader:
+    """Unified-host profiles need X-Databricks-Workspace-Id (issue #926)."""
+
+    def test_sync_sends_workspace_id_when_set(self, mock_workspace_client):
+        mock_workspace_client.config.workspace_id = _UNIFIED_WORKSPACE_ID
+        authenticated = _authenticate_request(_get_authorized_http_client(mock_workspace_client))
+
+        assert authenticated.headers["Authorization"] == "Bearer test-token-123"
+        assert authenticated.headers[_WORKSPACE_ID_HEADER] == _UNIFIED_WORKSPACE_ID
+
+    def test_async_sends_workspace_id_when_set(self, mock_workspace_client):
+        mock_workspace_client.config.workspace_id = _UNIFIED_WORKSPACE_ID
+        authenticated = _authenticate_request(
+            _get_authorized_async_http_client(mock_workspace_client)
+        )
+
+        assert authenticated.headers["Authorization"] == "Bearer test-token-123"
+        assert authenticated.headers[_WORKSPACE_ID_HEADER] == _UNIFIED_WORKSPACE_ID
+
+    def test_sync_omits_header_when_workspace_id_is_none(self, mock_workspace_client):
+        mock_workspace_client.config.workspace_id = None
+        authenticated = _authenticate_request(_get_authorized_http_client(mock_workspace_client))
+
+        assert authenticated.headers["Authorization"] == "Bearer test-token-123"
+        assert _WORKSPACE_ID_HEADER not in authenticated.headers
+
+    def test_async_omits_header_when_workspace_id_is_none(self, mock_workspace_client):
+        mock_workspace_client.config.workspace_id = None
+        authenticated = _authenticate_request(
+            _get_authorized_async_http_client(mock_workspace_client)
+        )
+
+        assert authenticated.headers["Authorization"] == "Bearer test-token-123"
+        assert _WORKSPACE_ID_HEADER not in authenticated.headers
+
+    def test_does_not_clobber_caller_workspace_id_header(self, mock_workspace_client):
+        mock_workspace_client.config.workspace_id = _UNIFIED_WORKSPACE_ID
+        authenticated = _authenticate_request(
+            _get_authorized_http_client(mock_workspace_client),
+            extra_headers={_WORKSPACE_ID_HEADER: "caller-supplied"},
+        )
+
+        assert authenticated.headers[_WORKSPACE_ID_HEADER] == "caller-supplied"
+        assert authenticated.headers["Authorization"] == "Bearer test-token-123"
+
+    def test_sync_http_client_sends_header_on_request(self, mock_workspace_client):
+        mock_workspace_client.config.workspace_id = _UNIFIED_WORKSPACE_ID
+        seen: dict[str, str | None] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen["authorization"] = request.headers.get("Authorization")
+            seen["workspace_id"] = request.headers.get(_WORKSPACE_ID_HEADER)
+            return httpx.Response(200, json={"ok": True})
+
+        auth = _get_authorized_http_client(mock_workspace_client).auth
+        with httpx.Client(auth=auth, transport=httpx.MockTransport(handler)) as client:
+            client.post("https://test.databricks.com/serving-endpoints/chat/completions")
+
+        assert seen["authorization"] == "Bearer test-token-123"
+        assert seen["workspace_id"] == _UNIFIED_WORKSPACE_ID
+
+    @pytest.mark.asyncio
+    async def test_async_http_client_sends_header_on_request(self, mock_workspace_client):
+        mock_workspace_client.config.workspace_id = _UNIFIED_WORKSPACE_ID
+        seen: dict[str, str | None] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen["authorization"] = request.headers.get("Authorization")
+            seen["workspace_id"] = request.headers.get(_WORKSPACE_ID_HEADER)
+            return httpx.Response(200, json={"ok": True})
+
+        auth = _get_authorized_async_http_client(mock_workspace_client).auth
+        async with httpx.AsyncClient(auth=auth, transport=httpx.MockTransport(handler)) as client:
+            await client.post("https://test.databricks.com/serving-endpoints/chat/completions")
+
+        assert seen["authorization"] == "Bearer test-token-123"
+        assert seen["workspace_id"] == _UNIFIED_WORKSPACE_ID
 
 
 class TestDatabricksOpenAIKwargForwarding:
@@ -780,6 +879,7 @@ def _mock_workspace_client():
     mock_client = MagicMock(spec=WorkspaceClient)
     mock_client.config.host = "https://test.databricks.com"
     mock_client.config.authenticate.return_value = {"Authorization": "Bearer token"}
+    mock_client.config.workspace_id = None
     return mock_client
 
 

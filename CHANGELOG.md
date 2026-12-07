@@ -1,5 +1,10 @@
 # CHANGELOG
 
+## databricks-openai 0.19.1 (unreleased)
+
+### Bug Fixes
+- databricks-openai: send `X-Databricks-Workspace-Id` on OpenAI-compatible requests when `workspace_id` is set, so unified-host profiles no longer redirect to `/login` (#926)
+
 ## databricks-anthropic 0.1.0 (unreleased)
 
 ### New Features
