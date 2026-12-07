@@ -468,6 +468,7 @@ jobs:
           # Drop the skill's YAML front matter; the prompt needs only the body.
           if rules.startswith("---\n"):
               rules = rules.split("\n---\n", 1)[1]
+          rules += "\n\n" + pathlib.Path(os.environ["GITHUB_WORKSPACE"], ".claude/skills/agentbricks-review/references/validation-evidence.md").read_text()
           workspace = pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve()
           changed_paths = json.loads(pathlib.Path("/tmp/pr_changed_paths.json").read_text())
           candidates = {workspace / "REVIEW.md"}
