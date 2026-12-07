@@ -344,9 +344,7 @@ async def test_poll_schedule_holds_1s_then_backs_off(client, monkeypatch):
         ),
     )
 
-    responses = iter(
-        [_response(status="EXECUTING_QUERY")] * 35 + [_response(status="COMPLETED")]
-    )
+    responses = iter([_response(status="EXECUTING_QUERY")] * 35 + [_response(status="COMPLETED")])
     client.genie.get_message.side_effect = lambda *_: next(responses)
 
     answer = await genie.GenieAgent(SPACE, wait_seconds=500.0).poll(CONVERSATION, MESSAGE)

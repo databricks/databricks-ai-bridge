@@ -1278,9 +1278,7 @@ async def test_async_poll_for_result_suggested_questions(async_genie, mock_works
 
 
 @pytest.mark.asyncio
-async def test_async_genie_uses_asyncio_sleep_not_time_sleep(
-    async_genie, mock_workspace_client
-):
+async def test_async_genie_uses_asyncio_sleep_not_time_sleep(async_genie, mock_workspace_client):
     """Verify the async path uses asyncio.sleep, not time.sleep (event loop safe)."""
     sleep_calls = []
 
