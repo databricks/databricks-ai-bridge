@@ -14,7 +14,14 @@ import random
 import time
 from typing import Any, Iterator
 
+import requests
+from databricks.sdk import _base_client
 from databricks.sdk.errors import TooManyRequests
+from urllib3.exceptions import ConnectTimeoutError, MaxRetryError
+
+# The SDK's own body serializer (datetimes, Enums, SDK and protobuf values), so items it accepted
+# before still serialize; plain JSON where an SDK version doesn't have it.
+_json_default = getattr(_base_client, "_json_default", None)
 
 # The SDK's own default retry budget, used when the client doesn't expose its configured one.
 _DEFAULT_RETRY_TIMEOUT_S = 300
@@ -33,13 +40,26 @@ class _SingleUseBody:
         return len(self._payload)
 
 
+def _never_sent(exc: BaseException) -> bool:
+    """Whether the request failed before reaching the server (refused, DNS, connect timeout)."""
+    if isinstance(exc, requests.ConnectTimeout):
+        return True
+    if not isinstance(exc, requests.ConnectionError) or not exc.args:
+        return False
+    # requests wraps a failed connect as MaxRetryError(reason=NewConnectionError, a
+    # ConnectTimeoutError); a reset after the request was sent is a ProtocolError instead.
+    cause = exc.args[0]
+    return isinstance(cause, MaxRetryError) and isinstance(cause.reason, ConnectTimeoutError)
+
+
 def post_without_replay(api_client: Any, path: str, body: dict[str, Any]) -> Any:
     """POST ``body`` to ``path`` once; a lost response raises instead of being resent.
 
-    Only a 429 is retried: the server rejected it before doing any work, so resending can't apply
-    the request twice. It is retried within the SDK's configured retry budget, as the SDK would.
+    Only failures where the server did no work are retried: a 429 (it rejected the request) and a
+    connection that never opened. They are retried within the SDK's configured retry budget, as
+    the SDK would.
     """
-    payload = json.dumps(body, allow_nan=False).encode("utf-8")
+    payload = json.dumps(body, allow_nan=False, default=_json_default).encode("utf-8")
     budget = getattr(getattr(api_client, "_api_client", None), "_retry_timeout_seconds", None)
     deadline = time.monotonic() + (budget or _DEFAULT_RETRY_TIMEOUT_S)
     attempt = 1
@@ -51,8 +71,15 @@ def post_without_replay(api_client: Any, path: str, body: dict[str, Any]) -> Any
                 headers={"Content-Type": "application/json"},
                 data=_SingleUseBody(payload),
             )
-        except TooManyRequests as exc:
-            wait = exc.retry_after_secs if exc.retry_after_secs is not None else min(10, attempt)
+        except Exception as exc:
+            # The SDK sets retry_after_secs only from a 429 or 503 response; a TooManyRequests
+            # mapped from an error code on another status is not a throttle.
+            if isinstance(exc, TooManyRequests) and exc.retry_after_secs is not None:
+                wait = exc.retry_after_secs
+            elif _never_sent(exc):
+                wait = min(10, attempt)
+            else:
+                raise
             if time.monotonic() + wait >= deadline:
                 raise
             time.sleep(wait + random.random())
