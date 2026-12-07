@@ -679,8 +679,9 @@ In an agent configured with `server = "agentbricks"`, add the memory tools so th
   paths, or only the ones saved under `session_id`.
 - `forget(fact, topic, session_id=None)` removes a matching fact from every memory at the path, or
   only from the one saved under `session_id`, and deletes a memory once no facts remain.
-- `list_memories(session_id=None)` lists each memory's path, its session if it has one, and how
-  many facts it holds, optionally only for one session.
+- `list_memories(session_id=None)` lists each memory's path, its session if it has one, and the
+  facts it holds (up to 20 per memory), optionally only for one session. It is how the model answers
+  "what do you know about me", which has no keyword for `recall` to match.
 
 `remember` writes memories without a `session_id`; memories saved under a session are labeled with
 it in `recall` and `list_memories`. `memory_tools` resolves the store from the `[memory_store]`
