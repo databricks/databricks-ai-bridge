@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import os
+import time
+from typing import Any
 
 from databricks.sdk import WorkspaceClient
+from databricks.sdk.errors.platform import TooManyRequests
 
 
 def workspace_headers() -> dict[str, str]:
@@ -25,3 +28,35 @@ def workspace_client() -> WorkspaceClient:
     if not headers:
         return WorkspaceClient()
     return WorkspaceClient(custom_headers=headers)
+
+
+# Only a 429 is known not to have run. The SDK also sets retry_after_secs on 503s, and a 503 can follow a
+# call the server already applied, so those are not retried.
+_MAX_THROTTLE_ATTEMPTS = 3
+_MAX_THROTTLE_SLEEP_S = 10
+
+
+def post_once(api_client: Any, path: str, *, body: dict[str, Any]) -> dict[str, Any]:
+    """POST a non-idempotent call once, outside the SDK's retry loop.
+
+    ``ApiClient.do`` replays a POST whose connection drops (every SDK version) or times out (SDK
+    before 0.172). A call that committed before its response was lost would then run twice, so this
+    sends the request through the transport beneath that loop. Errors still surface as the SDK's own
+    exceptions. A 429 is retried after its Retry-After delay, since the server did not run it.
+    """
+    transport = api_client._api_client
+    headers = {**api_client._cfg._custom_headers, "User-Agent": transport._user_agent_base}
+    url = f"{api_client._cfg.host}{path}"
+    for attempt in range(1, _MAX_THROTTLE_ATTEMPTS + 1):
+        try:
+            response = transport._perform("POST", url, headers=headers, body=body)
+        except Exception as err:  # noqa: BLE001 - only throttling is retried; everything else re-raises
+            retry_after = getattr(err, "retry_after_secs", None)
+            if not isinstance(err, TooManyRequests) or retry_after is None:
+                raise
+            if attempt == _MAX_THROTTLE_ATTEMPTS:
+                raise
+            time.sleep(min(retry_after, _MAX_THROTTLE_SLEEP_S))
+            continue
+        return (response.json() if response.content else None) or {}
+    raise AssertionError("unreachable")
