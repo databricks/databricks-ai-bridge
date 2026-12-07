@@ -162,7 +162,8 @@ class GenieAgent:
         self, client: Any, conversation_id: str, message_id: str, *, deadline: float
     ) -> dict[str, Any]:
         reference = self._reference(client, conversation_id, message_id)
-        delay = 2.0
+        start = time.monotonic()
+        delay = 1.0
         message: dict[str, Any] = {"status": "IN_PROGRESS"}
         while (remaining := deadline - time.monotonic()) > 0:
             try:
@@ -180,7 +181,8 @@ class GenieAgent:
             remaining = deadline - time.monotonic()
             if remaining > 0:
                 await asyncio.sleep(min(delay, remaining))
-            delay = min(delay * 2, 30.0)
+            elapsed = time.monotonic() - start
+            delay = 1.0 if elapsed < 30.0 else min(delay * 2, 10.0)
         return {**message, **reference, "timed_out": True}
 
     async def query_result(
