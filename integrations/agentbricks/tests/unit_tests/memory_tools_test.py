@@ -521,8 +521,12 @@ async def test_list_memories_shows_paths_sessions_fact_counts_and_descriptions(f
     assert result.splitlines() == [
         "/a/old.md (0 facts)",
         "/preferences.md (1 fact)",
+        "  User prefers email.",
         "/preferences.md [session s1] (1 fact)",
+        "  Session-only fact.",
         "/projects.md (2 facts): Ongoing work",
+        "  Billing migration.",
+        "  Q3 launch.",
     ]
 
 
@@ -537,7 +541,7 @@ async def test_list_memories_lists_one_session_when_given(framework, api, sessio
         _tools(framework)["list_memories"], {"session_id": session_id}, framework
     )
 
-    assert result == "/preferences.md [session s1] (1 fact)"
+    assert result == "/preferences.md [session s1] (1 fact)\n  Session-only fact."
 
 
 @pytest.mark.asyncio
@@ -548,7 +552,8 @@ async def test_list_memories_reads_every_page(framework, api):
 
     result = await _invoke(_tools(framework)["list_memories"], {}, framework)
 
-    assert result.splitlines() == [f"/topic-{index}.md (1 fact)" for index in range(5)]
+    headers = [line for line in result.splitlines() if not line.startswith("  ")]
+    assert headers == [f"/topic-{index}.md (1 fact)" for index in range(5)]
     assert api.calls.count("list") == 3
 
 
@@ -558,11 +563,12 @@ async def test_list_memories_caps_the_output(framework, api):
         api.seed(f"/topic-{index:03d}.md", "Fact.")
 
     lines = (await _invoke(_tools(framework)["list_memories"], {}, framework)).splitlines()
+    headers = [line for line in lines if not line.startswith("  ")]
 
-    assert len(lines) == 101
-    assert lines[0] == "/topic-000.md (1 fact)"
-    assert lines[99] == "/topic-099.md (1 fact)"
-    assert lines[100] == "…and 3 more."
+    assert len(headers) == 101
+    assert headers[0] == "/topic-000.md (1 fact)"
+    assert headers[99] == "/topic-099.md (1 fact)"
+    assert headers[100] == "…and 3 more."
 
 
 @pytest.mark.asyncio
@@ -572,3 +578,31 @@ async def test_list_memories_with_an_empty_store(framework, api):
     result = await _invoke(_tools(framework)["list_memories"], {}, framework)
 
     assert result == "No memories yet."
+
+
+@pytest.mark.asyncio
+async def test_list_memories_answers_what_is_known_after_a_forget(framework, api):
+    # "What do you know about me?" has no keyword for recall to match, so the listing itself has to
+    # carry the facts: after forgetting one preference, the other is still readable.
+    api.seed("/preferences.md", "Is vegetarian.\nPrefers meetings before noon.")
+    tools = _tools(framework)
+    await _invoke(
+        tools["forget"],
+        {"fact": "Prefers meetings before noon.", "topic": "preferences"},
+        framework,
+    )
+
+    result = await _invoke(tools["list_memories"], {}, framework)
+
+    assert result == "/preferences.md (1 fact)\n  Is vegetarian."
+
+
+@pytest.mark.asyncio
+async def test_list_memories_caps_the_facts_shown_per_memory(framework, api):
+    api.seed("/log.md", "\n".join(f"Fact {index}." for index in range(25)))
+
+    lines = (await _invoke(_tools(framework)["list_memories"], {}, framework)).splitlines()
+
+    assert lines[0] == "/log.md (25 facts)"
+    assert lines[1:21] == [f"  Fact {index}." for index in range(20)]
+    assert lines[21:] == ["  …and 5 more."]
