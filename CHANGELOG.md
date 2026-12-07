@@ -1,5 +1,19 @@
 # CHANGELOG
 
+## databricks-anthropic 0.1.0 (unreleased)
+
+### New Features
+- databricks-anthropic: new package that runs Claude Managed Agents self-hosted sessions in Databricks Sandbox. Each session's tools run in their own sandbox with a Databricks identity, served by a Databricks App dispatcher (service mode, or user mode with on-behalf-of sign-in) or by the `databricks-anthropic` CLI on a laptop or VM; Genie One tools run inside the sandbox; optional per-identity Databricks managed memory (`run --memory`) (#844)
+
+## databricks-langchain 0.23.0 databricks-openai 0.19.0 (2026-11-18)
+
+### New Features
+- databricks-langchain, databricks-openai: sandbox clients now add a `databricks-langchain/<version>` / `databricks-openai/<version>` User-Agent token so sandbox usage can be attributed to each integration (#845)
+
+### Bug Fixes
+- databricks-langchain, databricks-openai: keep Claude 5.x reasoning out of agent replies (#800)
+- databricks-langchain, databricks-openai: keep Gemini thought signatures across tool calls (#807)
+
 ## databricks-langchain 0.22.0 databricks-openai 0.18.0 (2026-10-27)
 
 ### New Features

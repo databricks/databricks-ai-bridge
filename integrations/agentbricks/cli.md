@@ -331,6 +331,7 @@ A memory store is the managed store that holds this memory; each entry is a smal
 | --- | --- |
 | [`memory stores`](#agentbricks-memory-stores) | Workspace-scoped managed memory stores. |
 | [`memory entries`](#agentbricks-memory-entries) | Memory entries within a store, partitioned by actor. |
+| [`memory changes`](#agentbricks-memory-changes) | Inspect memory write history. |
 | [`memory pipeline`](#agentbricks-memory-pipeline) | Distill session history into long-term memory. |
 | [`memory bind`](#agentbricks-memory-bind) | Bind memory STORE to the agent by declaring it in agent.toml. |
 | [`memory unbind`](#agentbricks-memory-unbind) | Remove the memory store binding from the agent's agent.toml. |
@@ -735,6 +736,86 @@ _Options_
 | Option | Values | Default | Required | Description |
 | --- | --- | --- | --- | --- |
 | `--source <SOURCE>` | path | `.` | no | Agent project containing agent.toml. |
+
+#### `agentbricks memory changes`
+
+Inspect memory write history. Existing `--profile` authentication and global `-o json` apply.
+These commands only read history; restoring a version requires a new memory entry update.
+
+`list` returns change metadata a page at a time; `get` returns one whole change, including its
+immutable entry versions. On a terminal, text output offers the next page. JSON returns one page
+and preserves the complete API response, including `next_page_token`; pass it to `--page-token`
+with the same store and filters to continue.
+
+| Subcommand | RPC / REST endpoint | Description |
+| --- | --- | --- |
+| `memory changes list` | `ListMemoryChanges` / `GET /api/2.0/agents/memory-stores/{store}/changes` | Change metadata without entry contents. |
+| `memory changes get CHANGE_ID` | `GetMemoryChange` / `GET /api/2.0/agents/memory-stores/{store}/changes/{change_id}` | One change: its header and the entry versions it wrote, including content and predecessor links. |
+
+##### `agentbricks memory changes list`
+
+```sh
+agentbricks -p my-workspace memory changes list --store support-memory \
+  --actor-id customer-1004 --source-type dreamer --path /preferences/ --page-size 20
+```
+
+| Option | Values | Default | Required | Description |
+| --- | --- | --- | --- | --- |
+| `--store` | Store ID or `memory-stores/ID` | - | yes | Store whose changes to list. |
+| `--actor-id` | text | all actors | no | Changes touching an entry belonging to this actor. |
+| `--source-type` | `agent`, `dreamer`, `unspecified`, or a full `MANAGED_MEMORY_ENTRY_SOURCE_TYPE_*` enum | all sources | no | Case-insensitive source filter. `unspecified` selects that source only. |
+| `--path`, `--path-prefix` | absolute entry-path prefix | all paths | no | Literal prefix sent as `path_prefix`; `%`, `_`, and `*` are literal, not wildcards. |
+| `--memory-entry-id` | entry ID | all entries | no | Changes touching this entry: its version history, including after it was deleted. |
+| `--page-size` | integer, 1–100 | 10 | no | Maximum change headers per page. |
+| `--page-token` | opaque token | - | no | Continue from a `next_page_token` returned by `-o json`, with the same store and filters. |
+
+Changes are listed newest first. When actor, path, and entry filters are combined, the same
+touched entry must match all of them. Counts describe the entire change, including entries outside
+those filters. Path filters must be absolute, like `/preferences/tools.md`, and contain no
+repeated slashes or `.` / `..` segments. Text output shows the change ID, source, actor,
+reference, entry counts, and time. The reference names its kind: `session:<id>`, `run:<id>`, or
+`request:<id>`. List responses carry no actor, so the actor column costs one extra request per
+listed change.
+
+##### `agentbricks memory changes get`
+
+```sh
+agentbricks -p my-workspace -o json memory changes get CHANGE_ID --store support-memory
+```
+
+`CHANGE_ID` is the final ID segment, not a full change resource name.
+
+| Option | Values | Default | Required | Description |
+| --- | --- | --- | --- | --- |
+| `--store` | Store ID or `memory-stores/ID` | - | yes | Store containing the change. |
+
+Get has no filters or paging. Text output includes provenance, description, summary, and
+`previous_change_id`; JSON retains all fields as returned, including absent or empty content for
+tombstones and metadata-only changes.
+
+Text output shows what the change did. Under each entry, a `<path> diff` box holds its content as
+a diff against the version named by its `previous_change_id`: removed lines start with `-`, added
+lines with `+`, and unchanged lines are indented. A new entry shows every line as added and a
+delete shows every line as removed. Each entry with a predecessor costs one extra request, and
+the command fails without printing if a predecessor cannot be read. JSON output makes no extra
+requests and has no diff; to compare in a script, fetch the predecessor yourself:
+
+```sh
+agentbricks -o json memory changes get PREVIOUS_CHANGE_ID --store support-memory
+```
+
+For an entry's whole history, list by entry identity, using the final segment of its
+`memory_entry` name, then get each change:
+
+```sh
+agentbricks -o json memory changes list --store support-memory --memory-entry-id ENTRY_ID
+```
+
+Use entry identity instead of the current path, which may differ from an earlier version's path.
+A missing predecessor marks the start of recorded history, including a baseline; it does not
+prove the entry never existed before recording began. These commands do not modify history
+pointers, and only text `get` fetches predecessors. Preview, permission, and invalid-token errors exit nonzero;
+with `-o json`, errors are JSON on stderr and stdout stays empty.
 
 #### `agentbricks memory pipeline`
 
@@ -1609,7 +1690,7 @@ agentbricks experimental models list
 
 #### `agentbricks experimental models status`
 
-Show each bound model service and the model it routes to now, the last recorded switch, and the latest upgrade run: the job's state and, once it has finished, each role's per-model scores and recommendation.
+Show each bound model service and the model it routes to now, the last recorded switch, and the latest upgrade run: the job's state and, once it has finished, each role's per-model scores and recommendation, and how the median quality, latency, and cost moved.
 
 ```
 agentbricks experimental models status [options]
@@ -1661,13 +1742,13 @@ _Options_
 
 #### `agentbricks experimental models upgrade`
 
-Search candidate models for every bound role together, and with `--prompt` rewritten versions of the agent's MLflow Prompt Registry prompts, as a serverless Databricks job. Every combination is scored on the whole agent, so a cheaper router that hurts the writer's answers loses. The search never runs on your machine (it can take hours), so this command uploads the project to `/Workspace/Users/<you>/agentbricks_model_upgrades/<name>` (its own folder, separate from the deployed app's source), submits a one-time run, and returns. The job's environment installs the uploaded project from its `pyproject.toml` plus `databricks-agentbricks[upgrade]`.
+Search candidate models for every bound role together, along with rewritten versions of the agent's MLflow Prompt Registry prompts (those bound with `prompts bind`, or the ones `--prompt` names). Every combination is scored on the whole agent, so a cheaper router that hurts the writer's answers loses. By default the search runs as a serverless Databricks job, because it can take hours: this command uploads the project to `/Workspace/Users/<you>/agentbricks_model_upgrades/<name>` (its own folder, separate from the deployed app's source), submits a one-time run, and returns. The job's environment installs the uploaded project from its `pyproject.toml` plus `databricks-agentbricks[upgrade]`.
 
-The job imports the `predict_fn`, eval data, and scorers you name from the project (`module:attr` references, the same inputs `optimize_prompts_and_models` takes) and runs the whole agent on each eval record per candidate combination, against temporary `<service>_exp_<id>` copies of the model services (production traffic is untouched). Each search uses its own copies and deletes only those copies when it exits, so overlapping jobs can evaluate independently. It sets each `AGENT_MODEL_SERVICE_<ROLE>` before importing your code, so every LLM call that uses `resolve_model_service("<role>")` hits its copy. The winner balances quality, latency, and cost (`--quality-weight`, `--latency-weight`, `--cost-weight`); at equal quality the cheaper models win. The run logs to the MLflow experiment `<trace experiment>-model-upgrades`, never to the agent's own trace experiment.
+The job imports the `predict_fn`, eval data, and scorers you name from the project (`module:attr` references, the same inputs `optimize_prompts_and_models` takes) and runs the whole agent on each eval record per candidate combination, against temporary copies of the model services (production traffic is untouched): one `<service>_exp_<id>_<model>` copy per service and candidate model, each of which always serves that model, so switching candidates redirects calls instead of waiting for a service to change models. Each search uses its own copies and deletes only those copies when it exits, so overlapping jobs can evaluate independently. It sets each `AGENT_MODEL_SERVICE_<ROLE>` before importing your code, so every LLM call that uses `resolve_model_service("<role>")` hits its copy. The winner balances quality, latency, and cost (`--quality-weight`, `--latency-weight`, `--cost-weight`); at equal quality the cheaper models win. The run logs to the MLflow experiment `<trace experiment>-model-upgrades`, never to the agent's own trace experiment.
 
 Nothing changes until the recommendation is applied. By default the command returns once the job is submitted: check on it with `agentbricks experimental models status`, then run `agentbricks experimental models apply`. `--apply ask` waits for the result and asks before changing anything, and `--apply auto` applies it without asking. `--run-on local` runs the search in this process instead of a job, which needs the `upgrade` extra and the project's dependencies installed locally.
 
-When the run finishes, the command prints a summary: a table of each role's current and recommended model, each role's candidate scores, the change in the combined quality, latency, and cost score, the prompts that were rewritten, and the MLflow run that recorded it.
+When the run finishes, the command prints a summary: a table of each role's current and recommended model, each role's candidate scores, the change in the combined quality, latency, and cost score, the median quality, latency, and cost per request of the current setup and of the recommendation on the validation records, the prompts that were rewritten, and the MLflow run that recorded it. Under `-o json` the medians are `baseline_metrics` and `best_metrics` (`quality`, `latency_s`, `cost_usd`) on the report.
 
 ```
 agentbricks experimental models upgrade --candidates MODEL --predict REF --train-data REF --val-data REF --scorer REF [options]
@@ -1678,7 +1759,7 @@ _Options_
 | Option | Values | Default | Required | Description |
 | --- | --- | --- | --- | --- |
 | `--candidates <ROLE=MODEL,...>` (`-c`) | string | - | for a model search | `system.ai.*` models to evaluate for one role, e.g. `router=claude-haiku-4-5,gpt-5-4-nano`. Repeat per role; the `ROLE=` prefix is optional when only one role is bound. Roles you don't list keep their current model. Each role's current model is always its baseline. Omit to optimize the agent's prompts only. |
-| `--prompt <URI>` | `prompts:/` URI | prompts bound in agent.toml | no | Prompt Registry prompt to optimize alongside the models (e.g. `prompts:/main.my_agent.system@production`). Repeat for more. Defaults to the prompts bound with `prompts bind`, at `@production`. The agent must load it with `load_prompt` and call `.format()` on every call. |
+| `--prompt <URI>` | `prompts:/` URI | prompts bound in agent.toml | no | Prompt Registry prompt to optimize alongside the models (e.g. `prompts:/main.my_agent.system@production`). Repeat for more. Defaults to the prompts bound with `prompts bind`, at `@production`. Must name an alias, not a version (`.../name/3` is rejected): apply moves the alias. The agent must load it with `load_prompt` and call `.format()` on every call. |
 | `--models-only` | flag | - | no | Search models only, leaving the agent's prompts as they are. |
 | `--predict <REF>` | `module:attr` | - | yes | Your agent's `predict_fn`: a sync callable taking one eval record's `inputs` dict. |
 | `--train-data <REF>` | `module:attr` | - | yes | Training records: a list of `{"inputs": ..., "expectations": ...}`. |

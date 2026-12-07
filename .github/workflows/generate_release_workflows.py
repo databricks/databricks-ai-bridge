@@ -17,6 +17,7 @@ PACKAGES = [
     Package("databricks-agentbricks", "integrations/agentbricks"),
     Package("databricks-mcp", "databricks_mcp"),
     Package("databricks-openai", "integrations/openai"),
+    Package("databricks-anthropic", "integrations/anthropic"),
 ]
 
 

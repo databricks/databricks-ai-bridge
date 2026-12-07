@@ -22,6 +22,11 @@ from databricks_agentkit.runtime.types import (
 
 logger = logging.getLogger(__name__)
 
+# A transient Runtime Store error (a dropped connection, a lock conflict) while committing a finished
+# agent's response is retried with a short linear backoff before the attempt is recorded as failed.
+_COMPLETE_ATTEMPTS = 3
+_COMPLETE_RETRY_DELAY_SECONDS = 0.5
+
 
 def copy_json_value(value: JsonValue, name: str) -> JsonValue:
     """Return a detached JSON value or reject a value that cannot be persisted."""
@@ -96,17 +101,6 @@ class AttemptExecution:
                 ),
             )
             response = copy_json_value(response, "executor response")
-            completed = await self._runtime_store.complete(
-                invocation_id,
-                claimed.attempt,
-                response,
-            )
-            if not completed:
-                logger.info(
-                    "Skipped completion after Runtime Store ownership changed: %s attempt=%d",
-                    invocation_id,
-                    claimed.attempt,
-                )
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -115,26 +109,75 @@ class AttemptExecution:
                 invocation_id,
                 claimed.attempt,
             )
+            await self._fail(claimed, error)
+            return
+        try:
+            completed = await self._complete(claimed, response)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.exception(
+                "Failed to persist invocation completion: %s attempt=%d",
+                invocation_id,
+                claimed.attempt,
+            )
+            await self._fail(claimed, error)
+            return
+        if not completed:
+            logger.info(
+                "Skipped completion after Runtime Store ownership changed: %s attempt=%d",
+                invocation_id,
+                claimed.attempt,
+            )
+
+    async def _complete(self, claimed: Invocation, response: JsonValue) -> bool:
+        """Commit the agent's response, retrying store errors so a blip doesn't fail the agent's work.
+
+        A retry after a commit that applied but reported an error matches no ACTIVE row and returns
+        False. TypeError and ValueError mean the response can't be stored, so they aren't retried.
+        """
+        for try_number in range(1, _COMPLETE_ATTEMPTS + 1):
             try:
-                failure_response: JsonValue
-                if isinstance(error, AuthError):
-                    failure_response = {
-                        "error": error.payload(),
-                        "status_code": error.status_code,
-                    }
-                else:
-                    failure_response = _describe(error)
-                await self._runtime_store.fail(
-                    invocation_id,
+                return await self._runtime_store.complete(
+                    claimed.invocation_id,
                     claimed.attempt,
-                    failure_response,
+                    response,
                 )
+            except (TypeError, ValueError):
+                raise
             except Exception:
-                logger.exception(
-                    "Failed to persist invocation failure: %s attempt=%d",
-                    invocation_id,
+                if try_number == _COMPLETE_ATTEMPTS:
+                    raise
+                logger.warning(
+                    "Retrying invocation completion after a Runtime Store error: %s attempt=%d",
+                    claimed.invocation_id,
                     claimed.attempt,
+                    exc_info=True,
                 )
+                await asyncio.sleep(_COMPLETE_RETRY_DELAY_SECONDS * try_number)
+        raise AssertionError("unreachable")
+
+    async def _fail(self, claimed: Invocation, error: Exception) -> None:
+        try:
+            failure_response: JsonValue
+            if isinstance(error, AuthError):
+                failure_response = {
+                    "error": error.payload(),
+                    "status_code": error.status_code,
+                }
+            else:
+                failure_response = _describe(error)
+            await self._runtime_store.fail(
+                claimed.invocation_id,
+                claimed.attempt,
+                failure_response,
+            )
+        except Exception:
+            logger.exception(
+                "Failed to persist invocation failure: %s attempt=%d",
+                claimed.invocation_id,
+                claimed.attempt,
+            )
 
 
 class LocalInvocationExecutor(InvocationExecutor):
