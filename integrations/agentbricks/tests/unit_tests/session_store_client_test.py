@@ -1,5 +1,6 @@
 """SessionStoreClient builds Session Store requests and pages items through a scripted API client."""
 
+import json
 from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any, cast
@@ -23,7 +24,9 @@ class _ScriptedApi:
         self.calls: list[tuple[str, str, Any, Any]] = []
         self._responses = list(responses)
 
-    def do(self, method: str, path: str, query: Any = None, body: Any = None) -> Any:
+    def do(self, method: str, path: str, query: Any = None, body: Any = None, **kwargs: Any) -> Any:
+        if "data" in kwargs:  # a single-use JSON stream (session-item pop and append)
+            body = json.loads(b"".join(kwargs["data"]))
         self.calls.append((method, path, query, body))
         response = self._responses.pop(0)
         if isinstance(response, Exception):

@@ -25,6 +25,7 @@ from databricks_agentkit._permissions import (
     validate_permission,
 )
 from databricks_agentkit.runtime import model_services, prompt_registry
+from databricks_agentkit.runtime.no_replay import post_without_replay
 
 if TYPE_CHECKING:
     from databricks.sdk import WorkspaceClient
@@ -294,6 +295,13 @@ class _AgentBricksApiClient:
                     raise wrap_api_error(exc) from exc
                 time.sleep(delay)
                 delay *= 2
+
+    def _post_without_replay(self, path: str, body: dict) -> Any:
+        # For calls a resent request would apply twice (session-item pop and append).
+        try:
+            return post_without_replay(self._w.api_client, path, body)
+        except Exception as exc:  # noqa: BLE001 - normalized to AgentCliError
+            raise wrap_api_error(exc) from exc
 
     # --- Unity Catalog MCP Services -----------------------------------------
 
@@ -1002,18 +1010,16 @@ class _AgentBricksApiClient:
         body = {"items": [{"data": item} for item in items]}
         return _as(
             models.SessionItemList,
-            self._do(
-                "POST",
-                f"{_BASE}/session-stores/{store}/sessions/{session_id}/items:append",
-                body=body,
+            self._post_without_replay(
+                f"{_BASE}/session-stores/{store}/sessions/{session_id}/items:append", body
             ),
         )
 
     def pop_session_item(self, store: str, session_id: str) -> models.PoppedSessionItem:
         return _as(
             models.PoppedSessionItem,
-            self._do(
-                "POST", f"{_BASE}/session-stores/{store}/sessions/{session_id}/items:pop", body={}
+            self._post_without_replay(
+                f"{_BASE}/session-stores/{store}/sessions/{session_id}/items:pop", {}
             ),
         )
 

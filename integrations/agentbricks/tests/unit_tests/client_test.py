@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import pathlib
 import subprocess
 import types
@@ -655,12 +656,16 @@ def test_get_session_uses_store_scoped_path(workspace_client):
 def test_append_wraps_items_in_data(workspace_client):
     c, do = _client(workspace_client)
     c.append_session_items("store1", "sid", [{"role": "user", "content": "hi"}])
-    do.assert_called_once_with(
+    do.assert_called_once()
+    assert do.call_args.args == (
         "POST",
         "/api/2.0/agents/session-stores/store1/sessions/sid/items:append",
-        query=None,
-        body={"items": [{"data": {"role": "user", "content": "hi"}}]},
     )
+    # The body goes as a single-use stream so the SDK can't resend a committed append.
+    assert do.call_args.kwargs["headers"] == {"Content-Type": "application/json"}
+    assert json.loads(b"".join(do.call_args.kwargs["data"])) == {
+        "items": [{"data": {"role": "user", "content": "hi"}}]
+    }
 
 
 @mock.patch("databricks.sdk.WorkspaceClient")

@@ -1,5 +1,6 @@
 """DatabricksSessionStore (OpenAI Agents Session) over a fake Session Store REST API."""
 
+import json
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -21,7 +22,9 @@ class _FakeSessionStoreApi:
         self.fail_appends = fail_appends
         self.calls: list[tuple[str, str]] = []
 
-    def do(self, method: str, path: str, query: Any = None, body: Any = None) -> Any:
+    def do(self, method: str, path: str, query: Any = None, body: Any = None, **kwargs: Any) -> Any:
+        if "data" in kwargs:  # a single-use JSON stream (session-item pop and append)
+            body = json.loads(b"".join(kwargs["data"]))
         self.calls.append((method, path))
         if path.endswith("/sessions/s-1"):
             return {"session_id": "s-1", "actor_id": "actor"}
