@@ -143,20 +143,25 @@ def test_create_session_sends_session_id_and_metadata_only_when_set(
     assert session == Session("store-a", "created", "actor", {})
 
 
-def test_append_items_wraps_each_item_as_data_in_one_request() -> None:
-    api = _ScriptedApi({})
+def test_append_items_wraps_each_item_as_data_in_one_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Appends skip the SDK's retry loop (session_item_post_once_test covers that path over HTTP).
+    api = _ScriptedApi()
+    sent: list[tuple[Any, str, Any]] = []
+    monkeypatch.setattr(
+        session_store_client,
+        "post_once",
+        lambda api_client, path, *, body: sent.append((api_client, path, body)) or {},
+    )
     items = [{"k": 1}, "text", ["nested", {"é": "ünïcode"}]]
 
     _client(api).append_items(_session(), items=items)
 
-    assert api.calls == [
-        (
-            "POST",
-            f"{_SESSIONS}/s-1/items:append",
-            None,
-            {"items": [{"data": item} for item in items]},
-        )
+    assert sent == [
+        (api, f"{_SESSIONS}/s-1/items:append", {"items": [{"data": item} for item in items]})
     ]
+    assert api.calls == []
 
 
 def test_append_items_rejects_an_empty_batch_without_a_request() -> None:

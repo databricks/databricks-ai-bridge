@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import time
 from typing import Any
@@ -42,7 +43,9 @@ def post_once(api_client: Any, path: str, *, body: dict[str, Any]) -> dict[str, 
     ``ApiClient.do`` replays a POST whose connection drops (every SDK version) or times out (SDK
     before 0.172). A call that committed before its response was lost would then run twice, so this
     sends the request through the transport beneath that loop. Errors still surface as the SDK's own
-    exceptions. A 429 is retried after its Retry-After delay, since the server did not run it.
+    exceptions, except that an error the SDK would have retried raises the built-in ``TimeoutError``
+    (chaining it) as the SDK does once its retries run out, so callers catching that still do. A 429
+    is retried after its Retry-After delay, since the server did not run it.
     """
     transport = api_client._api_client
     headers = {**api_client._cfg._custom_headers, "User-Agent": transport._user_agent_base}
@@ -52,11 +55,22 @@ def post_once(api_client: Any, path: str, *, body: dict[str, Any]) -> dict[str, 
             response = transport._perform("POST", url, headers=headers, body=body)
         except Exception as err:  # noqa: BLE001 - only throttling is retried; everything else re-raises
             retry_after = getattr(err, "retry_after_secs", None)
-            if not isinstance(err, TooManyRequests) or retry_after is None:
-                raise
-            if attempt == _MAX_THROTTLE_ATTEMPTS:
-                raise
-            time.sleep(min(retry_after, _MAX_THROTTLE_SLEEP_S))
-            continue
+            if isinstance(err, TooManyRequests) and retry_after is not None:
+                if attempt < _MAX_THROTTLE_ATTEMPTS:
+                    time.sleep(min(retry_after, _MAX_THROTTLE_SLEEP_S))
+                    continue
+            if retry_after is not None or _sdk_retries(transport, err):
+                raise TimeoutError(
+                    f"POST {path} not resent, since it may have been applied"
+                ) from err
+            raise
         return (response.json() if response.content else None) or {}
     raise AssertionError("unreachable")
+
+
+def _sdk_retries(transport: Any, err: Exception) -> bool:
+    is_retryable = transport._is_retryable
+    # SDK 0.172 added the method, so it can decline to retry a POST that timed out.
+    if "method" in inspect.signature(is_retryable).parameters:
+        return bool(is_retryable(err, method="POST"))
+    return bool(is_retryable(err))

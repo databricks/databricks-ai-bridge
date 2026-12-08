@@ -76,8 +76,8 @@ class SessionStoreClient:
     def append_items(self, session: Session, *, items: Sequence[Any]) -> None:
         if not items:
             raise ValueError("at least one item is required")
-        self._api.do(
-            "POST",
+        post_once(
+            self._api,
             f"{self._items_path(session)}:append",
             body={"items": [{"data": item} for item in items]},
         )

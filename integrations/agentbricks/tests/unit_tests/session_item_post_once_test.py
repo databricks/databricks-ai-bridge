@@ -1,0 +1,208 @@
+"""Session-item appends and pops go through the real SDK transport to a local server that commits each
+request before its response fails. The SDK's retry loop would resend such a request and apply it twice."""
+
+from __future__ import annotations
+
+import enum
+import http.server
+import json
+import threading
+import time
+from collections.abc import Callable, Iterator
+from datetime import datetime, timezone
+from typing import Any
+
+import pytest
+import requests
+from databricks.sdk import WorkspaceClient
+from databricks.sdk.config import Config
+from databricks.sdk.errors import DatabricksError
+
+from databricks_agentbricks.errors import AgentCliError
+from databricks_agentkit._api_client import _AgentBricksApiClient
+from databricks_agentkit.runtime.session_store_client import Session, SessionStoreClient
+
+_HTTP_TIMEOUT_S = 1
+_ITEMS = "/api/2.0/agents/session-stores/store-a/sessions/s-1/items"
+
+
+class _Store(http.server.BaseHTTPRequestHandler):
+    """One session's items in memory. ``faults`` scripts how the next responses fail."""
+
+    items: list[dict[str, Any]] = []
+    faults: list[str] = []
+    posts: list[tuple[str, Any]] = []
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(length) or b"null")
+        type(self).posts.append((self.path, body))
+        fault = type(self).faults.pop(0) if type(self).faults else "none"
+        if fault == "throttle":
+            # Rejected before any work, so nothing is committed.
+            self._reply(429, {"error_code": "REQUEST_LIMIT_EXCEEDED", "message": "slow"}, "0")
+            return
+        result = self._commit(body)
+        if fault == "timeout":
+            time.sleep(_HTTP_TIMEOUT_S + 0.5)
+        elif fault == "reset":
+            self.close_connection = True  # committed, but no response is written
+        elif fault == "unavailable":
+            self._reply(503, {"error_code": "TEMPORARILY_UNAVAILABLE", "message": "busy"}, "0")
+        elif fault == "unexpected":
+            self._reply(500, {"error_code": "INTERNAL_ERROR", "message": "Unexpected error"})
+        else:
+            self._reply(200, result)
+
+    def _commit(self, body: Any) -> dict[str, Any]:
+        items = type(self).items
+        if self.path.endswith(":pop"):
+            return {"item": items.pop()} if items else {}
+        appended = [{"item_id": f"i-{len(items) + n}", **i} for n, i in enumerate(body["items"])]
+        items.extend(appended)
+        return {"session_items": appended}
+
+    def _reply(self, status: int, payload: Any, retry_after: str | None = None) -> None:
+        data = json.dumps(payload).encode()
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            if retry_after is not None:
+                self.send_header("Retry-After", retry_after)
+            self.end_headers()
+            self.wfile.write(data)
+        except OSError:
+            pass  # the client already stopped waiting for this response
+
+
+@pytest.fixture(autouse=True)
+def _fresh_store() -> None:
+    _Store.items = [{"item_id": f"i-{n}", "data": name} for n, name in enumerate("abc")]
+    _Store.faults = []
+    _Store.posts = []
+
+
+@pytest.fixture
+def workspace() -> Iterator[WorkspaceClient]:
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Store)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    config = Config(
+        host=f"http://127.0.0.1:{httpd.server_address[1]}",
+        token="tok",
+        http_timeout_seconds=_HTTP_TIMEOUT_S,
+        retry_timeout_seconds=30,
+    )
+    try:
+        yield WorkspaceClient(config=config)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+_SESSION = Session("store-a", "s-1", "actor")
+_NEW = {"text": "d"}
+
+
+def _runtime_append(w: WorkspaceClient, items: list[Any]) -> Any:
+    return SessionStoreClient(w).set_session_store("store-a").append_items(_SESSION, items=items)
+
+
+def _agentkit_append(w: WorkspaceClient, items: list[Any]) -> Any:
+    return _AgentBricksApiClient(workspace_client=w).append_session_items("store-a", "s-1", items)
+
+
+def _runtime_pop(w: WorkspaceClient) -> Any:
+    return SessionStoreClient(w).set_session_store("store-a").pop_item(_SESSION)
+
+
+def _agentkit_pop(w: WorkspaceClient) -> Any:
+    return _AgentBricksApiClient(workspace_client=w).pop_session_item("store-a", "s-1")
+
+
+_CLIENTS = ["runtime", "agentkit"]
+_APPENDS = [_runtime_append, _agentkit_append]
+_LOST_RESPONSES = ["timeout", "reset", "unavailable", "unexpected"]
+
+
+def _data() -> list[Any]:
+    return [item["data"] for item in _Store.items]
+
+
+@pytest.mark.parametrize("fault", _LOST_RESPONSES)
+@pytest.mark.parametrize("append", _APPENDS, ids=_CLIENTS)
+def test_an_append_whose_response_is_lost_is_sent_once_and_raises(
+    workspace: WorkspaceClient, append: Callable[[WorkspaceClient, list[Any]], Any], fault: str
+) -> None:
+    _Store.faults = [fault]
+
+    with pytest.raises((requests.RequestException, DatabricksError, TimeoutError, AgentCliError)):
+        append(workspace, [_NEW])
+
+    assert [path for path, _ in _Store.posts] == [f"{_ITEMS}:append"]
+    assert _data() == ["a", "b", "c", _NEW]
+
+
+@pytest.mark.parametrize("append", _APPENDS, ids=_CLIENTS)
+def test_a_throttled_append_is_resent_because_the_server_did_nothing(
+    workspace: WorkspaceClient, append: Callable[[WorkspaceClient, list[Any]], Any]
+) -> None:
+    _Store.faults = ["throttle"]
+
+    append(workspace, [_NEW])
+
+    assert [path for path, _ in _Store.posts] == [f"{_ITEMS}:append", f"{_ITEMS}:append"]
+    assert _data() == ["a", "b", "c", _NEW]
+
+
+class _Kind(enum.Enum):
+    NOTE = "note"
+
+
+@pytest.mark.parametrize("append", _APPENDS, ids=_CLIENTS)
+def test_an_append_sends_its_items_as_the_sdk_serializes_them(
+    workspace: WorkspaceClient, append: Callable[[WorkspaceClient, list[Any]], Any]
+) -> None:
+    item = {"at": datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc), "kind": _Kind.NOTE}
+
+    append(workspace, [item])
+
+    sent = {"at": "2026-01-02T03:04:05+00:00", "kind": "note"}
+    assert _Store.posts == [(f"{_ITEMS}:append", {"items": [{"data": sent}]})]
+
+
+# Before these calls were sent once, an error the SDK retries surfaced as the built-in TimeoutError
+# once its retry budget ran out, and callers catch that. Sending once must not change the type.
+@pytest.mark.parametrize("fault", ["reset", "unavailable", "unexpected"])
+@pytest.mark.parametrize(
+    "call",
+    [lambda w: _runtime_append(w, [_NEW]), _runtime_pop],
+    ids=["append", "pop"],
+)
+def test_a_lost_response_the_sdk_would_retry_still_raises_timeout_error(
+    workspace: WorkspaceClient, call: Callable[[WorkspaceClient], Any], fault: str
+) -> None:
+    _Store.faults = [fault]
+
+    with pytest.raises(TimeoutError) as raised:
+        call(workspace)
+
+    assert raised.value.__cause__ is not None
+    assert len(_Store.posts) == 1
+
+
+@pytest.mark.parametrize("fault", ["reset", "unavailable"])
+def test_the_agentkit_client_still_reports_the_service_error_behind_the_timeout(
+    workspace: WorkspaceClient, fault: str
+) -> None:
+    _Store.faults = [fault]
+
+    with pytest.raises(AgentCliError) as raised:
+        _agentkit_append(workspace, [_NEW])
+
+    assert "Timed out" not in str(raised.value)
+    assert "not resent" not in str(raised.value)
+    assert len(_Store.posts) == 1

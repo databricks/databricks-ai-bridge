@@ -14,7 +14,6 @@ import requests.adapters
 from databricks.sdk import WorkspaceClient
 from databricks.sdk import config as sdk_config
 from databricks.sdk.config import Config
-from databricks.sdk.errors import DatabricksError
 
 pytest.importorskip("agents", reason="Requires databricks-agentbricks[openai]")
 
@@ -181,17 +180,22 @@ async def test_pop_item_on_an_empty_session_returns_none() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "lost",
-    [requests.ConnectionError("connection reset by peer"), requests.ReadTimeout("read timed out")],
+    ("lost", "raised"),
+    [
+        # The SDK retries a dropped connection, so it surfaces as the TimeoutError its retries end in.
+        (requests.ConnectionError("connection reset by peer"), TimeoutError),
+        # SDK 0.172 stopped retrying a POST that timed out and raises the timeout itself.
+        (requests.ReadTimeout("read timed out"), (requests.ReadTimeout, TimeoutError)),
+    ],
     ids=["connection-reset", "read-timeout"],
 )
 async def test_pop_item_is_sent_once_when_its_response_is_lost(
-    lost: requests.RequestException,
+    lost: requests.RequestException, raised: Any
 ) -> None:
     # The server removed the last item, then the response was lost. A retry would pop again.
     api = _FakeSessionStoreApi(_HISTORY, lose_pop_response=lost)
 
-    with pytest.raises(requests.RequestException):
+    with pytest.raises(raised):
         await _store(api).pop_item()
 
     assert api.calls.count(("POST", f"{_ITEMS}:pop")) == 1
@@ -227,7 +231,7 @@ async def test_pop_item_is_not_retried_after_a_503_that_names_a_delay() -> None:
     # A 503 can arrive after the server already applied the pop, so it is surfaced, never replayed.
     api = _FakeSessionStoreApi(_HISTORY, throttle_pops_once=True, throttle_status=503)
 
-    with pytest.raises(DatabricksError):
+    with pytest.raises(TimeoutError):
         await _store(api).pop_item()
 
     assert api.calls.count(("POST", f"{_ITEMS}:pop")) == 1
