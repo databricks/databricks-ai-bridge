@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import enum
 import http.server
+import inspect
 import json
+import socket
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -15,6 +17,7 @@ from typing import Any
 import pytest
 import requests
 from databricks.sdk import WorkspaceClient
+from databricks.sdk.clock import Clock
 from databricks.sdk.config import Config
 from databricks.sdk.errors import DatabricksError
 
@@ -41,9 +44,12 @@ class _Store(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length) or b"null")
         type(self).posts.append((self.path, body))
         fault = type(self).faults.pop(0) if type(self).faults else "none"
-        if fault == "throttle":
+        if fault.startswith("throttle"):
             # Rejected before any work, so nothing is committed.
-            self._reply(429, {"error_code": "REQUEST_LIMIT_EXCEEDED", "message": "slow"}, "0")
+            retry_after = fault.partition(":")[2] or "0"
+            self._reply(
+                429, {"error_code": "REQUEST_LIMIT_EXCEEDED", "message": "slow"}, retry_after
+            )
             return
         result = self._commit(body)
         if fault == "timeout":
@@ -86,21 +92,60 @@ def _fresh_store() -> None:
     _Store.posts = []
 
 
-@pytest.fixture
-def workspace() -> Iterator[WorkspaceClient]:
-    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Store)
+_RETRY_BUDGET_S = 30
+
+
+class _Clock(Clock):
+    """The SDK clock: sleeping advances time at once and runs ``on_sleep``."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps: list[float] = []
+        self.on_sleep: Callable[[], None] = lambda: None
+
+    def time(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+        self.on_sleep()
+
+
+def _serve(port: int = 0) -> http.server.ThreadingHTTPServer:
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", port), _Store)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd
+
+
+def _stop(httpd: http.server.ThreadingHTTPServer) -> None:
+    httpd.shutdown()
+    httpd.server_close()
+
+
+def _workspace(port: int, clock: Clock | None = None) -> WorkspaceClient:
     config = Config(
-        host=f"http://127.0.0.1:{httpd.server_address[1]}",
+        host=f"http://127.0.0.1:{port}",
         token="tok",
         http_timeout_seconds=_HTTP_TIMEOUT_S,
-        retry_timeout_seconds=30,
+        retry_timeout_seconds=_RETRY_BUDGET_S,
+        clock=clock,
     )
+    return WorkspaceClient(config=config)
+
+
+@pytest.fixture
+def clock() -> _Clock:
+    return _Clock()
+
+
+@pytest.fixture
+def workspace(clock: _Clock) -> Iterator[WorkspaceClient]:
+    httpd = _serve()
     try:
-        yield WorkspaceClient(config=config)
+        yield _workspace(httpd.server_address[1], clock)
     finally:
-        httpd.shutdown()
-        httpd.server_close()
+        _stop(httpd)
 
 
 _SESSION = Session("store-a", "s-1", "actor")
@@ -206,3 +251,122 @@ def test_the_agentkit_client_still_reports_the_service_error_behind_the_timeout(
     assert "Timed out" not in str(raised.value)
     assert "not resent" not in str(raised.value)
     assert len(_Store.posts) == 1
+
+
+_CALLS = {
+    "runtime-append": lambda w: _runtime_append(w, [_NEW]),
+    "agentkit-append": lambda w: _agentkit_append(w, [_NEW]),
+    "runtime-pop": _runtime_pop,
+    "agentkit-pop": _agentkit_pop,
+}
+
+
+def _effect(name: str) -> list[Any]:
+    return ["a", "b", "c", _NEW] if name.endswith("append") else ["a", "b"]
+
+
+@pytest.mark.parametrize("name", list(_CALLS))
+def test_a_throttle_longer_than_ten_seconds_is_waited_out_within_the_retry_budget(
+    workspace: WorkspaceClient, clock: _Clock, name: str
+) -> None:
+    _Store.faults = ["throttle:25"]
+
+    _CALLS[name](workspace)
+
+    assert len(_Store.posts) == 2
+    assert len(clock.sleeps) == 1 and 25 <= clock.sleeps[0] < 26
+    assert _data() == _effect(name)
+
+
+@pytest.mark.parametrize("name", list(_CALLS))
+def test_a_throttle_longer_than_the_retry_budget_raises_without_waiting(
+    workspace: WorkspaceClient, clock: _Clock, name: str
+) -> None:
+    _Store.faults = [f"throttle:{_RETRY_BUDGET_S + 1}"]
+
+    with pytest.raises((TimeoutError, AgentCliError)) as raised:
+        _CALLS[name](workspace)
+
+    assert "may have been applied" not in str(raised.value)
+    assert len(_Store.posts) == 1
+    assert clock.sleeps == []
+    assert _data() == ["a", "b", "c"]
+
+
+def _refusing_port(clock: _Clock) -> tuple[WorkspaceClient, socket.socket, int]:
+    # Build the client while the port is served (SDK 0.172+ reads host metadata in Config), then hold
+    # the port with a bound socket that isn't listening, so connecting to it is refused.
+    first = _serve()
+    port = first.server_address[1]
+    workspace = _workspace(port, clock)
+    _stop(first)
+    reserved = socket.socket()
+    reserved.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    reserved.bind(("127.0.0.1", port))
+    return workspace, reserved, port
+
+
+@pytest.mark.parametrize("name", list(_CALLS))
+def test_a_refused_connection_is_retried_and_applied_once(clock: _Clock, name: str) -> None:
+    workspace, reserved, port = _refusing_port(clock)
+    servers: list[http.server.ThreadingHTTPServer] = []
+
+    def start_serving() -> None:
+        if not servers:
+            reserved.close()
+            servers.append(_serve(port))
+
+    clock.on_sleep = start_serving
+    try:
+        _CALLS[name](workspace)
+    finally:
+        reserved.close()
+        for httpd in servers:
+            _stop(httpd)
+
+    assert len(clock.sleeps) == 1  # refused once, then sent
+    assert len(_Store.posts) == 1
+    assert _data() == _effect(name)
+
+
+@pytest.mark.parametrize("call", [_CALLS["runtime-append"], _runtime_pop], ids=["append", "pop"])
+def test_a_connection_refused_for_the_whole_retry_budget_raises_timeout_error(
+    clock: _Clock, call: Callable[[WorkspaceClient], Any]
+) -> None:
+    workspace, reserved, _ = _refusing_port(clock)
+    try:
+        with pytest.raises(TimeoutError) as raised:
+            call(workspace)
+    finally:
+        reserved.close()
+
+    assert isinstance(raised.value.__cause__, requests.ConnectionError)
+    assert "may have been applied" not in str(raised.value)
+    assert len(clock.sleeps) > 1
+    assert sum(clock.sleeps) < _RETRY_BUDGET_S
+    assert _Store.posts == []
+
+
+def test_an_append_whose_credentials_timed_out_before_sending_is_retried(
+    workspace: WorkspaceClient,
+) -> None:
+    transport = workspace.api_client._api_client
+    if "_databricks_request_not_sent" not in inspect.getsource(type(transport)._authenticate):
+        pytest.skip(
+            "this SDK version does not mark a request whose credentials timed out as unsent"
+        )
+    headers = transport._header_factory
+    assert headers is not None
+    failures = [requests.ReadTimeout("token endpoint")]
+
+    def header_factory() -> dict[str, str]:
+        if failures:
+            raise failures.pop()
+        return headers()
+
+    transport._header_factory = header_factory
+
+    _runtime_append(workspace, [_NEW])
+
+    assert len(_Store.posts) == 1
+    assert _data() == ["a", "b", "c", _NEW]
