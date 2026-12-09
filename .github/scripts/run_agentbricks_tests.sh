@@ -11,6 +11,19 @@ case "${1:-}" in
     esac
     uv run --resolution "$resolution" --exact --group tests pytest tests/unit_tests
     ;;
+  postgres)
+    resolution="${2:?Provide a resolution: lowest-direct or highest}"
+    case "$resolution" in
+      lowest-direct|highest) ;;
+      *) echo "Unsupported resolution: $resolution" >&2; exit 2 ;;
+    esac
+    # The fixture skips these tests when the URL is unset, which would leave the job green
+    # without running them.
+    : "${AGENTKIT_TEST_POSTGRES_URL:?Set AGENTKIT_TEST_POSTGRES_URL to a disposable PostgreSQL database}"
+    uv run --resolution "$resolution" --exact --group tests pytest \
+      tests/integration_tests/runtime_store_affinity_test.py \
+      tests/integration_tests/runtime_affinity_test.py
+    ;;
   framework)
     uv run --resolution highest --exact --group tests --extra langgraph --extra openai pytest tests/unit_tests
     PYTHONPATH=src/databricks_agentbricks/templates/agent-openai \
@@ -48,7 +61,7 @@ case "${1:-}" in
       .venv-functional/bin/pytest tests/functional/
     ;;
   *)
-    echo 'Usage: run_agentbricks_tests.sh {unit {lowest-direct|highest}|framework|suites-fake [tests...]|functional}' >&2
+    echo 'Usage: run_agentbricks_tests.sh {unit {lowest-direct|highest}|postgres {lowest-direct|highest}|framework|suites-fake [tests...]|functional}' >&2
     exit 2
     ;;
 esac
