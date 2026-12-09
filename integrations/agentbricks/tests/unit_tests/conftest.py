@@ -24,6 +24,13 @@ def no_telemetry(monkeypatch):
     monkeypatch.setenv("AGENTBRICKS_DISABLE_TELEMETRY", "1")
 
 
+@pytest.fixture(autouse=True)
+def isolated_config_home(monkeypatch, tmp_path_factory):
+    """Commands with telemetry enabled record their invocation under the config home; keep that
+    (and the saved profile) out of the developer's real `~/.agentbricks`."""
+    monkeypatch.setenv("AGENTBRICKS_CONFIG_HOME", str(tmp_path_factory.mktemp("agentbricks-home")))
+
+
 class _AnsweringAppProbe:
     """An App probe that sees the server answer at once, without credentials or network."""
 
