@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Callable, Sequence
 from typing import Any, Optional
 
@@ -169,6 +170,21 @@ class MLflowEvalClient:
             if missing or "not found" in str(error).lower():
                 return None
             raise AgentCliError(f"Could not read registered scorer {name!r}: {error}") from error
+
+    def log_run_metrics(self, run_id: str, metrics: dict[str, float]) -> None:
+        """Add metrics to an existing, possibly finished, run."""
+        if not metrics:
+            return
+        from mlflow.entities import Metric
+
+        timestamp = int(time.time() * 1000)
+        batch = [Metric(key, float(value), timestamp, 0) for key, value in metrics.items()]
+        self._mlflow_call(
+            f"Could not log metrics to MLflow run {run_id!r}",
+            lambda: self.module.MlflowClient(tracking_uri=self.tracking_uri).log_batch(
+                run_id, metrics=batch
+            ),
+        )
 
     def get_run_metrics(self, run_id: str) -> dict[str, float]:
         run = self._mlflow_call(

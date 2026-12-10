@@ -278,18 +278,28 @@ def parse_thresholds(values: Sequence[str]) -> list[dict[str, Any]]:
     return checks
 
 
+# Run metric holding how many records a scorer failed on. MLflow's `<scorer>/mean` leaves those
+# records out, so `compare` reads this to tell a real score from one that skipped failures.
+ERROR_COUNT_SUFFIX = "/error_count"
+
+
 def scorer_error_counts(result: Any) -> dict[str, int]:
-    """Count the records each scorer failed on, from MLflow's `<scorer>/error_message` columns."""
+    """Count the records each scorer failed on, from MLflow's per-record results.
+
+    Every scorer in the results is included, with 0 when it never failed, so a logged count of 0
+    means "checked, no errors" rather than "not recorded".
+    """
     frame = getattr(result, "result_df", None)
     if frame is None:
         return {}
-    suffix = "/error_message"
-    counts = {}
+    # `<name>/value` columns also hold dataset expectations, so take scorer names from the run's
+    # metrics, plus error columns for a scorer that failed on every record and logged no metric.
+    metrics = getattr(result, "metrics", None) or {}
+    counts = {name.rsplit("/", 1)[0]: 0 for name in metrics if "/" in name}
     for column in frame.columns:
-        if column.endswith(suffix):
+        if column.endswith("/error_message"):
             failed = int(frame[column].fillna("").astype(str).str.len().gt(0).sum())
-            if failed:
-                counts[column.removesuffix(suffix)] = failed
+            counts[column.removesuffix("/error_message")] = failed
     return counts
 
 

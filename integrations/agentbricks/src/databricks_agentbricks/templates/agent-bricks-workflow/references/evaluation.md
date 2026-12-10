@@ -62,7 +62,9 @@ from selected traces.
 
 `agentbricks eval compare` compares one metric across two MLflow runs and exits nonzero when the
 candidate regresses more than `--max-regression` in the selected `--direction`. Check the metric and
-direction before using it as a release gate.
+direction before using it as a release gate. It also fails when either run has scorer errors for the
+compared metric (the `<scorer>/error_count` run metric that `agentbricks eval` records), since the
+metric leaves those records out.
 
 Evaluation does not require a deploy or a project binding change. If project imports are unavailable,
 use the project's declared environment, for example `uv run agentbricks eval`, instead of installing

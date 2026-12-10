@@ -23,6 +23,7 @@ from databricks_agentbricks.presentation.group import (
     AgentBricksPassthroughCommand,
 )
 from databricks_agentbricks.services.eval_service import (
+    ERROR_COUNT_SUFFIX,
     EvalService,
     check_thresholds,
     load_eval_records,
@@ -74,6 +75,16 @@ def _service(context: EvalContext) -> EvalService:
 
 def _result_metrics(result: Any) -> dict[str, Any]:
     return dict(getattr(result, "metrics", {}) or {})
+
+
+def _log_scorer_error_counts(context: EvalContext, result: Any) -> None:
+    """Save `<scorer>/error_count` on the run for `compare`, which only sees run metrics."""
+    run_id = getattr(result, "run_id", None)
+    counts = scorer_error_counts(result)
+    if run_id and counts:
+        _client(context).log_run_metrics(
+            run_id, {f"{name}{ERROR_COUNT_SUFFIX}": count for name, count in counts.items()}
+        )
 
 
 def _render_evaluation(
@@ -523,13 +534,15 @@ def evaluation(
     checks = check_thresholds(threshold_specs, _result_metrics(result), scorer_error_counts(result))
     if results_csv is not None:
         write_results_csv(result, results_csv)
-    if not _render_evaluation(
+    passed = _render_evaluation(
         context,
         result,
         record_count=record_count,
         threshold_checks=checks,
         results_csv=results_csv,
-    ):
+    )
+    _log_scorer_error_counts(context, result)
+    if not passed:
         raise click.exceptions.Exit(1)
 
 
@@ -624,6 +637,7 @@ def evaluate_local_traces(
         record_count=len(selected),
         trace_ids=[trace.info.trace_id for trace in selected],
     )
+    _log_scorer_error_counts(context, result)
     if failed:
         raise click.exceptions.Exit(1)
 
@@ -844,8 +858,20 @@ def compare(
     baseline = float(baseline_metrics[metric])
     candidate = float(candidate_metrics[metric])
     delta = candidate - baseline
-    passed = delta >= -max_regression if direction == "higher" else delta <= max_regression
-    payload = {
+    within_limit = delta >= -max_regression if direction == "higher" else delta <= max_regression
+    # A scorer metric leaves out the records the scorer failed on, so a run with failures can
+    # look better or worse than it is. `eval` records those failures as `<scorer>/error_count`.
+    error_key = f"{metric.rsplit('/', 1)[0]}{ERROR_COUNT_SUFFIX}" if "/" in metric else None
+    scorer_errors: dict[str, int] = {}
+    unchecked_runs = []
+    if error_key is not None:
+        for role, run_metrics in (("baseline", baseline_metrics), ("candidate", candidate_metrics)):
+            if error_key not in run_metrics:
+                unchecked_runs.append(role)
+            elif run_metrics[error_key] > 0:
+                scorer_errors[role] = int(run_metrics[error_key])
+    passed = within_limit and not scorer_errors
+    payload: dict[str, Any] = {
         "metric": metric,
         "direction": direction,
         "baseline": baseline,
@@ -854,6 +880,15 @@ def compare(
         "max_regression": max_regression,
         "passed": passed,
     }
+    if scorer_errors:
+        payload["scorer_errors"] = scorer_errors
+    warnings = [
+        f"The {role} run has no {error_key} metric, so scorer errors in it could not be ruled "
+        "out. Runs from `agentbricks eval` record it."
+        for role in unchecked_runs
+    ]
+    if warnings:
+        payload["warnings"] = warnings
     if context.output == "json":
         render.emit_json(payload)
     else:
@@ -862,10 +897,26 @@ def compare(
             [("Metric", "left"), ("Baseline", "right"), ("Candidate", "right"), ("Delta", "right")],
             [[metric, baseline, candidate, delta]],
         )
+        for message in warnings:
+            render.warning(message)
         if passed:
             render.success(
                 "Comparison passed",
                 fields={"Direction": direction, "Max regression": max_regression},
+            )
+        elif scorer_errors:
+            failed_runs = ", ".join(
+                f"{role} ({count} records)" for role, count in scorer_errors.items()
+            )
+            render.detail(
+                "Evaluation runs",
+                "Scorer errors make the comparison unreliable",
+                {
+                    "Metric": metric,
+                    "Runs with errors": failed_runs,
+                    "Next step": "Fix the scorer errors and re-run `agentbricks eval`.",
+                },
+                status="FAILED",
             )
         else:
             render.detail(

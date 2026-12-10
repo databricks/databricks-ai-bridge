@@ -218,6 +218,12 @@ agentbricks eval compare --baseline-run-id <run-id> --candidate-run-id <run-id> 
 | `--tracking-uri` | MLflow URI | `MLFLOW_TRACKING_URI` or selected workspace | no | Tracking destination. |
 | `--output` (`-o`) | `text` \| `json` | `text` | no | Output format. |
 
+A scorer's metric, such as `correctness/mean`, leaves out the records that scorer failed on, so a run
+with failures can look better or worse than it is. `agentbricks eval` and `traces evaluate-local`
+record each scorer's failures as a `<scorer>/error_count` run metric. `compare` fails when either
+run has errors for the compared scorer, and warns when a run has no error count, as for runs from
+before this metric or from other tools.
+
 ### `agentbricks login`
 
 Save a Databricks workspace sign-in as your default, so later commands can omit -p.

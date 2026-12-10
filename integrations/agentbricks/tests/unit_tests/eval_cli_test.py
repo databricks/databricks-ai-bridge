@@ -774,3 +774,132 @@ def test_quality_gate_fails_when_its_scorer_errors_on_a_record(tmp_path: pathlib
     assert payload["metrics"]["flaky/mean"] == pytest.approx(1.0)
     assert payload["threshold_checks"][0]["scorer_errors"] == 1
     assert payload["threshold_checks"][0]["passed"] is False
+    # Saved on the run so `compare` can see it later.
+    run = mlflow.MlflowClient(tracking_uri=_tracking_uri(tmp_path)).get_run(payload["run_id"])
+    assert run.data.metrics["flaky/error_count"] == 1
+
+
+def test_dataset_eval_records_zero_error_count_for_a_clean_scorer(tmp_path: pathlib.Path):
+    module_name, data = _project(tmp_path)
+    result = CliRunner().invoke(
+        eval_cli.evaluation,
+        [
+            "--data",
+            str(data),
+            "--predict",
+            f"{module_name}:predict",
+            "--scorer",
+            f"{module_name}:date_matches",
+            "--source",
+            str(tmp_path),
+            "--experiment",
+            "clean-scorer-error-count",
+            "--tracking-uri",
+            _tracking_uri(tmp_path),
+        ],
+        obj=_Context(),
+    )
+
+    assert result.exit_code == 0, result.output
+    run_id = json.loads(result.stdout)["run_id"]
+    run = mlflow.MlflowClient(tracking_uri=_tracking_uri(tmp_path)).get_run(run_id)
+    assert run.data.metrics["date_matches/error_count"] == 0
+    # The dataset's `date` expectation also appears as a `/value` column but is not a scorer.
+    assert "date/error_count" not in run.data.metrics
+
+
+def _compare(monkeypatch: pytest.MonkeyPatch, metrics_by_run: dict[str, dict[str, float]]):
+    class _RunsClient:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def get_run_metrics(self, run_id: str) -> dict[str, float]:
+            return metrics_by_run[run_id]
+
+    monkeypatch.setattr(eval_cli, "MLflowEvalClient", _RunsClient)
+    return CliRunner().invoke(
+        eval_cli.evaluation,
+        [
+            "compare",
+            "--baseline-run-id",
+            "baseline",
+            "--candidate-run-id",
+            "candidate",
+            "--metric",
+            "quality/mean",
+            "--direction",
+            "higher",
+        ],
+        obj=_Context(),
+    )
+
+
+def test_compare_fails_when_a_run_has_scorer_errors_even_without_regression(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    result = _compare(
+        monkeypatch,
+        {
+            "baseline": {"quality/mean": 0.7, "quality/error_count": 0},
+            # Higher only because the scorer failed on, and so left out, the hardest record.
+            "candidate": {"quality/mean": 0.9, "quality/error_count": 1},
+        },
+    )
+
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.stdout)
+    assert payload["passed"] is False
+    assert payload["scorer_errors"] == {"candidate": 1}
+    assert "warnings" not in payload
+
+
+def test_compare_warns_when_a_run_has_no_error_count(monkeypatch: pytest.MonkeyPatch):
+    result = _compare(
+        monkeypatch,
+        {
+            "baseline": {"quality/mean": 0.7},
+            "candidate": {"quality/mean": 0.8, "quality/error_count": 0},
+        },
+    )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["passed"] is True
+    assert payload["warnings"] == [
+        "The baseline run has no quality/error_count metric, so scorer errors in it could not be "
+        "ruled out. Runs from `agentbricks eval` record it."
+    ]
+
+
+def test_compare_text_output_names_runs_with_scorer_errors(monkeypatch: pytest.MonkeyPatch):
+    class _TextContext(_Context):
+        def __init__(self) -> None:
+            super().__init__(output="text")
+
+    class _RunsClient:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def get_run_metrics(self, run_id: str) -> dict[str, float]:
+            return {"quality/mean": 0.8, "quality/error_count": 2 if run_id == "baseline" else 0}
+
+    monkeypatch.setattr(eval_cli, "MLflowEvalClient", _RunsClient)
+    result = CliRunner().invoke(
+        eval_cli.evaluation,
+        [
+            "compare",
+            "--baseline-run-id",
+            "baseline",
+            "--candidate-run-id",
+            "candidate",
+            "--metric",
+            "quality/mean",
+            "--direction",
+            "higher",
+        ],
+        obj=_TextContext(),
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "Scorer errors make the comparison unreliable" in result.output
+    assert "baseline (2 records)" in result.output
