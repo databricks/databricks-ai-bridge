@@ -22,7 +22,8 @@ case "${1:-}" in
     : "${AGENTKIT_TEST_POSTGRES_URL:?Set AGENTKIT_TEST_POSTGRES_URL to a disposable PostgreSQL database}"
     uv run --resolution "$resolution" --exact --group tests pytest \
       tests/integration_tests/runtime_store_affinity_test.py \
-      tests/integration_tests/runtime_affinity_test.py
+      tests/integration_tests/runtime_affinity_test.py \
+      tests/integration_tests/test_asyncpg_durability.py
     ;;
   framework)
     uv run --resolution highest --exact --group tests --extra langgraph --extra openai pytest tests/unit_tests
@@ -34,17 +35,20 @@ case "${1:-}" in
     # Any further arguments select the tests to run (default: every suite).
     shift
     uv build --wheel --out-dir dist ../..
+    uv build --wheel --out-dir dist ../langchain
     uv build --wheel --out-dir dist
     uv venv .venv-suites
     uv pip install --python .venv-suites/bin/python --no-sources \
       "$(ls dist/databricks_ai_bridge-*.whl)" \
+      "$(ls dist/databricks_langchain-*.whl)" \
       "$(ls dist/databricks_agentbricks-*.whl)" --group tests
     # Scaffold projects next to the runner's uv cache: across filesystems uv copies every
     # dependency into each project's venv instead of hardlinking, and that fills /tmp on CI.
     TMPDIR="${RUNNER_TEMP:-${TMPDIR:-/tmp}}" \
       .venv-suites/bin/pytest "${@:-tests/suites}" --workspace fake -n auto --dist loadgroup -v --durations=0 \
         --wheel "$(ls "$PWD"/dist/databricks_agentbricks-*.whl)" \
-        --bridge-wheel "$(ls "$PWD"/dist/databricks_ai_bridge-*.whl)"
+        --bridge-wheel "$(ls "$PWD"/dist/databricks_ai_bridge-*.whl)" \
+        --langchain-wheel "$(ls "$PWD"/dist/databricks_langchain-*.whl)"
     ;;
   # Release branches cut before tests/suites ran against a fake workspace still carry
   # tests/functional; the release cut runs this script from main against them.

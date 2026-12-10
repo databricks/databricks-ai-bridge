@@ -1,28 +1,28 @@
 """Unit tests for AsyncDatabricksSession."""
 
-from unittest.mock import MagicMock, patch
+import asyncio
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 pytest.importorskip("databricks_ai_bridge.lakebase")
 
 
-@pytest.fixture(autouse=True)
-def clear_engine_cache():
-    """Clear AsyncDatabricksSession engine cache before each test."""
-    try:
-        from databricks_openai.agents.session import AsyncDatabricksSession
+@pytest.mark.asyncio
+async def test_failed_cached_engine_disposal_can_be_retried():
+    from databricks_openai.agents.session import AsyncDatabricksSession
 
-        AsyncDatabricksSession._lakebase_sql_alchemy_cache.clear()
-    except ImportError:
-        pass
-    yield
-    try:
-        from databricks_openai.agents.session import AsyncDatabricksSession
-
-        AsyncDatabricksSession._lakebase_sql_alchemy_cache.clear()
-    except ImportError:
-        pass
+    engine = MagicMock()
+    engine.dispose = AsyncMock(side_effect=[RuntimeError("dispose failed"), None])
+    connector = MagicMock(engine=engine)
+    with patch("databricks_openai.agents.session.AsyncLakebaseSQLAlchemy", return_value=connector):
+        session = AsyncDatabricksSession(session_id="test", instance_name="test")
+        with pytest.raises(RuntimeError, match="dispose failed"):
+            await AsyncDatabricksSession.dispose_cached_engines()
+        second = AsyncDatabricksSession(session_id="other", instance_name="test")
+        assert second._lakebase is session._lakebase
+        await AsyncDatabricksSession.dispose_cached_engines()
+    assert engine.dispose.await_count == 2
 
 
 @pytest.fixture
@@ -283,7 +283,7 @@ class TestAsyncDatabricksSessionInit:
             call_args = mock_create_engine.call_args
             url = call_args[0][0]
             # URL.create() returns a URL object, check its properties
-            assert url.drivername == "postgresql+psycopg"
+            assert url.drivername == "postgresql+asyncpg"
             assert url.username == "test_user@databricks.com"
             assert url.host == "test-instance.lakebase.databricks.com"
             assert url.port == 5432
@@ -348,7 +348,7 @@ class TestAsyncDatabricksSessionInit:
             )
 
             call_kwargs = mock_create_engine.call_args[1]
-            assert call_kwargs["connect_args"]["sslmode"] == "require"
+            assert call_kwargs["connect_args"]["ssl"] == "require"
 
     def test_init_registers_do_connect_event(self, mock_workspace_client, mock_engine):
         """Test that initialization registers do_connect event for token injection."""
@@ -451,6 +451,8 @@ class TestAsyncDatabricksSessionTokenInjection:
 
     def test_do_connect_injects_token(self, mock_workspace_client, mock_engine):
         """Test that do_connect event handler injects token into connection params."""
+        from sqlalchemy.util.concurrency import greenlet_spawn
+
         captured_handler = None
 
         def capture_handler(engine, event_name):
@@ -486,7 +488,7 @@ class TestAsyncDatabricksSessionTokenInjection:
             # Simulate do_connect event
             assert captured_handler is not None
             cparams = {}
-            captured_handler(None, None, None, cparams)
+            asyncio.run(greenlet_spawn(captured_handler, None, None, None, cparams))
 
             # Verify token was injected
             assert cparams["password"] == "test-oauth-token"
@@ -531,7 +533,8 @@ class TestAsyncDatabricksSessionEngineKwargs:
 class TestAsyncDatabricksSessionEngineCaching:
     """Tests for engine caching behavior."""
 
-    def test_sessions_share_engine_for_same_instance(
+    @pytest.mark.asyncio
+    async def test_sessions_share_engine_for_same_instance(
         self, mock_workspace_client, mock_engine, mock_event_listens_for
     ):
         """Test that multiple sessions with the same instance_name share an engine."""
@@ -709,7 +712,8 @@ class TestAsyncDatabricksSessionEngineCaching:
             # Sessions should have different engines
             assert session1._engine is not session2._engine
 
-    def test_same_instance_and_kwargs_share_engine(
+    @pytest.mark.asyncio
+    async def test_same_instance_and_kwargs_share_engine(
         self, mock_workspace_client, mock_engine, mock_event_listens_for
     ):
         """Test that same instance_name with same engine_kwargs reuse the cached engine."""
@@ -932,6 +936,8 @@ class TestAsyncDatabricksSessionAutoscaling:
         self, mock_autoscaling_workspace_client, mock_engine
     ):
         """Test that do_connect injects autoscaling token."""
+        from sqlalchemy.util.concurrency import greenlet_spawn
+
         captured_handler = None
 
         def capture_handler(engine, event_name):
@@ -968,13 +974,14 @@ class TestAsyncDatabricksSessionAutoscaling:
             # Simulate do_connect event
             assert captured_handler is not None
             cparams = {}
-            captured_handler(None, None, None, cparams)
+            asyncio.run(greenlet_spawn(captured_handler, None, None, None, cparams))
 
             # Verify autoscaling token was injected
             assert cparams["password"] == "autoscaling-oauth-token"
             mock_autoscaling_workspace_client.postgres.generate_database_credential.assert_called()
 
-    def test_autoscaling_sessions_share_engine(
+    @pytest.mark.asyncio
+    async def test_autoscaling_sessions_share_engine(
         self, mock_autoscaling_workspace_client, mock_engine, mock_event_listens_for
     ):
         """Test that autoscaling sessions with same project/branch share an engine."""
@@ -1211,7 +1218,8 @@ class TestAsyncDatabricksSessionAutoscalingEndpoint:
                 name="projects/p/branches/b/endpoints/ep1"
             )
 
-    def test_autoscaling_endpoint_sessions_share_engine(
+    @pytest.mark.asyncio
+    async def test_autoscaling_endpoint_sessions_share_engine(
         self, mock_endpoint_workspace_client, mock_engine, mock_event_listens_for
     ):
         """Test that sessions with same autoscaling_endpoint share an engine."""
@@ -1341,7 +1349,8 @@ class TestAsyncDatabricksSessionSchema:
             assert mock_create_engine.call_count == 2
             assert session1._engine is not session2._engine
 
-    def test_same_schema_shares_engine(
+    @pytest.mark.asyncio
+    async def test_same_schema_shares_engine(
         self, mock_workspace_client, mock_engine, mock_event_listens_for
     ):
         """Sessions with the same schema should share the cached engine."""

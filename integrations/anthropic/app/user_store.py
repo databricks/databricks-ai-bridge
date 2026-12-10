@@ -17,11 +17,12 @@ for the session's metadata only.
 
 from __future__ import annotations
 
-import importlib
+import asyncio
 import logging
 import threading
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -188,7 +189,7 @@ class UnavailableStore:
 
 
 class LakebaseStore:
-    """Lakebase Postgres as the App's service principal (psycopg 3, one short connection per operation).
+    """Lakebase Postgres as the App's service principal using asyncpg.
 
     The connection settings come from the variables the ``postgres`` App resource injects (``PGHOST``,
     ``PGPORT``, ``PGDATABASE``, ``PGUSER``, ``PGSSLMODE``) and ``LAKEBASE_ENDPOINT`` (set by the bundle).
@@ -212,12 +213,14 @@ class LakebaseStore:
         self._host, self._port, self._database = host, port, database
         self._user, self._sslmode, self._endpoint = user, sslmode, endpoint
         self._w = workspace_client
-        self._connect = connect  # tests inject a fake; production imports psycopg on first use
+        self._connect = connect
         self._clock = clock
         self._password: str | None = None
         self._password_at = 0.0
         self._schema_ready = False
         self._lock = threading.Lock()
+        self._engine = None
+        self._loop = None
 
     @classmethod
     def from_environment(cls, env: dict[str, str], workspace_client: WorkspaceClient) -> Store:
@@ -247,35 +250,81 @@ class LakebaseStore:
                 self._password_at = self._clock()
             return self._password  # type: ignore[return-value]
 
+    @contextmanager
     def _open(self):
-        connect = self._connect
-        if connect is None:
-            connect = importlib.import_module("psycopg").connect
+        from databricks_ai_bridge._lakebase_pool import SyncConnection, SyncLoop
+        from sqlalchemy import URL, event
+        from sqlalchemy.ext.asyncio import create_async_engine
+        from sqlalchemy.util.concurrency import await_only
+
+        with self._lock:
+            if self._connect is None and self._engine is None:
+                self._loop = SyncLoop()
+                self._engine = create_async_engine(
+                    URL.create(
+                        "postgresql+asyncpg",
+                        username=self._user,
+                        host=self._host,
+                        port=int(self._port),
+                        database=self._database,
+                    ),
+                    isolation_level="AUTOCOMMIT",
+                    pool_recycle=14 * 60,
+                    pool_pre_ping=True,
+                    connect_args={
+                        "ssl": self._sslmode,
+                        "timeout": 5,
+                        "server_settings": {"application_name": "cma-dispatcher"},
+                    },
+                )
+
+                @event.listens_for(self._engine.sync_engine, "do_connect")
+                def inject_token(dialect, record, args, params):
+                    params["password"] = await_only(asyncio.to_thread(self._credential))
+
         try:
-            conn = connect(
-                host=self._host,
-                port=self._port,
-                dbname=self._database,
-                user=self._user,
-                password=self._credential(),
-                sslmode=self._sslmode,
-                connect_timeout=5,
-                application_name="cma-dispatcher",
-                autocommit=True,
-            )
-        except Exception as e:  # noqa: BLE001 - report the type only; the message may echo the host
+            if self._connect is not None:
+                conn = self._connect(
+                    host=self._host,
+                    port=self._port,
+                    dbname=self._database,
+                    user=self._user,
+                    password=self._credential(),
+                    sslmode=self._sslmode,
+                    connect_timeout=5,
+                    application_name="cma-dispatcher",
+                    autocommit=True,
+                )
+                release = conn.close
+            else:
+                engine = self._engine
+                loop = self._loop
+                if engine is None or loop is None:
+                    raise RuntimeError("Lakebase store was not initialized")
+
+                async def acquire():
+                    return await engine.connect()
+
+                raw = loop.run(acquire())
+                conn = SyncConnection(raw, loop)
+                release = lambda: loop.run(raw.close())
+        except Exception as error:
             with self._lock:
-                self._password = None  # a rejected credential must not be reused
-            raise StoreUnavailable(f"cannot connect to Lakebase ({type(e).__name__})") from None
-        if not self._schema_ready:
-            try:
-                for statement in DDL:
-                    conn.execute(statement)
-            except Exception as e:  # noqa: BLE001
-                conn.close()
-                raise StoreUnavailable(f"cannot prepare schema ({type(e).__name__})") from None
-            self._schema_ready = True
-        return conn
+                self._password = None
+            raise StoreUnavailable(f"cannot connect to Lakebase ({type(error).__name__})") from None
+        try:
+            if not self._schema_ready:
+                try:
+                    for statement in DDL:
+                        conn.exec_driver_sql(statement)
+                except Exception as error:
+                    raise StoreUnavailable(
+                        f"cannot prepare schema ({type(error).__name__})"
+                    ) from None
+                self._schema_ready = True
+            yield conn
+        finally:
+            release()
 
     def _run(self, fn: Callable[[Any], Any]) -> Any:
         try:
@@ -286,23 +335,30 @@ class LakebaseStore:
         except Exception as e:  # noqa: BLE001
             raise StoreUnavailable(f"Lakebase query failed ({type(e).__name__})") from None
 
+    def close(self) -> None:
+        if self._loop is not None and self._engine is not None:
+            try:
+                self._loop.run(self._engine.dispose())
+            finally:
+                self._loop.close()
+
     def ensure_schema(self) -> None:
         self._run(lambda conn: None)
 
     def bind(self, binding: Binding) -> None:
         self._run(
-            lambda conn: conn.execute(
+            lambda conn: conn.exec_driver_sql(
                 f"INSERT INTO {SCHEMA}.bindings (session_id, principal_id, user_name, agent_id) "
-                "VALUES (%s, %s, %s, %s)",
+                "VALUES ($1, $2, $3, $4)",
                 (binding.session_id, binding.principal_id, binding.user_name, binding.agent_id),
             )
         )
 
     def binding(self, session_id: str) -> Binding | None:
         rows = self._run(
-            lambda conn: conn.execute(
+            lambda conn: conn.exec_driver_sql(
                 f"SELECT session_id, principal_id, user_name, agent_id, created_at "
-                f"FROM {SCHEMA}.bindings WHERE session_id = %s",
+                f"FROM {SCHEMA}.bindings WHERE session_id = $1",
                 (session_id,),
             ).fetchall()
         )
@@ -310,9 +366,9 @@ class LakebaseStore:
 
     def bindings_for(self, principal_id: str) -> list[Binding]:
         rows = self._run(
-            lambda conn: conn.execute(
+            lambda conn: conn.exec_driver_sql(
                 f"SELECT session_id, principal_id, user_name, agent_id, created_at "
-                f"FROM {SCHEMA}.bindings WHERE principal_id = %s ORDER BY created_at DESC LIMIT %s",
+                f"FROM {SCHEMA}.bindings WHERE principal_id = $1 ORDER BY created_at DESC LIMIT $2",
                 (principal_id, MAX_LIST),
             ).fetchall()
         )
@@ -320,8 +376,8 @@ class LakebaseStore:
 
     def count_for(self, principal_id: str) -> int:
         rows = self._run(
-            lambda conn: conn.execute(
-                f"SELECT count(*) FROM {SCHEMA}.bindings WHERE principal_id = %s", (principal_id,)
+            lambda conn: conn.exec_driver_sql(
+                f"SELECT count(*) FROM {SCHEMA}.bindings WHERE principal_id = $1", (principal_id,)
             ).fetchall()
         )
         return int(rows[0][0])
@@ -331,27 +387,27 @@ class LakebaseStore:
     ) -> None:
         # Append-only: the audit trail is never updated or deleted (a unit test checks the SQL).
         self._run(
-            lambda conn: conn.execute(
+            lambda conn: conn.exec_driver_sql(
                 f"INSERT INTO {SCHEMA}.audit (principal_id, session_id, action, detail) "
-                "VALUES (%s, %s, %s, %s)",
+                "VALUES ($1, $2, $3, $4)",
                 (principal_id, session_id, action, detail),
             )
         )
 
     def add_code(self, code_hash: str, session_id: str, ttl_s: float) -> None:
         self._run(
-            lambda conn: conn.execute(
+            lambda conn: conn.exec_driver_sql(
                 f"INSERT INTO {SCHEMA}.connect_codes (code_hash, session_id, expires_at) "
-                "VALUES (%s, %s, now() + make_interval(secs => %s))",
+                "VALUES ($1, $2, now() + make_interval(secs => $3))",
                 (code_hash, session_id, float(ttl_s)),
             )
         )
 
     def peek_code(self, code_hash: str) -> str | None:
         rows = self._run(
-            lambda conn: conn.execute(
+            lambda conn: conn.exec_driver_sql(
                 f"SELECT c.session_id FROM {SCHEMA}.connect_codes c "
-                f"WHERE c.code_hash = %s AND c.expires_at > now() "
+                f"WHERE c.code_hash = $1 AND c.expires_at > now() "
                 f"AND NOT EXISTS (SELECT 1 FROM {SCHEMA}.connect_uses u WHERE u.code_hash = c.code_hash)",
                 (code_hash,),
             ).fetchall()
@@ -362,14 +418,14 @@ class LakebaseStore:
         """Redeem a code once: the insert into ``connect_uses`` (primary key) is what makes it single-use."""
 
         def redeem(conn: Any) -> str | None:
-            rows = conn.execute(
-                f"SELECT session_id FROM {SCHEMA}.connect_codes WHERE code_hash = %s AND expires_at > now()",
+            rows = conn.exec_driver_sql(
+                f"SELECT session_id FROM {SCHEMA}.connect_codes WHERE code_hash = $1 AND expires_at > now()",
                 (code_hash,),
             ).fetchall()
             if not rows:
                 return None
-            taken = conn.execute(
-                f"INSERT INTO {SCHEMA}.connect_uses (code_hash, principal_id) VALUES (%s, %s) "
+            taken = conn.exec_driver_sql(
+                f"INSERT INTO {SCHEMA}.connect_uses (code_hash, principal_id) VALUES ($1, $2) "
                 "ON CONFLICT (code_hash) DO NOTHING RETURNING code_hash",
                 (code_hash, principal_id),
             ).fetchall()
@@ -384,12 +440,12 @@ class LakebaseStore:
         """
 
         def purge(conn: Any) -> int:
-            gone = conn.execute(
+            gone = conn.exec_driver_sql(
                 f"DELETE FROM {SCHEMA}.connect_codes "
-                "WHERE expires_at < now() - make_interval(secs => %s) RETURNING code_hash",
+                "WHERE expires_at < now() - make_interval(secs => $1) RETURNING code_hash",
                 (float(grace_s),),
             ).fetchall()
-            conn.execute(
+            conn.exec_driver_sql(
                 f"DELETE FROM {SCHEMA}.connect_uses u "
                 f"WHERE NOT EXISTS (SELECT 1 FROM {SCHEMA}.connect_codes c WHERE c.code_hash = u.code_hash)"
             )

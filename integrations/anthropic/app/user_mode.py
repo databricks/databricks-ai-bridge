@@ -213,6 +213,7 @@ class UserMode:
     # "off" (the default), "on", or "unavailable (<error code>)" when user_memory=1 but the API isn't usable.
     memory_state: str = "off"
     _purge_stop: threading.Event = field(default_factory=threading.Event, repr=False)
+    _purge_thread: threading.Thread | None = field(default=None, repr=False)
     _agent_names: dict[str, str] = field(default_factory=dict)
 
     def agent_name(self, agent_id: str) -> str:
@@ -280,7 +281,10 @@ class UserMode:
         )
         self.watcher.start()
         self._purge_stop.clear()
-        threading.Thread(target=self._purge_forever, name="cma-code-purge", daemon=True).start()
+        self._purge_thread = threading.Thread(
+            target=self._purge_forever, name="cma-code-purge", daemon=True
+        )
+        self._purge_thread.start()
 
     def purge_codes(self) -> int:
         """One purge of sign-in codes that expired more than a day ago. Never raises."""
@@ -299,11 +303,16 @@ class UserMode:
 
     async def stop(self) -> None:
         self._purge_stop.set()
+        if self._purge_thread is not None:
+            await asyncio.to_thread(self._purge_thread.join)
+            self._purge_thread = None
         if self.watcher:
             await self.watcher.stop()
             launcher = getattr(self.watcher, "launcher", None)
             if hasattr(launcher, "close"):
                 launcher.close()
+        if isinstance(self.store, LakebaseStore):
+            await asyncio.to_thread(self.store.close)
 
 
 def _watcher_dispatcher(

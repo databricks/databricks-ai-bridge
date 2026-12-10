@@ -159,7 +159,7 @@ Every test body is wrapped in a retry (3 attempts) to absorb transient FMAPI err
 
 ### 5. Lakebase
 
-**What the bridge provides:** A core layer with `LakebasePool`/`AsyncLakebasePool` (psycopg connection pools with OAuth token rotation), `LakebaseClient` (SQL execution + PostgreSQL role/permission management via the `databricks_auth` extension), and `AsyncLakebaseSQLAlchemy` (SQLAlchemy async engine with token injection). LangChain wraps these as `DatabricksStore`/`AsyncDatabricksStore` (LangGraph `BaseStore` backed by `PostgresStore`) and `CheckpointSaver`/`AsyncCheckpointSaver` (LangGraph `PostgresSaver`). OpenAI wraps as `AsyncDatabricksSession` (OpenAI Agents SDK `SQLAlchemySession` with engine caching).
+**What the bridge provides:** A core layer with `LakebasePool`/`AsyncLakebasePool` (asyncpg-backed SQLAlchemy pools with OAuth token rotation), `LakebaseClient` (SQL execution and PostgreSQL role/permission management via `databricks_auth`), and `AsyncLakebaseSQLAlchemy` (async engine with token injection). LangChain provides PostgreSQL-backed LangGraph stores and checkpoint savers. OpenAI wraps the engine as `AsyncDatabricksSession` with engine caching.
 
 **Two deployment modes:** Provisioned (specified via `instance_name`) and autoscaling (specified via `project`+`branch` or `autoscaling_endpoint`). Host resolution and token minting use different SDK APIs for each mode. The tests cover both.
 
@@ -173,7 +173,7 @@ Every test body is wrapped in a retry (3 attempts) to absorb transient FMAPI err
 
 **Key regressions these tests guard against:**
 - OAuth token cache expiry causing connection failures (tokens expire every 15 minutes; pools must rotate them transparently)
-- Permission grant SQL injection (all grants use `psycopg.sql` composition, but wrong composition could produce invalid SQL)
+- Permission grant SQL injection (identifiers are quoted and privileges are selected from enums)
 - `create_role()` not being idempotent (must handle `DuplicateObject` gracefully)
 - Autoscaling host resolution returning the wrong endpoint type (must find READ_WRITE, not READ_ONLY)
 - LangGraph `PostgresStore` migration tracker skipping table creation on re-runs (cleanup fixtures drop tables before AND after tests)

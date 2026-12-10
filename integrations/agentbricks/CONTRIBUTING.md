@@ -106,11 +106,12 @@ agentbricks deployments logs agent-bricks-<name>
 The runtime affinity integration tests use real PostgreSQL with independent worker connections.
 They create a unique schema per test and remove it afterward. Point
 `AGENTKIT_TEST_POSTGRES_URL` at a disposable PostgreSQL database, using a
-`postgresql+psycopg://` SQLAlchemy URL, then run from `integrations/agentbricks`:
+`postgresql+asyncpg://` SQLAlchemy URL, then run from `integrations/agentbricks`:
 
 ```sh
 uv run pytest tests/integration_tests/runtime_store_affinity_test.py \
-  tests/integration_tests/runtime_affinity_test.py -q
+  tests/integration_tests/runtime_affinity_test.py \
+  tests/integration_tests/test_asyncpg_durability.py -q
 ```
 
 These tests cover claim races, recovery groups, session promotion, attempt fencing, schema upgrades,
@@ -118,6 +119,21 @@ runtime shutdown, and process-local request-auth lifetime. They skip when the da
 and do not call workspace APIs or verify live Databricks Apps ingress. CI runs them in the
 `agentbricks_postgres_test` job against the runner's PostgreSQL
 (`.github/scripts/run_agentbricks_tests.sh postgres <resolution>`).
+
+The connector tests also exercise Apps and managed database coordinates, OAuth injection with a
+stub credential issuer, and reconnect persistence. For a TLS-enabled test server, set
+`AGENTBRICKS_TEST_POSTGRES_SSLMODE` to a supported PostgreSQL SSL mode and `PGSSLROOTCERT` to its
+CA certificate when verification is required. The default test mode is `disable` for local CI.
+
+LangGraph checkpoint and long-term memory tests use a disposable PostgreSQL database with pgvector.
+Set `DATABRICKS_LANGCHAIN_TEST_POSTGRES_URL` to a `postgresql://` URL and run
+`uv run --extra memory --group tests pytest tests/integration_tests/test_postgres_backends.py`
+from `integrations/langchain`. The `langchain_postgres_test` CI job covers checkpoint resume,
+legacy data, and memory operations, and rejects an installed psycopg dependency.
+
+The fake-workspace suite script builds the bridge, LangChain, and Agent Bricks wheels together.
+When running `tests/suites` directly, use `--bridge-wheel` and `--langchain-wheel` alongside
+`--wheel` to exercise unpublished dependency changes in generated projects instead of PyPI releases.
 
 ## Store permission integration tests
 
