@@ -10,6 +10,7 @@ pytest.importorskip("databricks_ai_bridge.lakebase")
 
 @pytest.mark.asyncio
 async def test_failed_cached_engine_disposal_can_be_retried():
+    pytest.importorskip("sqlalchemy.ext.asyncio", exc_type=ImportError)
     from databricks_openai.agents.session import AsyncDatabricksSession
 
     engine = MagicMock()
@@ -23,6 +24,13 @@ async def test_failed_cached_engine_disposal_can_be_retried():
         assert second._lakebase is session._lakebase
         await AsyncDatabricksSession.dispose_cached_engines()
     assert engine.dispose.await_count == 2
+
+
+@pytest.fixture
+def memory_backend():
+    pytest.importorskip("asyncpg", exc_type=ImportError)
+    pytest.importorskip("sqlalchemy.ext.asyncio", exc_type=ImportError)
+    pytest.importorskip("greenlet", exc_type=ImportError)
 
 
 @pytest.fixture
@@ -70,6 +78,7 @@ def mock_event_listens_for():
     return create_decorator
 
 
+@pytest.mark.usefixtures("memory_backend")
 class TestAsyncLakebaseSQLAlchemy:
     """Tests for AsyncLakebaseSQLAlchemy class."""
 
@@ -250,6 +259,7 @@ class TestAsyncLakebaseSQLAlchemy:
             assert lakebase.engine is mock_eng
 
 
+@pytest.mark.usefixtures("memory_backend")
 class TestAsyncDatabricksSessionInit:
     """Tests for AsyncDatabricksSession initialization."""
 
@@ -446,6 +456,7 @@ class TestAsyncDatabricksSessionInit:
             assert call_kwargs["create_tables"] is False
 
 
+@pytest.mark.usefixtures("memory_backend")
 class TestAsyncDatabricksSessionTokenInjection:
     """Tests for token injection via do_connect event."""
 
@@ -494,6 +505,7 @@ class TestAsyncDatabricksSessionTokenInjection:
             assert cparams["password"] == "test-oauth-token"
 
 
+@pytest.mark.usefixtures("memory_backend")
 class TestAsyncDatabricksSessionEngineKwargs:
     """Tests for passing additional engine kwargs."""
 
@@ -530,6 +542,7 @@ class TestAsyncDatabricksSessionEngineKwargs:
             assert call_kwargs.get("pool_pre_ping") is True
 
 
+@pytest.mark.usefixtures("memory_backend")
 class TestAsyncDatabricksSessionEngineCaching:
     """Tests for engine caching behavior."""
 
@@ -753,6 +766,7 @@ class TestAsyncDatabricksSessionEngineCaching:
             assert session1._engine is session2._engine
 
 
+@pytest.mark.usefixtures("memory_backend")
 class TestAsyncDatabricksSessionAsyncOnly:
     """Tests verifying AsyncDatabricksSession is async-only."""
 
@@ -892,6 +906,7 @@ def mock_autoscaling_workspace_client():
     return mock_client
 
 
+@pytest.mark.usefixtures("memory_backend")
 class TestAsyncDatabricksSessionAutoscaling:
     """Tests for AsyncDatabricksSession with autoscaling (project/branch)."""
 
@@ -1110,6 +1125,7 @@ class TestAsyncDatabricksSessionAutoscaling:
 # =============================================================================
 
 
+@pytest.mark.usefixtures("memory_backend")
 class TestAsyncDatabricksSessionValidation:
     """Tests for parameter validation in AsyncDatabricksSession."""
 
@@ -1181,6 +1197,7 @@ def mock_endpoint_workspace_client():
     return mock_client
 
 
+@pytest.mark.usefixtures("memory_backend")
 class TestAsyncDatabricksSessionAutoscalingEndpoint:
     """Tests for AsyncDatabricksSession with autoscaling_endpoint."""
 
@@ -1259,6 +1276,7 @@ class TestAsyncDatabricksSessionAutoscalingEndpoint:
 # =============================================================================
 
 
+@pytest.mark.usefixtures("memory_backend")
 class TestAsyncDatabricksSessionBranchResourcePath:
     """Tests for AsyncDatabricksSession with branch as full resource path."""
 
@@ -1302,6 +1320,7 @@ class TestAsyncDatabricksSessionBranchResourcePath:
 # =============================================================================
 
 
+@pytest.mark.usefixtures("memory_backend")
 class TestAsyncDatabricksSessionSchema:
     """Tests for schema parameter behavior in AsyncDatabricksSession."""
 
@@ -1387,6 +1406,7 @@ class TestAsyncDatabricksSessionSchema:
             assert session1._engine is session2._engine
 
 
+@pytest.mark.usefixtures("memory_backend")
 class TestAsyncDatabricksSessionEnsureTables:
     """Tests for _ensure_tables with schema support."""
 

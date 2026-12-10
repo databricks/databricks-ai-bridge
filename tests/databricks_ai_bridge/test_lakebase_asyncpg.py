@@ -12,6 +12,7 @@ from databricks_ai_bridge.lakebase import AsyncLakebaseSQLAlchemy
 
 
 def test_asyncpg_connect_settings_and_rotating_credentials(monkeypatch):
+    pytest.importorskip("asyncpg", exc_type=ImportError)
     pytest.importorskip("sqlalchemy.ext.asyncio", exc_type=ImportError)
     from sqlalchemy.util.concurrency import greenlet_spawn
 

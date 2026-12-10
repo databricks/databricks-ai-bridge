@@ -18,18 +18,21 @@ from sqlalchemy.engine import make_url
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "app"))
 user_store = importlib.import_module("user_store")
 
+
 def test_user_store_persists_and_redeems_code_once():
     address = make_url(DATABASE_URL)
+    host, database, username = address.host, address.database, address.username
+    assert host is not None and database is not None and username is not None
     workspace = MagicMock()
     workspace.postgres.generate_database_credential.return_value.token = address.password
     identity = uuid.uuid4().hex
 
     def create_store():
         return user_store.LakebaseStore(
-            host=address.host,
-            port=str(address.port),
-            database=address.database,
-            user=address.username,
+            host=host,
+            port=str(address.port or 5432),
+            database=database,
+            user=username,
             sslmode="disable",
             endpoint="test",
             workspace_client=workspace,
