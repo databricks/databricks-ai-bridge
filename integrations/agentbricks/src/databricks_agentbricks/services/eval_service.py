@@ -32,13 +32,19 @@ class EvalService:
         *,
         limit: int | None = None,
         experiment_name: str | None = None,
-    ) -> tuple[Any, int]:
+    ) -> tuple[Any, int, str | None]:
+        """Return the MLflow result, the record count, and the ID of the experiment written to."""
         records = load_eval_records(data_path, limit=limit)
         predict_fn = load_python_reference(predict_ref, self._source)
         # Registered judges resolve in the experiment this run writes to, so select it first.
         experiment_id = self._client.set_experiment(name=experiment_name)
         scorers = self._load_scorers(scorer_refs, experiment_id)
-        return self._client.evaluate(records, scorers, predict_fn), len(records)
+        result = self._client.evaluate(records, scorers, predict_fn)
+        run_id = getattr(result, "run_id", None)
+        if experiment_id is None and run_id:
+            # Without --experiment, MLflow chose the experiment; the run records which one.
+            experiment_id = self._client.get_run_experiment_id(run_id)
+        return result, len(records), experiment_id
 
     def evaluate_traces(
         self,

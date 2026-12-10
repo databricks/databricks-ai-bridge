@@ -148,6 +148,8 @@ def test_dataset_eval_runs_predictor_and_code_scorer_in_local_mlflow(tmp_path: p
     assert payload["metrics"]["date_matches/mean"] == pytest.approx(0.5)
     assert payload["threshold_checks"][0]["passed"] is True
     assert payload["run_id"]
+    run = mlflow.MlflowClient(tracking_uri=_tracking_uri(tmp_path)).get_run(payload["run_id"])
+    assert payload["experiment_id"] == run.info.experiment_id
     assert result_file.read_text(encoding="utf-8")
     assert result_file.stat().st_mode & 0o777 == 0o600
 
@@ -313,6 +315,7 @@ def test_saved_traces_can_be_rescored_without_predictor(tmp_path: pathlib.Path):
     assert payload["trace_ids"]
     assert payload["prediction_rerun"] is False
     assert payload["run_id"] != initial_payload["run_id"]
+    assert initial_payload["experiment_id"] == payload["experiment_id"] == experiment_id
 
 
 def test_mlflow_passthrough_forwards_mlflow_options(monkeypatch: pytest.MonkeyPatch):
@@ -903,3 +906,55 @@ def test_compare_text_output_names_runs_with_scorer_errors(monkeypatch: pytest.M
     assert result.exit_code == 1, result.output
     assert "Scorer errors make the comparison unreliable" in result.output
     assert "baseline (2 records)" in result.output
+
+
+def test_dataset_eval_without_experiment_reports_the_run_experiment(tmp_path: pathlib.Path):
+    module_name, data = _project(tmp_path)
+    result = CliRunner().invoke(
+        eval_cli.evaluation,
+        [
+            "--data",
+            str(data),
+            "--predict",
+            f"{module_name}:predict",
+            "--scorer",
+            f"{module_name}:date_matches",
+            "--source",
+            str(tmp_path),
+            "--tracking-uri",
+            _tracking_uri(tmp_path),
+        ],
+        obj=_Context(),
+    )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    run = mlflow.MlflowClient(tracking_uri=_tracking_uri(tmp_path)).get_run(payload["run_id"])
+    assert payload["experiment_id"] == run.info.experiment_id
+
+
+def test_text_summary_shows_experiment_id_next_to_run_id(tmp_path: pathlib.Path):
+    module_name, data = _project(tmp_path)
+    experiment_id = _experiment(tmp_path, "summary-experiment-id")
+    result = CliRunner().invoke(
+        eval_cli.evaluation,
+        [
+            "--data",
+            str(data),
+            "--predict",
+            f"{module_name}:predict",
+            "--scorer",
+            f"{module_name}:date_matches",
+            "--source",
+            str(tmp_path),
+            "--experiment",
+            "summary-experiment-id",
+            "--tracking-uri",
+            _tracking_uri(tmp_path),
+        ],
+        obj=_Context(output="text"),
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "Experiment ID" in result.output
+    assert experiment_id in result.output

@@ -186,6 +186,13 @@ class MLflowEvalClient:
             ),
         )
 
+    def get_run_experiment_id(self, run_id: str) -> str:
+        run = self._mlflow_call(
+            f"Could not read MLflow run {run_id!r}",
+            lambda: self.module.MlflowClient(tracking_uri=self.tracking_uri).get_run(run_id),
+        )
+        return str(run.info.experiment_id)
+
     def get_run_metrics(self, run_id: str) -> dict[str, float]:
         run = self._mlflow_call(
             f"Could not read MLflow run {run_id!r}",

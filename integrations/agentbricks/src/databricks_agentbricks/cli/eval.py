@@ -92,6 +92,7 @@ def _render_evaluation(
     result: Any,
     *,
     record_count: int,
+    experiment_id: str | None = None,
     trace_ids: list[str] | None = None,
     threshold_checks: list[dict[str, Any]] | None = None,
     results_csv: pathlib.Path | None = None,
@@ -101,6 +102,7 @@ def _render_evaluation(
     passed = all(check["passed"] for check in checks)
     payload: dict[str, Any] = {
         "run_id": getattr(result, "run_id", None),
+        "experiment_id": experiment_id,
         "record_count": record_count,
         "metrics": metrics,
         "passed": passed,
@@ -124,7 +126,12 @@ def _render_evaluation(
             [("Metric", "left"), ("Score", "right")],
             [[name, value] for name, value in sorted(metrics.items())],
         )
-    fields: dict[str, Any] = {"Run ID": payload["run_id"] or "-", "Records": record_count}
+    # Follow-up commands (traces, evaluate-local, datasets) take the experiment ID, not its name.
+    fields: dict[str, Any] = {
+        "Run ID": payload["run_id"] or "-",
+        "Experiment ID": experiment_id or "-",
+        "Records": record_count,
+    }
     if trace_ids is not None:
         fields["Traces"] = len(trace_ids)
     if results_csv is not None:
@@ -524,7 +531,7 @@ def evaluation(
         else contextlib.nullcontext()
     )
     with output_context:
-        result, record_count = service.evaluate_dataset(
+        result, record_count, experiment_id = service.evaluate_dataset(
             data,
             predict_ref,
             scorer_refs,
@@ -538,6 +545,7 @@ def evaluation(
         context,
         result,
         record_count=record_count,
+        experiment_id=experiment_id,
         threshold_checks=checks,
         results_csv=results_csv,
     )
@@ -635,6 +643,7 @@ def evaluate_local_traces(
         context,
         result,
         record_count=len(selected),
+        experiment_id=experiment_id,
         trace_ids=[trace.info.trace_id for trace in selected],
     )
     _log_scorer_error_counts(context, result)
