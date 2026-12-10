@@ -17,6 +17,12 @@ dependencies = [
     "httpx>=0.27",
 ]
 
+[project.optional-dependencies]
+# Databricks Sandbox code executor; sandbox custom tags first ship in databricks-sdk 0.157.0.
+sandbox = [
+    "databricks-sdk[sandbox]>=0.157.0",
+]
+
 [dependency-groups]
 dev = [
   "ruff==0.14.10",
