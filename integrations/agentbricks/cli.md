@@ -145,7 +145,7 @@ deprecated `--sql-warehouse-id`; use `--warehouse` on the `traces` group instead
 | Command | Description |
 | --- | --- |
 | `traces search` | Search saved traces in an experiment by run, model, or filter expression. |
-| `traces get` | Print one saved trace as JSON. |
+| `traces get` | Print one saved trace as JSON. `--extract-fields info.assessments` keeps only its scores and labels. |
 | `traces evaluate` | Score saved traces with built-in or registered MLflow scorers. Judge scorers call a hosted model. |
 | `traces log-feedback` | Attach feedback, such as a score or label with a rationale, to a saved trace or span. |
 | `traces log-expectation` | Attach a ground-truth label to a saved trace or span. |
@@ -189,7 +189,7 @@ calls a hosted model when it scores and may incur cost.
 | Command | Description |
 | --- | --- |
 | `datasets list` | List the evaluation datasets associated with an experiment. |
-| `datasets create-from-traces` | Create an MLflow dataset from selected traces. |
+| `datasets create-from-traces` | Create an MLflow dataset from selected traces. On a Databricks workspace, `--name` is a Unity Catalog table (`catalog.schema.table`) in a schema where you can create tables. |
 | `datasets export-traces` | Export selected trace inputs to a private JSONL file for manual expectation curation. |
 
 `datasets create-from-traces` requires `--name`, `--experiment-id`, and either repeated `--trace-id`

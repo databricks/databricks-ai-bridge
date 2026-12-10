@@ -11,6 +11,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 from typing import Any
 
 import click
@@ -189,23 +190,76 @@ def _run_mlflow_cli(context: EvalContext, command: list[str], arguments: tuple[s
         and "--help" not in arguments
     ):
         forwarded = (*arguments, "--output", "json")
-    try:
-        result = subprocess.run(
-            [sys.executable, "-c", _MLFLOW_LAUNCHER, *command, *forwarded],
-            check=False,
-            env=_client(context).subprocess_environment(),
-        )
-    except OSError as error:
-        raise AgentCliError(f"Could not start the MLflow CLI: {error}") from error
+    environment = _client(context).subprocess_environment()
+    with tempfile.TemporaryDirectory(prefix="agentbricks-mlflow-") as scratch:
+        error_file = pathlib.Path(scratch) / "error.json"
+        environment[_MLFLOW_ERROR_FILE_ENV] = str(error_file)
+        try:
+            result = subprocess.run(
+                [sys.executable, "-c", _MLFLOW_LAUNCHER, *command, *forwarded],
+                check=False,
+                env=environment,
+            )
+        except OSError as error:
+            raise AgentCliError(f"Could not start the MLflow CLI: {error}") from error
+        failure = _read_mlflow_failure(error_file)
+    if failure is not None:
+        raise _mlflow_failure_error(command, failure)
     if result.returncode:
         raise click.exceptions.Exit(result.returncode)
+
+
+def _read_mlflow_failure(error_file: pathlib.Path) -> dict[str, Any] | None:
+    try:
+        return json.loads(error_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _mlflow_failure_error(command: list[str], failure: dict[str, Any]) -> AgentCliError:
+    """Turn an MLflow API error into a one-line Agent Bricks error with a next step."""
+    message = str(failure.get("message") or "MLflow request failed.")
+    error_code = str(failure.get("error_code") or "")
+    # Databricks prefixes the message with its code; the SQLite and file stores do not.
+    message = message.removeprefix(f"{error_code}: ")
+    hint = None
+    # The trace store reports a missing trace as NOT_FOUND, the tracking store as RESOURCE_DOES_NOT_EXIST.
+    if error_code in {"RESOURCE_DOES_NOT_EXIST", "NOT_FOUND"}:
+        if message.startswith("Run "):
+            hint = (
+                "Pass the run's ID, the 32-character `Run ID` that `agentbricks eval` prints, not "
+                "its name."
+            )
+        elif message.startswith("Trace "):
+            hint = "Copy the trace ID from `agentbricks eval traces search`."
+        else:
+            hint = "Check the ID. `agentbricks eval` prints the Run ID and Experiment ID it used."
+    elif error_code == "PERMISSION_DENIED":
+        hint = "Check that the selected profile can read and write this experiment."
+    return AgentCliError(f"`agentbricks eval {' '.join(command)}` failed: {message}", hint=hint)
 
 
 # Every delegated group (`traces`, `scorers`, `datasets`) has the same name under `agentbricks eval` as
 # in MLflow, so this prog name makes MLflow's own usage errors name the command the user ran instead
 # of `python -m mlflow`.
 _MLFLOW_PROG_NAME = "agentbricks eval"
-_MLFLOW_LAUNCHER = f"from mlflow.cli import cli; cli.main(prog_name={_MLFLOW_PROG_NAME!r})"
+# MLflow's CLI lets API errors escape as tracebacks. The launcher records them in this file so the
+# parent can report them as agentbricks errors, in text or JSON like every other failure.
+_MLFLOW_ERROR_FILE_ENV = "AGENTBRICKS_MLFLOW_ERROR_FILE"
+_MLFLOW_LAUNCHER = f"""
+import json, os, sys
+from mlflow.cli import cli
+from mlflow.exceptions import MlflowException
+try:
+    cli.main(prog_name={_MLFLOW_PROG_NAME!r})
+except MlflowException as error:
+    path = os.environ.get({_MLFLOW_ERROR_FILE_ENV!r})
+    if not path:
+        raise
+    with open(path, "w", encoding="utf-8") as output:
+        json.dump({{"message": error.message, "error_code": error.error_code}}, output)
+    sys.exit(1)
+"""
 _HELP_TOKENS = ("-h", "--help")
 
 
@@ -251,7 +305,19 @@ _PASSTHROUGHS: tuple[_MLflowPassthrough, ...] = (
         ("traces", "get"),
         "Show one saved trace as JSON.",
         "Print one saved trace as JSON. Use `--extract-fields` to keep only selected fields.",
-        option_help={"trace_id": "Trace to show."},
+        option_help={
+            "trace_id": "Trace to show.",
+            "extract_fields": (
+                "Comma-separated dot paths to keep; `*` matches every list item. "
+                "`info.assessments` keeps every judge score, feedback, and expectation with its "
+                "source and rationale. Narrower paths: `info.assessments.*.assessment_name`, "
+                "`info.assessments.*.feedback.value`, and `info.assessments.*.expectation.value`. "
+                "List and object expectations, such as `expected_facts`, have "
+                "`expectation.serialized_value.value` instead of `expectation.value`. Also "
+                "`info.request_preview`, `info.response_preview`, and `data.spans.*.name`. An "
+                "unknown path lists the available ones; add `--verbose` to list all of them."
+            ),
+        },
     ),
     _MLflowPassthrough(
         "evaluate",
@@ -708,7 +774,14 @@ def _selected_traces(
 
 
 @datasets.command("create-from-traces", short_help="Create a dataset from saved traces.")
-@click.option("--name", required=True, help="Name for the new evaluation dataset.")
+@click.option(
+    "--name",
+    required=True,
+    help=(
+        "Name for the new evaluation dataset. On a Databricks workspace, a Unity Catalog table "
+        "name (`catalog.schema.table`) in a schema where you can create tables."
+    ),
+)
 @click.option("--experiment-id", required=True, help="Experiment containing the source traces.")
 @click.option(
     "--trace-id", "trace_ids", multiple=True, help="Trace ID to add; repeat for multiple traces."
@@ -732,6 +805,16 @@ def create_dataset_from_traces(
 ) -> None:
     """Create a dataset from selected traces, preserving their recorded data."""
     client = _client(context)
+    if client.tracks_to_databricks and len(name.split(".")) != 3:
+        # Checked before reading traces: the workspace rejects any other name only after that work.
+        raise AgentCliError(
+            f"Dataset name {name!r} is not a Unity Catalog table name.",
+            hint=(
+                "On a Databricks workspace, pass `--name catalog.schema.table` for a schema where "
+                "you can create tables, or use `agentbricks eval datasets export-traces` to write a "
+                "local JSONL file instead."
+            ),
+        )
     output_context = (
         contextlib.redirect_stdout(sys.stderr)
         if context.output == "json"

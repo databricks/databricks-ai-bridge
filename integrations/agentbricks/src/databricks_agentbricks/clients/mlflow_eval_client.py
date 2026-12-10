@@ -200,19 +200,40 @@ class MLflowEvalClient:
         )
         return dict(run.data.metrics)
 
+    @property
+    def tracks_to_databricks(self) -> bool:
+        return self.tracking_uri.split(":", 1)[0] == "databricks"
+
     def create_dataset_from_traces(
         self, name: str, experiment_id: str, traces: Sequence[Any]
     ) -> Any:
-        dataset = self._mlflow_call(
+        dataset = self._dataset_call(
             f"Could not create MLflow evaluation dataset {name!r}",
             lambda: self.module.genai.datasets.create_dataset(
                 name=name, experiment_id=experiment_id
             ),
         )
-        return self._mlflow_call(
+        return self._dataset_call(
             f"Could not add traces to MLflow evaluation dataset {name!r}",
             lambda: dataset.merge_records(list(traces)),
         )
+
+    def _dataset_call(self, message: str, callback: Callable[[], Any]) -> Any:
+        """Like `_mlflow_call`, also covering the errors Databricks-managed datasets raise.
+
+        On a workspace, MLflow hands datasets to `databricks-agents`, which raises `ValueError` for
+        a bad name and `requests.HTTPError` for a refused request rather than `MlflowException`.
+        """
+        import requests
+
+        try:
+            return self._mlflow_call(message, callback)
+        except ValueError as error:
+            raise AgentCliError(f"{message}: {error}", hint=_DATASET_NAME_HINT) from error
+        except requests.HTTPError as error:
+            detail = _http_error_message(error)
+            hint = _DATASET_NAME_HINT if "PERMISSION_DENIED" in detail else None
+            raise AgentCliError(f"{message}: {detail}", hint=hint) from error
 
     def subprocess_environment(self) -> dict[str, str]:
         environment = os.environ.copy()
@@ -223,3 +244,24 @@ class MLflowEvalClient:
         if self._warehouse_id:
             environment["MLFLOW_TRACING_SQL_WAREHOUSE_ID"] = self._warehouse_id
         return environment
+
+
+_DATASET_NAME_HINT = (
+    "On a Databricks workspace the dataset is a Unity Catalog table: pass "
+    "`--name catalog.schema.table` for a schema where you can create tables, or use "
+    "`agentbricks eval datasets export-traces` to write a local JSONL file instead."
+)
+
+
+def _http_error_message(error: Exception) -> str:
+    """The `message` from a Databricks JSON error body, else the error's own text."""
+    response = getattr(error, "response", None)
+    try:
+        body = response.json() if response is not None else None
+    except ValueError:
+        body = None
+    status = getattr(response, "status_code", None)
+    if isinstance(body, dict) and (body.get("message") or body.get("error_code")):
+        detail = str(body.get("message") or body["error_code"])
+        return f"{detail} (HTTP {status})" if status else detail
+    return str(error).split("\n", 1)[0]

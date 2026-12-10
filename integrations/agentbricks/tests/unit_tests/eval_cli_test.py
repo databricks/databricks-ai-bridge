@@ -908,7 +908,16 @@ def test_compare_text_output_names_runs_with_scorer_errors(monkeypatch: pytest.M
     assert "baseline (2 records)" in result.output
 
 
-def test_dataset_eval_without_experiment_reports_the_run_experiment(tmp_path: pathlib.Path):
+def test_dataset_eval_without_experiment_reports_the_run_experiment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+):
+    import mlflow.tracking.fluent as fluent
+
+    # Without --experiment MLflow uses its process-wide active experiment, which an earlier test
+    # may have set to one in a different tracking store.
+    monkeypatch.setattr(fluent, "_active_experiment_id", None)
+    monkeypatch.delenv("MLFLOW_EXPERIMENT_ID", raising=False)
+    monkeypatch.delenv("MLFLOW_EXPERIMENT_NAME", raising=False)
     module_name, data = _project(tmp_path)
     result = CliRunner().invoke(
         eval_cli.evaluation,
@@ -958,3 +967,116 @@ def test_text_summary_shows_experiment_id_next_to_run_id(tmp_path: pathlib.Path)
     assert result.exit_code == 0, result.output
     assert "Experiment ID" in result.output
     assert experiment_id in result.output
+
+
+def test_mlflow_api_error_is_one_line_with_hint_for_a_run_name(
+    capfd: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+):
+    context = eval_cli.EvalContext(None, "text", tmp_path, tracking_uri=_tracking_uri(tmp_path))
+
+    # A real MLflow subprocess: the launcher, not a stub, is what turns the API error into a file.
+    with pytest.raises(AgentCliError) as raised:
+        eval_cli._run_mlflow_cli(
+            context, ["traces", "search"], ("--experiment-id", "0", "--run-id", "silent-bat-25")
+        )
+
+    assert "`agentbricks eval traces search` failed" in raised.value.message
+    assert "silent-bat-25" in raised.value.message
+    assert "32-character `Run ID`" in raised.value.hint
+    assert "Traceback" not in capfd.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("failure", "hint_part"),
+    [
+        (
+            {
+                "error_code": "RESOURCE_DOES_NOT_EXIST",
+                "message": "RESOURCE_DOES_NOT_EXIST: Run 'x' not found.",
+            },
+            "32-character `Run ID`",
+        ),
+        (
+            {"error_code": "NOT_FOUND", "message": "NOT_FOUND: Trace 'tr-x' not found."},
+            "traces search",
+        ),
+        ({"error_code": "PERMISSION_DENIED", "message": "denied"}, "selected profile"),
+    ],
+)
+def test_mlflow_failure_hints_match_databricks_error_codes(failure: dict, hint_part: str):
+    error = eval_cli._mlflow_failure_error(["traces", "get"], failure)
+
+    # Databricks repeats the code at the start of the message; the one-liner drops it.
+    assert failure["error_code"] not in error.message
+    assert hint_part in error.hint
+
+
+def test_create_from_traces_rejects_a_non_unity_catalog_name_before_reading_traces(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    reads = []
+    monkeypatch.setattr(
+        MLflowEvalClient, "get_trace", lambda *args, **kwargs: reads.append(args) or object()
+    )
+    result = CliRunner().invoke(
+        eval_cli.evaluation,
+        [
+            "datasets",
+            "--tracking-uri",
+            "databricks://workspace",
+            "create-from-traces",
+            "--name",
+            "my_dataset",
+            "--experiment-id",
+            "1",
+            "--trace-id",
+            "tr-1",
+        ],
+        obj=_Context(),
+    )
+
+    assert result.exit_code != 0
+    assert "not a Unity Catalog table name" in result.output
+    assert "catalog.schema.table" in result.output
+    assert reads == []
+
+
+def test_dataset_permission_error_from_databricks_is_one_line_with_hint():
+    import requests
+
+    response = requests.Response()
+    response.status_code = 403
+    response._content = (
+        b'{"error_code":"PERMISSION_DENIED","message":"PERMISSION_DENIED: Failed to create '
+        b'UC-native dataset main.default.x. PERMISSION_DENIED: Permission denied."}'
+    )
+
+    def create_dataset(**_kwargs):
+        # What `databricks-agents` raises for a refused dataset create, not an MlflowException.
+        raise requests.HTTPError("403 Client Error: Forbidden", response=response)
+
+    module = SimpleNamespace(
+        set_tracking_uri=lambda _uri: None,
+        genai=SimpleNamespace(
+            evaluate=lambda **_kwargs: None,
+            datasets=SimpleNamespace(create_dataset=create_dataset),
+        ),
+    )
+    client = MLflowEvalClient(None, tracking_uri="databricks", mlflow_loader=lambda: module)
+
+    with pytest.raises(AgentCliError) as raised:
+        client.create_dataset_from_traces("main.default.x", "1", [])
+
+    assert "Permission denied" in raised.value.message
+    assert "(HTTP 403)" in raised.value.message
+    assert "catalog.schema.table" in raised.value.hint
+
+
+def test_traces_get_help_lists_the_assessment_field_paths():
+    import databricks_agentbricks.cli.app as app
+
+    result = CliRunner().invoke(app.agentbricks, ["eval", "traces", "get", "--help"])
+
+    assert result.exit_code == 0, result.output
+    assert "`info.assessments`" in result.output
+    assert "`expectation.serialized_value.value`" in result.output

@@ -53,12 +53,25 @@ For Unity Catalog-backed experiments, pass `--warehouse <id>` on the `traces` gr
 `log-expectation` commands are forwarded to the installed MLflow CLI. Use
 `agentbricks eval scorers list --builtin` to discover scorers. A judge scorer may call a hosted model.
 
+Every score and label on a trace (judge and code scores, `log-feedback`, `log-expectation`) is an
+entry in `info.assessments`, with `assessment_name`, `source.source_type` (`LLM_JUDGE`, `CODE`, or
+`HUMAN`), a `feedback.value` or `expectation.value`, and a `rationale`. Read them without the rest of
+the trace:
+
+```sh
+uv run agentbricks eval traces get --trace-id <trace-id> --extract-fields info.assessments
+```
+
+Text expectations are under `expectation.value`; list and object expectations, such as
+`expected_facts`, are under `expectation.serialized_value.value`.
+
 ## Build and compare datasets
 
 `agentbricks eval datasets export-traces` writes selected trace inputs to a new private JSONL file
 and writes a trace ID manifest beside it. The export has no expectations. Review and label records
 before treating them as a golden dataset. `datasets create-from-traces` creates an MLflow dataset
-from selected traces.
+from selected traces; on a Databricks workspace its `--name` must be a Unity Catalog table
+(`catalog.schema.table`) in a schema where you can create tables.
 
 `agentbricks eval compare` compares one metric across two MLflow runs and exits nonzero when the
 candidate regresses more than `--max-regression` in the selected `--direction`. Check the metric and
