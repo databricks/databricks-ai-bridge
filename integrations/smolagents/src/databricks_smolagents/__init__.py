@@ -2,9 +2,10 @@
 
 - `DatabricksModel`: model services on Databricks Unity Gateway.
 - `DatabricksSandboxExecutor`: run `CodeAgent` code in a Databricks Sandbox (`sandbox` extra).
+- `GenieOneToolkit`: Databricks Genie One data questions as smolagents tools (`mcp` extra).
 - `DatabricksAuth`: optional browser login on a custom OAuth redirect URL, returning a `WorkspaceClient`.
 
-The model and executor take `workspace_client=` (a `databricks.sdk.WorkspaceClient`), so any SDK auth method works.
+The model, executor and toolkit take `workspace_client=` (a `databricks.sdk.WorkspaceClient`), so any SDK auth method works.
 """
 
 import importlib
@@ -12,6 +13,7 @@ import importlib.util
 from typing import TYPE_CHECKING, Any
 
 from databricks_smolagents.auth import DatabricksAuth, DatabricksAuthError
+from databricks_smolagents.genie_one import GenieOneToolkit
 from databricks_smolagents.models import DatabricksModel
 
 if TYPE_CHECKING:
@@ -41,6 +43,7 @@ __all__ = [
     "DatabricksAuth",
     "DatabricksAuthError",
     "DatabricksModel",
+    "GenieOneToolkit",
 ]
 # `from databricks_smolagents import *` must work without the extra, so the executor names join only when it's there.
 if importlib.util.find_spec("google.protobuf") is not None:

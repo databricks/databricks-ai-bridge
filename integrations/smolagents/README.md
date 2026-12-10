@@ -10,7 +10,7 @@ to Databricks:
 
 ### From PyPI
 ```sh
-pip install "databricks-smolagents[sandbox]"   # drop [sandbox] if you only need the model
+pip install "databricks-smolagents[sandbox,mcp]"   # [sandbox]: code executor, [mcp]: Genie One tools
 ```
 
 ### From Source
@@ -24,6 +24,8 @@ pip install "git+https://git@github.com/databricks/databricks-ai-bridge.git#subd
   `<catalog>.<schema>.<service>`) as a smolagents model, through the gateway's OpenAI-compatible API.
 - **Databricks Sandbox executor:** `DatabricksSandboxExecutor` runs `CodeAgent` code in a serverless microVM, with
   variables, imports and tools kept across steps.
+- **Genie One data tools:** `GenieOneToolkit` lets agents ask Databricks Genie One natural-language questions over
+  the Unity Catalog data they can access, on the host or inside the sandbox.
 - **Standard Databricks auth:** every class takes a `WorkspaceClient`, so any Databricks SDK auth method works and
   tokens refresh automatically. No host credential is sent into the sandbox.
 
@@ -51,7 +53,7 @@ The model and the executor are independent:
 
 ### Authentication
 
-`DatabricksModel` and `DatabricksSandboxExecutor` both take `workspace_client=` (a
+`DatabricksModel`, `DatabricksSandboxExecutor` and `GenieOneToolkit` all take `workspace_client=` (a
 `databricks.sdk.WorkspaceClient`). Without one they use `WorkspaceClient()`, the SDK's unified auth.
 
 | Method | Use it for | How |
@@ -79,6 +81,52 @@ Grant that identity:
 - `CAN QUERY` on the model services;
 - access to Databricks Sandbox;
 - Unity Catalog privileges on the data its tools read.
+
+### Reading Databricks data with Genie One
+
+`GenieOneToolkit` connects agents to Genie One, the Databricks managed MCP service that answers natural-language
+questions over the Unity Catalog data the caller can access. It gives the model two tools:
+
+- `genie_ask_and_wait(question, conversation_id=None)`: asks Genie and waits for the answer. It returns the
+  status, the answer (markdown), a deep link to the conversation in Databricks, and the SQL Genie ran (`query_items`).
+  Pass `conversation_id` for a follow-up question.
+- `genie_get_query_result(conversation_id, response_id, item_id)`: the columns and rows of one of those queries
+  (capped by `max_rows`).
+
+```python
+from databricks.sdk import WorkspaceClient
+from smolagents import ToolCallingAgent
+from databricks_smolagents import DatabricksModel, GenieOneToolkit
+
+w = WorkspaceClient(profile="my-profile")
+agent = ToolCallingAgent(
+    tools=GenieOneToolkit(workspace_client=w).get_tools(),
+    model=DatabricksModel("system.ai.claude-sonnet-5", workspace_client=w),
+)
+agent.run("Which region had the biggest revenue drop last quarter?")
+```
+
+The same tools work in both setups:
+
+| Setup | Where Genie is called from | Identity |
+|---|---|---|
+| `ToolCallingAgent`, or `CodeAgent` with the local executor | Your process | The toolkit's `workspace_client` |
+| `CodeAgent` with `DatabricksSandboxExecutor` | Inside the sandbox | The sandbox's built-in credential (the identity that created it) |
+
+The host credential is never shipped into the sandbox. The sandbox image already includes the MCP client.
+
+Options: `GenieOneToolkit(workspace_client=..., timeout_s=300, poll_interval_s=3, call_timeout_s=120, max_rows=100,
+max_answer_chars=8000)`. `timeout_s` bounds a whole `genie_ask_and_wait` call. Inside the sandbox, Genie calls in one
+code action share that action's `execution_timeout` (default 120 s) and stop 15 s before it ends, returning a
+`timed_out` status. Raise `execution_timeout` for questions that take Genie longer, or that ask several in one step.
+
+Requirements:
+- Genie One enabled in the workspace;
+- `EXECUTE` on the `system.ai.genie_one_mcp` service, plus access to the data;
+- a Databricks App acting as the signed-in user also needs the `genie`, `ai-gateway`, `sql` and catalog read scopes.
+
+For anything Genie doesn't cover (bulk extracts, files in Volumes), write your own tool, or let sandbox code use the
+Databricks SDK directly. Both are described next.
 
 ### Tools that call Databricks from the sandbox
 
@@ -149,6 +197,10 @@ cd integrations/smolagents
 uv sync --all-extras
 uv run ruff check . && uv run ruff format --check . && uv run ty check
 uv run --group tests --all-extras pytest tests/unit_tests
+
+# Live tests against a workspace (SDK unified-auth environment, e.g. DATABRICKS_HOST + DATABRICKS_CLIENT_ID/SECRET)
+RUN_SMOLAGENTS_INTEGRATION_TESTS=1 uv run --group tests --all-extras pytest tests/integration_tests
+```
 
 ## Contribution Guide
 We welcome contributions! Please see our [contribution guidelines](https://github.com/databricks/databricks-ai-bridge/blob/main/CONTRIBUTING.md) for details.
