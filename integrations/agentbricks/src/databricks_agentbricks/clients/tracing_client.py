@@ -137,6 +137,9 @@ class ResolvedTraceExperiment:
 
     experiment_id: str
     tables: MLflowTraceTables
+    # Why a NEWLY created experiment was left a managed workspace experiment instead of being
+    # linked to UC; set only on the create path, so an unchanged experiment carries no note.
+    uc_note: Optional[str] = None
 
 
 def create_experiment_idempotent(
@@ -145,16 +148,188 @@ def create_experiment_idempotent(
     """Resolve an experiment by name or create it, including its parent directory when needed."""
     mlflow = _mlflow()
     _set_tracking_uri(mlflow, profile)
+    provision, _ = _get_or_create_experiment(mlflow, client, name)
+    return provision
+
+
+def _get_or_create_experiment(
+    mlflow: Any, client: Any, name: str
+) -> tuple[ResolvedTraceExperiment, bool]:
+    """Resolve an experiment by name or create it (with its parent dir); the bool says "created"."""
     experiment = mlflow.get_experiment_by_name(name)
     if experiment:
-        return ResolvedTraceExperiment(
-            experiment_id=experiment.experiment_id, tables=uc_trace_tables(experiment)
+        return (
+            ResolvedTraceExperiment(
+                experiment_id=experiment.experiment_id, tables=uc_trace_tables(experiment)
+            ),
+            False,
         )
     parent = name.rsplit("/", 1)[0]
     if parent:
         client.ensure_workspace_dir(parent)
-    return ResolvedTraceExperiment(
+    created = ResolvedTraceExperiment(
         experiment_id=mlflow.create_experiment(name), tables=MLflowTraceTables()
+    )
+    return created, True
+
+
+@dataclass(frozen=True)
+class UcTraceDefaults:
+    """The UC location a fresh experiment's traces go to, derived from workspace defaults."""
+
+    catalog: str
+    schema: str
+    warehouse_id: str
+
+
+# The schema under the default catalog that fresh experiments' traces are linked to. `default` is
+# the schema the default-catalog setting itself assumes for unqualified names, exists in every UC
+# catalog, and needs no CREATE SCHEMA of the deploying user.
+_DEFAULT_CATALOG_TRACE_SCHEMA = "default"
+
+# Catalog names that mean "no Unity Catalog" even though the setting is configured (the same
+# legacy names the default-namespace setting itself recognizes).
+_LEGACY_CATALOG_NAMES = frozenset({"hive_metastore", "spark_catalog"})
+
+
+def _default_catalog(workspace: Any) -> tuple[Optional[str], Optional[str]]:
+    """The workspace's default catalog, or a short reason it can't back UC tracing.
+
+    Both are None-safe for every oddity the API can return (unset setting, non-string value); a
+    read failure is a reason, never an exception, so a deploy never fails over detection.
+    """
+    # Lazy import: this module loads at CLI startup and the SDK import costs most of a second.
+    from databricks.sdk.errors import NotFound  # noqa: PLC0415
+
+    try:
+        setting = workspace.settings.default_namespace.get()
+    except NotFound:
+        return None, "the workspace has no default catalog"
+    except Exception as exc:  # noqa: BLE001 - unreadable means unavailable, never a deploy failure
+        return None, f"the workspace's default catalog could not be read ({exc})"
+    catalog = getattr(getattr(setting, "namespace", None), "value", None)
+    if not isinstance(catalog, str) or not catalog:
+        return None, "the workspace has no default catalog"
+    if catalog in _LEGACY_CATALOG_NAMES:
+        return None, "the workspace's default catalog is not in Unity Catalog"
+    return catalog, None
+
+
+def _default_warehouse(workspace: Any) -> tuple[Optional[str], Optional[str]]:
+    """The workspace's default SQL warehouse, or a short reason none backs UC tracing.
+
+    The default warehouse is what keeps UC traces knob-less to read: the MLflow UI and the
+    tracing APIs query the UC trace tables through it when no explicit warehouse is given.
+    """
+    from databricks.sdk.errors import NotFound  # noqa: PLC0415
+
+    try:
+        setting = workspace.settings.default_warehouse_id.get()
+    except NotFound:
+        return None, "the workspace has no default SQL warehouse"
+    except Exception as exc:  # noqa: BLE001 - unreadable means unavailable, never a deploy failure
+        return None, f"the workspace's default SQL warehouse could not be read ({exc})"
+    warehouse_id = getattr(getattr(setting, "string_val", None), "value", None)
+    if not isinstance(warehouse_id, str) or not warehouse_id:
+        return None, "the workspace has no default SQL warehouse"
+    return warehouse_id, None
+
+
+def resolve_uc_trace_defaults(client: Any) -> tuple[Optional[UcTraceDefaults], Optional[str]]:
+    """The workspace's UC tracing defaults when both default catalog and warehouse are available.
+
+    MLflow's UC tracing needs a governed location to write to and a queryable default warehouse
+    to read through, so a workspace missing either keeps the managed (non-UC) trace store.
+    """
+    catalog, why_not = _default_catalog(client.workspace_client)
+    if catalog is None:
+        return None, why_not
+    warehouse_id, why_not = _default_warehouse(client.workspace_client)
+    if warehouse_id is None:
+        return None, why_not
+    return (
+        UcTraceDefaults(
+            catalog=catalog, schema=_DEFAULT_CATALOG_TRACE_SCHEMA, warehouse_id=warehouse_id
+        ),
+        None,
+    )
+
+
+def _link_uc_trace_location(mlflow: Any, experiment_id: str, defaults: UcTraceDefaults) -> None:
+    """Point a fresh experiment's traces at UC through MLflow's enablement API.
+
+    MLflow creates the trace tables in the schema, links the experiment to them, and stamps the
+    UC table tags that ``uc_trace_tables`` (and the deploy's app grants) read; the warehouse
+    additionally builds the GenAI views over those tables.
+    """
+    from mlflow.entities import UCSchemaLocation  # noqa: PLC0415
+
+    mlflow.tracing.set_experiment_trace_location(
+        UCSchemaLocation(catalog_name=defaults.catalog, schema_name=defaults.schema),
+        experiment_id=experiment_id,
+        sql_warehouse_id=defaults.warehouse_id,
+    )
+
+
+def _linked_tables(mlflow: Any, name: str) -> MLflowTraceTables:
+    """Re-read the experiment's UC table tags, or empty tables when the read itself fails.
+
+    The link stamps the tags; the re-read turns them into the tables that drive the app's grants.
+    A flaky re-read must not turn a settled outcome into a deploy failure.
+    """
+    try:
+        linked = mlflow.get_experiment_by_name(name)
+    except Exception:  # noqa: BLE001 - best-effort re-read, never a deploy failure
+        return MLflowTraceTables()
+    return uc_trace_tables(linked) if linked else MLflowTraceTables()
+
+
+def provision_trace_experiment(
+    profile: Optional[str], client: Any, name: str
+) -> ResolvedTraceExperiment:
+    """Get-or-create the bound experiment, linking a NEWLY created one to UC traces when eligible.
+
+    An experiment that already exists keeps its recorded trace config unchanged - never a silent
+    migration. A freshly created one is linked to UC under the workspace's default catalog when
+    both defaults are available (see :func:`resolve_uc_trace_defaults`); otherwise it stays a
+    managed workspace experiment and ``uc_note`` carries the short reason why.
+    """
+    mlflow = _mlflow()
+    _set_tracking_uri(mlflow, profile)
+    provision, created = _get_or_create_experiment(mlflow, client, name)
+    if not created:
+        return provision
+    defaults, why_not = resolve_uc_trace_defaults(client)
+    if defaults is None:
+        return ResolvedTraceExperiment(
+            experiment_id=provision.experiment_id,
+            tables=MLflowTraceTables(),
+            uc_note=why_not,
+        )
+    try:
+        _link_uc_trace_location(mlflow, provision.experiment_id, defaults)
+    except Exception as exc:  # noqa: BLE001 - the deploy continues whether or not the link landed
+        # The link can raise after it already landed (e.g. while the warehouse builds the GenAI
+        # views). A landed link still needs its table grants, so a non-empty re-read is treated as
+        # linked; only a truly unlinked experiment falls back to the managed trace store.
+        tables = _linked_tables(mlflow, name)
+        if tables:
+            return ResolvedTraceExperiment(
+                experiment_id=provision.experiment_id,
+                tables=tables,
+                uc_note=(
+                    f"linking the experiment to {defaults.catalog}.{defaults.schema} reported "
+                    f"an error ({exc}); the experiment is UC-linked"
+                ),
+            )
+        return ResolvedTraceExperiment(
+            experiment_id=provision.experiment_id,
+            tables=MLflowTraceTables(),
+            uc_note=f"linking the experiment to {defaults.catalog}.{defaults.schema} failed ({exc})",
+        )
+    return ResolvedTraceExperiment(
+        experiment_id=provision.experiment_id,
+        tables=_linked_tables(mlflow, name),
     )
 
 
@@ -185,11 +360,12 @@ class TracingClient:
         """Get or create the explicitly bound experiment, or return None when tracing is unbound.
 
         Project configuration is resolved by the caller; this client owns only the MLflow operation.
-        Resolution is by name, never a workspace-local stored id.
+        Resolution is by name, never a workspace-local stored id. A NEWLY created experiment is
+        linked to UC tracing when the workspace defaults allow it (``provision_trace_experiment``).
         """
         if not experiment_name:
             return None
-        return create_experiment_idempotent(
+        return provision_trace_experiment(
             self._profile, self._api_client_provider.get(), experiment_name
         )
 

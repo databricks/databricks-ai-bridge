@@ -11,6 +11,7 @@ import functools
 import json
 import pathlib
 import types
+from contextlib import nullcontext
 from dataclasses import replace
 from unittest import mock
 
@@ -35,6 +36,7 @@ from databricks_agentbricks.presentation.endpoint import agent_invoke_command
 from databricks_agentbricks.projects.agent_project import AgentProject
 from databricks_agentbricks.projects.app_manifest import AppManifest
 from databricks_agentbricks.projects.resolver import ProjectResolver
+from databricks_agentbricks.reporting import Reporter
 from databricks_agentbricks.services.deploy_service import (
     DeployRequest,
     DeployResult,
@@ -48,6 +50,11 @@ from databricks_agentbricks.services.deployment.config import (
     mlflow_tracing_config,
 )
 from databricks_agentbricks.services.deployment.names import DeploymentName
+from databricks_agentbricks.services.deployment.provisioners import (
+    ProjectContext,
+    ResourceContext,
+    TracingProvisioner,
+)
 
 pytestmark = pytest.mark.usefixtures("deployable_tmp_path")
 
@@ -645,6 +652,105 @@ def test_tracing_client_reconciles_bound_experiment_resource():
     ]
 
 
+def test_tracing_provisioner_notes_why_uc_tracing_was_not_used(tmp_path: pathlib.Path):
+    # A fresh experiment that could not be linked to UC still deploys with managed tracing; the
+    # deploy surfaces the short reason instead of failing or staying silent.
+    tracing_client = mock.Mock()
+    tracing_client.ensure_experiment.return_value = ResolvedTraceExperiment(
+        "exp-42", MLflowTraceTables(), uc_note="the workspace has no default catalog"
+    )
+    reporter = mock.Mock(spec=Reporter)
+    reporter.status.return_value = nullcontext()
+    provisioner = TracingProvisioner(tracing_client, reporter)
+
+    state = provisioner.reconcile(
+        ResourceContext(
+            project=ProjectContext(
+                source_dir=tmp_path,
+                name=DeploymentName("agent-bricks-demo"),
+                agent_project=None,
+            ),
+            memory_store=None,
+            session_store=None,
+            experiment_name="/Shared/traces",
+        )
+    )
+
+    assert state.experiment_id == "exp-42"
+    assert state.otel_tables == ()
+    assert state.setup_error is None
+    assert state.manifest.env == mlflow_tracing_config("exp-42").env()
+    reporter.note.assert_called_once_with(
+        "Traces stay in the workspace MLflow store: the workspace has no default catalog."
+    )
+
+
+def test_tracing_provisioner_warns_when_the_link_landed_with_an_error(tmp_path: pathlib.Path):
+    # A link that landed but raised leaves the experiment UC-backed: the note is a warning about
+    # the link (with the tables still granted), not a managed-store fallback.
+    tracing_client = mock.Mock()
+    tracing_client.ensure_experiment.return_value = ResolvedTraceExperiment(
+        "exp-42",
+        MLflowTraceTables(spans="cat.default.mlflow_experiment_trace_otel_spans"),
+        uc_note=(
+            "linking the experiment to cat.default reported an error (view build failed); "
+            "the experiment is UC-linked"
+        ),
+    )
+    reporter = mock.Mock(spec=Reporter)
+    reporter.status.return_value = nullcontext()
+    provisioner = TracingProvisioner(tracing_client, reporter)
+
+    state = provisioner.reconcile(
+        ResourceContext(
+            project=ProjectContext(
+                source_dir=tmp_path,
+                name=DeploymentName("agent-bricks-demo"),
+                agent_project=None,
+            ),
+            memory_store=None,
+            session_store=None,
+            experiment_name="/Shared/traces",
+        )
+    )
+
+    assert [table.full_name for table in state.otel_tables] == [
+        "cat.default.mlflow_experiment_trace_otel_spans"
+    ]
+    reporter.note.assert_called_once_with(
+        "UC tracing: linking the experiment to cat.default reported an error "
+        "(view build failed); the experiment is UC-linked."
+    )
+
+
+def test_tracing_provisioner_is_quiet_when_tracing_resolves_cleanly(tmp_path: pathlib.Path):
+    # Neither a linked experiment (no note on the result) nor an unbound project emits anything:
+    # the notice exists only to explain the UC fallback at the moment of the decision.
+    tracing_client = mock.Mock()
+    tracing_client.ensure_experiment.return_value = ResolvedTraceExperiment(
+        "exp-42",
+        MLflowTraceTables(spans="cat.default.mlflow_experiment_trace_otel_spans"),
+    )
+    reporter = mock.Mock(spec=Reporter)
+    reporter.status.return_value = nullcontext()
+    provisioner = TracingProvisioner(tracing_client, reporter)
+
+    provisioner.reconcile(
+        ResourceContext(
+            project=ProjectContext(
+                source_dir=tmp_path,
+                name=DeploymentName("agent-bricks-demo"),
+                agent_project=None,
+            ),
+            memory_store=None,
+            session_store=None,
+            experiment_name="/Shared/traces",
+        )
+    )
+
+    reporter.note.assert_not_called()
+
+
 def test_project_resolver_reads_bindings_and_missing_project(tmp_path: pathlib.Path):
     project = AgentProject.create(
         tmp_path,
@@ -701,7 +807,7 @@ def test_real_cli_deploy_reconciles_resources_and_rolls_out_in_order(
         return ResolvedTraceExperiment("exp-42", MLflowTraceTables())
 
     monkeypatch.setattr(
-        "databricks_agentbricks.clients.tracing_client.create_experiment_idempotent",
+        "databricks_agentbricks.clients.tracing_client.provision_trace_experiment",
         resolve_trace,
     )
 

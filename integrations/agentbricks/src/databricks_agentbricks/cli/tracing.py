@@ -17,6 +17,7 @@ from databricks_agentbricks.clients.tracing_client import (
     ResolvedTraceExperiment,
     TraceTable,
     TraceTableKind,
+    _default_warehouse,
     _mlflow,
     _set_tracking_uri,
     create_experiment_idempotent,
@@ -72,9 +73,18 @@ def build_tracing_service(obj) -> TracingService:
 
 
 def _build_mlflow_trace_client(obj) -> MLflowTraceClient:
+    def default_warehouse() -> str | None:
+        # The workspace's default SQL warehouse, so UC-backed traces a deploy linked with no user
+        # input can also be read with none. Reached only when --warehouse and the env var are
+        # both unset and the experiment is UC-backed; failures are handled by the client.
+        provider = getattr(obj, "api_client_provider", None)
+        client = provider.get() if provider is not None else obj.client()
+        return _default_warehouse(client.workspace_client)[0]
+
     return MLflowTraceClient(
         obj.profile,
         mlflow_loader=_mlflow,
+        default_warehouse_loader=default_warehouse,
     )
 
 
@@ -103,9 +113,9 @@ def _experiment_read_options(command):
         "--warehouse",
         "warehouse_id",
         default=None,
-        help="SQL warehouse id used to read traces from a UC-backed experiment (required for UC "
-        "experiments; ignored for managed). Falls back to the MLFLOW_TRACING_SQL_WAREHOUSE_ID "
-        "env var.",
+        help="SQL warehouse id used to read traces from a UC-backed experiment. Falls back to "
+        "the MLFLOW_TRACING_SQL_WAREHOUSE_ID env var, then to the workspace's default SQL "
+        "warehouse. Ignored for managed experiments.",
     )(command)
     command = click.option(
         "--experiment-id",
@@ -235,7 +245,8 @@ def tracing_list(obj, experiment_name, experiment_id, warehouse_id, limit, sourc
     neither, this project's experiment is read: the **workspace** one if it's been provisioned (by
     `agentbricks deploy`), otherwise the local `agentbricks dev` store (``.agentbricks/mlflow.db``), so a not-yet-deployed
     dev run's traces still show up here (tagged "(local dev)"). Nothing traced anywhere yet lists
-    nothing. A UC-backed experiment is read through a SQL warehouse (``--warehouse``).
+    nothing. A UC-backed experiment is read through a SQL warehouse (``--warehouse``, the
+    MLFLOW_TRACING_SQL_WAREHOUSE_ID env var, or the workspace's default SQL warehouse).
     """
     _check_experiment_flags(experiment_name, experiment_id)
     result = build_tracing_service(obj).list(
@@ -261,7 +272,8 @@ def tracing_get(obj, trace_id, experiment_name, experiment_id, warehouse_id, sou
     Reads from the same place as `agentbricks tracing list`: an explicit ``--experiment-name`` /
     ``--experiment-id`` targets that workspace store and must name one that exists (errors otherwise);
     otherwise this project's workspace experiment if provisioned, else its local `agentbricks dev` store.
-    A UC-backed experiment is read through a SQL warehouse (``--warehouse``).
+    A UC-backed experiment is read through a SQL warehouse (``--warehouse``, the
+    MLFLOW_TRACING_SQL_WAREHOUSE_ID env var, or the workspace's default SQL warehouse).
     """
     _check_experiment_flags(experiment_name, experiment_id)
     result = build_tracing_service(obj).get(

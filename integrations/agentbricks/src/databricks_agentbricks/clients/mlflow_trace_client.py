@@ -32,9 +32,16 @@ class MLflowTraceClient:
         profile: Optional[str],
         *,
         mlflow_loader: Callable[[], Any] = _mlflow,
+        default_warehouse_loader: Callable[[], Optional[str]] | None = None,
     ) -> None:
+        """``default_warehouse_loader`` resolves the workspace's default SQL warehouse, lazily.
+
+        Only UC-backed reads with neither an explicit warehouse nor the env var reach it, so
+        managed experiments never pay the lookup.
+        """
         self._profile = profile
         self._mlflow_loader = mlflow_loader
+        self._default_warehouse_loader = default_warehouse_loader
         self._module: Any | None = None
 
     @property
@@ -77,12 +84,23 @@ class MLflowTraceClient:
         return warehouse_id or os.environ.get(_SQL_WAREHOUSE_ENV)
 
     def require_warehouse_for_uc_read(self, experiment: Any, warehouse_id: Optional[str]) -> None:
+        """Make sure a UC-backed read has a warehouse: flag/env, else the workspace default.
+
+        A non-UC experiment returns before any default-warehouse lookup, and a lookup failure
+        means "no default" (today's explicit-warehouse error), never a failed read.
+        """
         if _UC_TRACE_TAG not in (getattr(experiment, "tags", None) or {}):
             return
+        if warehouse_id is None and self._default_warehouse_loader is not None:
+            try:
+                warehouse_id = self._default_warehouse_loader() or None
+            except Exception:  # noqa: BLE001 - best-effort: a failing lookup means no default
+                warehouse_id = None
         if warehouse_id is None:
             raise AgentCliError(
                 "Reading traces from a UC-backed experiment requires a SQL warehouse.",
-                hint=f"Pass --warehouse <id> (or set {_SQL_WAREHOUSE_ENV}).",
+                hint=f"Pass --warehouse <id> (or set {_SQL_WAREHOUSE_ENV}); a workspace default "
+                "SQL warehouse would also be used automatically.",
             )
         os.environ[_SQL_WAREHOUSE_ENV] = warehouse_id
 

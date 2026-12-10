@@ -309,6 +309,8 @@ class TracingProvisioner:
     def reconcile(self, ctx: ResourceContext) -> TracingState:
         """Get-or-create the experiment bound in agent.toml and wire the two env vars the runtime reads.
 
+        A NEWLY created experiment is linked to UC tracing when the workspace's defaults allow it,
+        and a note explains why not otherwise; an experiment that already exists is never relinked.
         Resolved by experiment NAME (never a stored id), and nothing is written back to agent.toml.
         (`agentbricks dev` traces to a local MLflow server instead and never touches this experiment.)
         The env is set when tracing resolves; on a CLEAN unbind of an agent.toml project - resolved to
@@ -335,6 +337,15 @@ class TracingProvisioner:
         experiment_id = trace_provision.experiment_id if trace_provision else None
         # No resolved experiment means no UC OTEL tables to grant - the same as an empty table set.
         otel_tables = tuple(trace_provision.tables.otel_tables()) if trace_provision else ()
+        if trace_provision is not None and trace_provision.uc_note:
+            if trace_provision.tables:
+                # The link landed but reported an error, so this is a warning about the link, not
+                # a managed-store fallback.
+                self._reporter.note(f"UC tracing: {trace_provision.uc_note}.")
+            else:
+                self._reporter.note(
+                    f"Traces stay in the workspace MLflow store: {trace_provision.uc_note}."
+                )
         if experiment_id:
             manifest = ManifestPatch(env=mlflow_tracing_config(experiment_id).env())
         elif setup_error is None and ctx.project.agent_project is not None:
