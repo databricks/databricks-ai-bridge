@@ -982,7 +982,7 @@ def test_mlflow_api_error_is_one_line_with_hint_for_a_run_name(
 
     assert "`agentbricks eval traces search` failed" in raised.value.message
     assert "silent-bat-25" in raised.value.message
-    assert "32-character `Run ID`" in raised.value.hint
+    assert "32-character `Run ID`" in (raised.value.hint or "")
     assert "Traceback" not in capfd.readouterr().err
 
 
@@ -1008,7 +1008,7 @@ def test_mlflow_failure_hints_match_databricks_error_codes(failure: dict, hint_p
 
     # Databricks repeats the code at the start of the message; the one-liner drops it.
     assert failure["error_code"] not in error.message
-    assert hint_part in error.hint
+    assert hint_part in (error.hint or "")
 
 
 def test_create_from_traces_rejects_a_non_unity_catalog_name_before_reading_traces(
@@ -1069,7 +1069,7 @@ def test_dataset_permission_error_from_databricks_is_one_line_with_hint():
 
     assert "Permission denied" in raised.value.message
     assert "(HTTP 403)" in raised.value.message
-    assert "catalog.schema.table" in raised.value.hint
+    assert "catalog.schema.table" in (raised.value.hint or "")
 
 
 def test_traces_get_help_lists_the_assessment_field_paths():
