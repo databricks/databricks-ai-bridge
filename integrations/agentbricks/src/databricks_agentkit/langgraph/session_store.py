@@ -29,6 +29,7 @@ from typing import Any, Iterator, Mapping, Optional, Sequence
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import (
+    WRITES_IDX_MAP,
     BaseCheckpointSaver,
     ChannelVersions,
     Checkpoint,
@@ -401,7 +402,7 @@ class DatabricksSessionStoreSaver(BaseCheckpointSaver[str]):
     ]:
         """List items and group them into checkpoints, writes, and channel data."""
         checkpoints: dict[str, dict[str, Any]] = {}
-        writes_by_ckpt: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        writes_by_ckpt: dict[str, dict[tuple[str, int], dict[str, Any]]] = defaultdict(dict)
         channel_data: dict[tuple[str, str], Any] = {}
 
         for item in self._client.list_items(session, order_by=_ORDER_BY):
@@ -410,10 +411,20 @@ class DatabricksSessionStoreSaver(BaseCheckpointSaver[str]):
             if event_type == _EVENT_CHECKPOINT:
                 checkpoints[data["checkpoint_id"]] = data
             elif event_type == _EVENT_WRITES:
-                writes_by_ckpt[data["checkpoint_id"]].extend(data["writes"])
+                # Items are append-only, so key writes here as InMemorySaver.put_writes does: a
+                # resent write keeps its first copy and a special channel's latest write replaces it.
+                checkpoint_writes = writes_by_ckpt[data["checkpoint_id"]]
+                for idx, write in enumerate(data["writes"]):
+                    key = (write["task_id"], WRITES_IDX_MAP.get(write["channel"], idx))
+                    if key[1] >= 0 and key in checkpoint_writes:
+                        continue
+                    checkpoint_writes[key] = write
             elif event_type == _EVENT_CHANNEL_DATA and data["value"] != _EMPTY_CHANNEL_VALUE:
                 channel_data[(data["channel"], data["version"])] = self._deserialize(data["value"])
-        return checkpoints, writes_by_ckpt, channel_data
+        writes = {
+            checkpoint_id: list(kept.values()) for checkpoint_id, kept in writes_by_ckpt.items()
+        }
+        return checkpoints, writes, channel_data
 
     def _build_tuple(
         self,
