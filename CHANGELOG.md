@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## databricks-smolagents 0.1.0 (unreleased)
+
+### New Features
+- databricks-smolagents: new integration for Hugging Face smolagents.
+  - `DatabricksModel` for Unity Gateway model services, including an opt-in Responses API mode (`api="responses"`) for GPT with reasoning and tools.
+  - `DatabricksModel` takes a `WorkspaceClient`; the optional `DatabricksAuth` helper adds a browser login on a custom redirect URL.
+
 ## databricks-anthropic 0.1.0 (unreleased)
 
 ### New Features
