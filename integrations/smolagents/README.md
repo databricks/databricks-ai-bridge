@@ -47,6 +47,9 @@ with CodeAgent(
     agent.run("Build a DataFrame of three numbers and return their sum.")
 ```
 
+For a complete Databricks notebook (Genie One questions, analysis in the sandbox, MLflow traces), see
+[`examples/smolagents_on_databricks.py`](https://github.com/databricks/databricks-ai-bridge/blob/main/integrations/smolagents/examples/smolagents_on_databricks.py).
+
 The model and the executor are independent:
 - `DatabricksModel` also works with smolagents' local executor;
 - `DatabricksSandboxExecutor` works with any smolagents model.
@@ -189,6 +192,36 @@ signatures) into text and ignores partial token usage in streams.
   smolagents' local executor).
 
 Databricks Sandbox is in Beta.
+
+## Tracing with MLflow
+
+The package doesn't create experiments or turn tracing on. Opt in from your application:
+
+```python
+import mlflow
+
+mlflow.set_tracking_uri("databricks")
+mlflow.set_experiment("/Users/<you>/smolagents-traces")
+mlflow.smolagents.autolog()
+```
+
+Each `agent.run()` is then a trace in that experiment, containing:
+- the agent run;
+- a `CHAT_MODEL` span for every `DatabricksModel` call (model, token counts, tool calls requested);
+- host-side tool calls;
+- each Genie One MCP request;
+- with `DatabricksSandboxExecutor`, a span per code action (the code and its output).
+
+Code inside the sandbox, including tools it calls there, appears only as that code action's span.
+
+With a streamed run (`agent.run(task, stream=True)`, as `GradioUI` uses), autolog closes the agent span as soon as
+`run()` returns its generator. To keep a chat turn in one trace, open a span around the iteration yourself:
+
+```python
+def traced_run(agent, task):
+    with mlflow.start_span(name="agent.run", span_type="AGENT"):
+        yield from agent.run(task, stream=True)
+```
 
 ## Development
 
