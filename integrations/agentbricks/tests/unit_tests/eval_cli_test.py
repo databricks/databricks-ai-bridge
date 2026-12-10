@@ -399,16 +399,60 @@ def test_root_json_output_is_forwarded_to_mlflow(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ):
     calls: list[list[str]] = []
-    monkeypatch.setattr(
-        eval_cli.subprocess,
-        "run",
-        lambda command, **_kwargs: calls.append(command) or SimpleNamespace(returncode=0),
-    )
+
+    class _Group:
+        def main(self, args, **_kwargs):
+            calls.append(list(args))
+            return 0
+
+    monkeypatch.setattr(eval_cli, "_mlflow_cli_group", lambda _name: _Group())
     context = eval_cli.EvalContext(None, "json", tmp_path, tracking_uri="sqlite:///eval.db")
 
     eval_cli._run_mlflow_cli(context, ["traces", "search"], ("--experiment-id", "123"))
 
-    assert calls[0][-4:] == ["--experiment-id", "123", "--output", "json"]
+    assert calls == [["search", "--experiment-id", "123", "--output", "json"]]
+
+
+def test_mlflow_commands_run_in_process_against_the_selected_tracking_uri(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+):
+    seen: dict[str, str | None] = {}
+
+    class _Group:
+        def main(self, args, prog_name, standalone_mode):
+            seen["tracking_uri"] = os.environ.get("MLFLOW_TRACKING_URI")
+            seen["prog_name"] = prog_name
+            assert standalone_mode is False
+            return 0
+
+    monkeypatch.setattr(eval_cli, "_mlflow_cli_group", lambda _name: _Group())
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    context = eval_cli.EvalContext(None, "text", tmp_path, tracking_uri="sqlite:///eval.db")
+
+    eval_cli._run_mlflow_cli(context, ["traces", "get"], ("--trace-id", "tr-1"))
+
+    assert seen == {"tracking_uri": "sqlite:///eval.db", "prog_name": "agentbricks eval traces"}
+    # The command's environment does not leak into the rest of the process.
+    assert "MLFLOW_TRACKING_URI" not in os.environ
+
+
+def test_mlflow_cli_groups_load_without_mlflow_cli_package():
+    # `mlflow/cli/__init__.py` imports MLflow's server; the eval groups need only its client APIs.
+    script = (
+        "import sys\n"
+        "import databricks_agentbricks.cli.eval as eval_cli\n"
+        "for name in ('traces', 'scorers', 'datasets'):\n"
+        "    assert eval_cli._mlflow_cli_group(name).name == name\n"
+        "assert 'mlflow.cli' not in sys.modules\n"
+        "assert 'mlflow.server' not in sys.modules\n"
+        "import mlflow.cli\n"
+        "assert mlflow.cli.cli.commands['traces'] is sys.modules['mlflow.cli.traces'].commands\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=300
+    )
+
+    assert result.returncode == 0, result.stderr
 
 
 def test_mlflow_usage_errors_name_the_agentbricks_command(
@@ -421,7 +465,8 @@ def test_mlflow_usage_errors_name_the_agentbricks_command(
 
     stderr = capfd.readouterr().err
     assert exited.value.exit_code == 2
-    assert "Try 'agentbricks eval traces get --help' for help." in stderr
+    assert "Missing option '--trace-id'" in stderr
+    assert "agentbricks eval traces get --help" in stderr
     assert "python -m mlflow" not in stderr
 
 
@@ -974,7 +1019,7 @@ def test_mlflow_api_error_is_one_line_with_hint_for_a_run_name(
 ):
     context = eval_cli.EvalContext(None, "text", tmp_path, tracking_uri=_tracking_uri(tmp_path))
 
-    # A real MLflow subprocess: the launcher, not a stub, is what turns the API error into a file.
+    # Real MLflow against a local store: its MlflowException becomes a one-line agentbricks error.
     with pytest.raises(AgentCliError) as raised:
         eval_cli._run_mlflow_cli(
             context, ["traces", "search"], ("--experiment-id", "0", "--run-id", "silent-bat-25")

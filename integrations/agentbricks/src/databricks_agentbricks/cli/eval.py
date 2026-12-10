@@ -9,13 +9,12 @@ import json
 import os
 import pathlib
 import re
-import subprocess
 import sys
-import tempfile
 from typing import Any
 
 import click
 
+from databricks_agentbricks.clients import sdk_session_cache
 from databricks_agentbricks.clients.mlflow_eval_client import MLflowEvalClient
 from databricks_agentbricks.errors import AgentCliError
 from databricks_agentbricks.presentation import render
@@ -181,6 +180,12 @@ _MLFLOW_OUTPUT_COMMANDS = {
 
 
 def _run_mlflow_cli(context: EvalContext, command: list[str], arguments: tuple[str, ...]) -> None:
+    """Run an MLflow CLI command in this process, as `agentbricks eval <group> <command>`.
+
+    In-process, MLflow reuses this process's imports and Databricks sign-in. A separate `python -c`
+    process cost about 3 s more per command: a second interpreter, a second import of MLflow and
+    the SDK, and fresh sign-ins.
+    """
     forwarded = arguments
     has_output = any(arg == "--output" or arg.startswith("--output=") for arg in arguments)
     if (
@@ -190,30 +195,39 @@ def _run_mlflow_cli(context: EvalContext, command: list[str], arguments: tuple[s
         and "--help" not in arguments
     ):
         forwarded = (*arguments, "--output", "json")
-    environment = _client(context).subprocess_environment()
-    with tempfile.TemporaryDirectory(prefix="agentbricks-mlflow-") as scratch:
-        error_file = pathlib.Path(scratch) / "error.json"
-        environment[_MLFLOW_ERROR_FILE_ENV] = str(error_file)
-        try:
-            result = subprocess.run(
-                [sys.executable, "-c", _MLFLOW_LAUNCHER, *command, *forwarded],
-                check=False,
-                env=environment,
-            )
-        except OSError as error:
-            raise AgentCliError(f"Could not start the MLflow CLI: {error}") from error
-        failure = _read_mlflow_failure(error_file)
-    if failure is not None:
-        raise _mlflow_failure_error(command, failure)
-    if result.returncode:
-        raise click.exceptions.Exit(result.returncode)
-
-
-def _read_mlflow_failure(error_file: pathlib.Path) -> dict[str, Any] | None:
+    client = _client(context)
+    environment = client.mlflow_cli_environment()
+    saved = {name: os.environ.get(name) for name in environment}
+    os.environ.update(environment)
     try:
-        return json.loads(error_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
+        group = _mlflow_cli_group(command[0])
+        from mlflow.exceptions import MlflowException
+
+        sdk_session_cache.install()
+        try:
+            result = group.main(
+                args=[command[1], *forwarded],
+                prog_name=f"{_MLFLOW_PROG_NAME} {command[0]}",
+                standalone_mode=False,
+            )
+        except MlflowException as error:
+            raise _mlflow_failure_error(
+                command, {"message": error.message, "error_code": error.error_code}
+            ) from error
+        except click.exceptions.Abort as error:
+            raise click.exceptions.Exit(1) from error
+        except click.exceptions.ClickException as error:
+            # MLflow's usage errors render like agentbricks' own, naming the agentbricks command.
+            error.show()
+            raise click.exceptions.Exit(error.exit_code) from error
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+    if isinstance(result, int) and result:
+        raise click.exceptions.Exit(result)
 
 
 def _mlflow_failure_error(command: list[str], failure: dict[str, Any]) -> AgentCliError:
@@ -243,23 +257,6 @@ def _mlflow_failure_error(command: list[str], failure: dict[str, Any]) -> AgentC
 # in MLflow, so this prog name makes MLflow's own usage errors name the command the user ran instead
 # of `python -m mlflow`.
 _MLFLOW_PROG_NAME = "agentbricks eval"
-# MLflow's CLI lets API errors escape as tracebacks. The launcher records them in this file so the
-# parent can report them as agentbricks errors, in text or JSON like every other failure.
-_MLFLOW_ERROR_FILE_ENV = "AGENTBRICKS_MLFLOW_ERROR_FILE"
-_MLFLOW_LAUNCHER = f"""
-import json, os, sys
-from mlflow.cli import cli
-from mlflow.exceptions import MlflowException
-try:
-    cli.main(prog_name={_MLFLOW_PROG_NAME!r})
-except MlflowException as error:
-    path = os.environ.get({_MLFLOW_ERROR_FILE_ENV!r})
-    if not path:
-        raise
-    with open(path, "w", encoding="utf-8") as output:
-        json.dump({{"message": error.message, "error_code": error.error_code}}, output)
-    sys.exit(1)
-"""
 _HELP_TOKENS = ("-h", "--help")
 
 
@@ -385,17 +382,69 @@ _PASSTHROUGHS: tuple[_MLflowPassthrough, ...] = (
 )
 
 
-def _installed_mlflow_command(command: tuple[str, str]) -> click.Command:
-    os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
+_MLFLOW_CLI_GROUPS = {
+    "traces": "mlflow.cli.traces",
+    "scorers": "mlflow.cli.scorers",
+    "datasets": "mlflow.cli.datasets",
+}
+
+
+def _import_mlflow_cli_module(name: str) -> Any:
+    """Import one `mlflow.cli` submodule without running `mlflow/cli/__init__.py`.
+
+    That `__init__` builds MLflow's whole CLI, importing its tracking server and assistant (about
+    1 s), while `traces`, `scorers` and `datasets` need only MLflow's client APIs. A later
+    `import mlflow.cli` still works: it finds this module in `sys.modules`.
+    """
+    import importlib
+    import importlib.util
+
+    if name in sys.modules:
+        return sys.modules[name]
+    if "mlflow.cli" in sys.modules:
+        return importlib.import_module(name)
+    import mlflow
+
+    path = pathlib.Path(mlflow.__file__).parent / "cli" / f"{name.rsplit('.', 1)[1]}.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        return importlib.import_module(name)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
     try:
-        from mlflow.cli import cli
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
+    return module
+
+
+def _mlflow_cli_group(name: str) -> click.Group:
+    os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
+    module_name = _MLFLOW_CLI_GROUPS.get(name)
+    group = None
+    try:
+        if module_name is not None:
+            group = getattr(_import_mlflow_cli_module(module_name), "commands", None)
+        if not isinstance(group, click.Group) or group.name != name:
+            from mlflow.cli import cli
+
+            group = cli.commands.get(name)
     except ImportError as error:
         raise AgentCliError(
             "The MLflow CLI is not installed.",
             hint="Install `databricks-agentbricks[eval]` or run in the agent project's environment.",
         ) from error
-    group = cli.commands.get(command[0])
-    delegate = group.commands.get(command[1]) if isinstance(group, click.Group) else None
+    if not isinstance(group, click.Group):
+        raise AgentCliError(
+            f"The installed MLflow does not provide `{_MLFLOW_PROG_NAME} {name}`.",
+            hint="Upgrade MLflow, or install `databricks-agentbricks[eval]`.",
+        )
+    return group
+
+
+def _installed_mlflow_command(command: tuple[str, str]) -> click.Command:
+    delegate = _mlflow_cli_group(command[0]).commands.get(command[1])
     if delegate is None:
         raise AgentCliError(
             f"The installed MLflow does not provide `{_MLFLOW_PROG_NAME} {' '.join(command)}`.",

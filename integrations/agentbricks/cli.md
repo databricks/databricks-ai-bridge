@@ -224,6 +224,26 @@ record each scorer's failures as a `<scorer>/error_count` run metric. `compare` 
 run has errors for the compared scorer, and warns when a run has no error count, as for runs from
 before this metric or from other tools.
 
+#### Warm mode for faster eval commands
+
+Each `agentbricks eval` command normally starts a new process that spends about 2.5 s importing the
+CLI, MLflow and the Databricks SDK before it does any work. With `AGENTBRICKS_WARM=1`, the first eval
+command starts a per-user server in the background that imports them once; later eval commands run in
+a fresh forked copy of it, with the caller's terminal, arguments, working directory and environment,
+and start in milliseconds. Each command gets its own copy, so commands share no state, and the
+project code being evaluated is imported fresh every time. `agentbricks --help` and `--version` use
+the server too. The result is returned before CLI and evaluation usage telemetry is uploaded.
+
+```sh
+export AGENTBRICKS_WARM=1
+```
+
+The server listens on a socket in a private `0700` directory under `~/.agentbricks/run`, accepts
+only the same user, and exits after 15 minutes without a command or 2 hours in total. A server is
+used only by the same Python environment with the same installed code; after an upgrade, the next
+command starts a new one. If the server cannot be reached, the command runs the normal way. Warm
+mode is POSIX only. Set `AGENTBRICKS_WARM_LOG=<file>` to keep the server's error output.
+
 ### `agentbricks login`
 
 Save a Databricks workspace sign-in as your default, so later commands can omit -p.

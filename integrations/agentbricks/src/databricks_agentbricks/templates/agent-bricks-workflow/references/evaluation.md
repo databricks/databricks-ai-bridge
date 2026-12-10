@@ -79,6 +79,10 @@ direction before using it as a release gate. It also fails when either run has s
 compared metric (the `<scorer>/error_count` run metric that `agentbricks eval` records), since the
 metric leaves those records out.
 
+For many eval commands in a row (a coding agent iterating, or a demo), set `AGENTBRICKS_WARM=1`: later
+eval commands run in a forked copy of an already-loaded per-user server instead of a new process, and
+start in milliseconds instead of about 2.5 s. Each command still runs in its own copy.
+
 Evaluation does not require a deploy or a project binding change. If project imports are unavailable,
 use the project's declared environment, for example `uv run agentbricks eval`, instead of installing
 project dependencies globally.

@@ -7,9 +7,11 @@ import time
 from collections.abc import Callable, Sequence
 from typing import Any, Optional
 
+from databricks_agentbricks.clients import sdk_session_cache
 from databricks_agentbricks.clients.mlflow_trace_client import MLflowTraceClient
 from databricks_agentbricks.clients.tracing_client import _mlflow, _workspace_uri
 from databricks_agentbricks.errors import AgentCliError
+from databricks_agentbricks.telemetry import background
 
 
 class MLflowEvalClient:
@@ -68,6 +70,8 @@ class MLflowEvalClient:
                         "`databricks-agentbricks[eval]`."
                     ),
                 )
+            # Before any MLflow client exists: tracking stores capture the credential function.
+            sdk_session_cache.install()
             if self._profile:
                 # The Databricks-managed judge and the project's predictor build their own SDK
                 # clients from the environment, not from the tracking URI. Without this they fall
@@ -95,6 +99,7 @@ class MLflowEvalClient:
         kwargs: dict[str, Any] = {"data": data, "scorers": list(scorers)}
         if predict_fn is not None:
             kwargs["predict_fn"] = predict_fn
+        _send_eval_usage_events_in_background()
         return self._mlflow_call(
             "MLflow evaluation failed", lambda: self.module.genai.evaluate(**kwargs)
         )
@@ -235,10 +240,9 @@ class MLflowEvalClient:
             hint = _DATASET_NAME_HINT if "PERMISSION_DENIED" in detail else None
             raise AgentCliError(f"{message}: {detail}", hint=hint) from error
 
-    def subprocess_environment(self) -> dict[str, str]:
-        environment = os.environ.copy()
-        environment["MLFLOW_TRACKING_URI"] = self.tracking_uri
-        environment["MLFLOW_DISABLE_AGENT_HINT"] = "1"
+    def mlflow_cli_environment(self) -> dict[str, str]:
+        """Environment variables that point an MLflow CLI command at this client's destination."""
+        environment = {"MLFLOW_TRACKING_URI": self.tracking_uri, "MLFLOW_DISABLE_AGENT_HINT": "1"}
         if self._profile:
             environment["DATABRICKS_CONFIG_PROFILE"] = self._profile
         if self._warehouse_id:
@@ -265,3 +269,35 @@ def _http_error_message(error: Exception) -> str:
         detail = str(body.get("message") or body["error_code"])
         return f"{detail} (HTTP {status})" if status else detail
     return str(error).split("\n", 1)[0]
+
+
+def _send_eval_usage_events_in_background() -> None:
+    """Keep MLflow's evaluation usage report from holding up the result.
+
+    MLflow sends it with retries before `evaluate` returns: about 0.4 s per evaluation, and over
+    eight minutes when the endpoint is unavailable. The report is still sent, with the same
+    payload and session id, while the rest of the command runs.
+    """
+    try:
+        from mlflow.genai.evaluation import harness
+        from mlflow.genai.evaluation import telemetry as eval_telemetry
+
+        original = harness.emit_metric_usage_event
+        session_key = eval_telemetry._SESSION_KEY
+        sessions = eval_telemetry._sessions
+    except (ImportError, AttributeError):
+        return
+    if getattr(original, "__agentbricks_background__", False):
+        return
+
+    def emit_metric_usage_event(*args: Any, **kwargs: Any) -> None:
+        session_id = eval_telemetry._get_or_create_session_id()
+
+        def send() -> None:
+            setattr(sessions, session_key, session_id)
+            original(*args, **kwargs)
+
+        background.start(send, name="mlflow-eval-usage-event")
+
+    emit_metric_usage_event.__agentbricks_background__ = True  # ty: ignore[unresolved-attribute]
+    harness.emit_metric_usage_event = emit_metric_usage_event  # ty: ignore[invalid-assignment]

@@ -54,6 +54,17 @@ _stderr = Console(theme=theme.AGENTBRICKS_THEME, stderr=True)
 _HEARTBEAT_POLL_S = 1.0
 
 
+def reset_consoles() -> None:
+    """Rebuild the shared consoles for this process's current streams and environment.
+
+    Rich detects color support and reads the environment when a console is created; a process that
+    takes over another process's terminal (warm mode) must detect again.
+    """
+    global _stdout, _stderr
+    _stdout = Console(theme=theme.AGENTBRICKS_THEME)
+    _stderr = Console(theme=theme.AGENTBRICKS_THEME, stderr=True)
+
+
 def console() -> Console:
     return _stdout
 
