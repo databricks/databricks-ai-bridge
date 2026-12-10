@@ -34,7 +34,7 @@ Databricks-managed model needs `databricks-agents`; if the CLI reports it missin
 project's package manager instead of installing it globally. Run
 `agentbricks eval validate --data eval.jsonl` first to check JSONL structure without importing the
 project or contacting MLflow. `--limit` evaluates only the first records. `--threshold
-metric>=value` or `--threshold metric<=value` makes a metric a quality gate. `--results-csv` writes
+metric>=value` or `--threshold metric<=value` makes a metric a quality gate; the gate also fails if that scorer errored on any record, since the metric leaves those records out. `--results-csv` writes
 per-record output to a new private CSV and never overwrites an existing file.
 
 ## Saved traces

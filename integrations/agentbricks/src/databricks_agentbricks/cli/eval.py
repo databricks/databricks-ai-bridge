@@ -27,6 +27,7 @@ from databricks_agentbricks.services.eval_service import (
     check_thresholds,
     load_eval_records,
     parse_thresholds,
+    scorer_error_counts,
     validate_results_path,
     write_results_csv,
 )
@@ -122,26 +123,33 @@ def _render_evaluation(
     else:
         render.detail("Agent Evaluation", "Quality gate failed", fields, status="FAILED")
     if checks:
-        render.resource_table(
-            "Quality gates",
+        columns: list[tuple[str, Any]] = [
+            ("Metric", "left"),
+            ("Operator", "center"),
+            ("Threshold", "right"),
+            ("Actual", "right"),
+            ("Passed", "center"),
+        ]
+        rows = [
             [
-                ("Metric", "left"),
-                ("Operator", "center"),
-                ("Threshold", "right"),
-                ("Actual", "right"),
-                ("Passed", "center"),
-            ],
-            [
-                [
-                    check["metric"],
-                    check["operator"],
-                    check["threshold"],
-                    check["actual"],
-                    check["passed"],
-                ]
-                for check in checks
-            ],
-        )
+                check["metric"],
+                check["operator"],
+                check["threshold"],
+                check["actual"],
+                check["passed"],
+            ]
+            for check in checks
+        ]
+        footer = None
+        if any(check.get("scorer_errors") for check in checks):
+            columns.append(("Scorer errors", "right"))
+            for row, check in zip(rows, checks, strict=True):
+                row.append(check.get("scorer_errors", 0))
+            footer = (
+                "A gate fails when its scorer errored on any record, because the metric leaves "
+                "those records out. See `<scorer>/error_message` in --results-csv or the MLflow run."
+            )
+        render.resource_table("Quality gates", columns, rows, footer=footer)
     return passed
 
 
@@ -451,7 +459,10 @@ def _register_passthroughs(group: click.Group) -> None:
     "--threshold",
     "threshold_values",
     multiple=True,
-    help="Quality gate such as `accuracy>=0.9` or `latency<=500`; repeat for multiple metrics.",
+    help=(
+        "Quality gate such as `accuracy>=0.9` or `latency<=500`; repeat for multiple metrics. "
+        "A gate also fails if its scorer errored on any record."
+    ),
 )
 @click.pass_context
 def evaluation(
@@ -509,7 +520,7 @@ def evaluation(
             limit=limit,
             experiment_name=experiment_name,
         )
-    checks = check_thresholds(threshold_specs, _result_metrics(result))
+    checks = check_thresholds(threshold_specs, _result_metrics(result), scorer_error_counts(result))
     if results_csv is not None:
         write_results_csv(result, results_csv)
     if not _render_evaluation(

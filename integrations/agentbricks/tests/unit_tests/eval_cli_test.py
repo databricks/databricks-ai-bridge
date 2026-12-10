@@ -709,3 +709,68 @@ def test_yes_no_mean_leaves_other_scorers_unchanged():
 
     assert eval_service.with_yes_no_mean(numeric_judge).aggregations == ["mean"]
     assert eval_service.with_yes_no_mean(built_in).aggregations is None
+
+
+def test_selected_profile_reaches_in_process_sdk_clients(monkeypatch: pytest.MonkeyPatch):
+    # The Databricks-managed judge builds its SDK client from the environment, not the tracking URI.
+    monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", "stale-default")
+    module = SimpleNamespace(
+        set_tracking_uri=lambda _uri: None,
+        genai=SimpleNamespace(evaluate=lambda **_kwargs: None),
+    )
+    client = MLflowEvalClient(
+        "selected", tracking_uri="databricks://selected", mlflow_loader=lambda: module
+    )
+
+    _ = client.module
+
+    assert os.environ["DATABRICKS_CONFIG_PROFILE"] == "selected"
+
+
+def test_quality_gate_fails_when_its_scorer_errors_on_a_record(tmp_path: pathlib.Path):
+    module_name = f"eval_erroring_{tmp_path.name.replace('-', '_')}"
+    (tmp_path / f"{module_name}.py").write_text(
+        "from mlflow.genai.scorers import scorer\n"
+        "\n"
+        "def predict(question):\n"
+        "    return question\n"
+        "\n"
+        "@scorer\n"
+        "def flaky(outputs):\n"
+        "    if outputs == 'hard':\n"
+        "        raise RuntimeError('judge backend unavailable')\n"
+        "    return True\n",
+        encoding="utf-8",
+    )
+    data = tmp_path / "eval.jsonl"
+    data.write_text(
+        '{"inputs":{"question":"easy"}}\n{"inputs":{"question":"hard"}}\n', encoding="utf-8"
+    )
+
+    result = CliRunner().invoke(
+        eval_cli.evaluation,
+        [
+            "--data",
+            str(data),
+            "--predict",
+            f"{module_name}:predict",
+            "--scorer",
+            f"{module_name}:flaky",
+            "--source",
+            str(tmp_path),
+            "--experiment",
+            "erroring-scorer-gate",
+            "--tracking-uri",
+            _tracking_uri(tmp_path),
+            "--threshold",
+            "flaky/mean>=0.5",
+        ],
+        obj=_Context(),
+    )
+
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.stdout)
+    # MLflow averages only the record that scored, so the metric alone would pass the gate.
+    assert payload["metrics"]["flaky/mean"] == pytest.approx(1.0)
+    assert payload["threshold_checks"][0]["scorer_errors"] == 1
+    assert payload["threshold_checks"][0]["passed"] is False

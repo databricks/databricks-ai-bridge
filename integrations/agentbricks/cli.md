@@ -125,7 +125,7 @@ The dataset evaluation options are:
 | `--source` | path | `.` | no | Project directory used to import the predictor and scorers. |
 | `--limit` | positive integer | all records | no | Evaluate only the first N records. |
 | `--results-csv` | path | - | no | Write per-record results to a new private CSV. Existing files are not overwritten. |
-| `--threshold` | `metric>=value` or `metric<=value` | - | no | Quality gate. Repeat for multiple metrics; a failing or missing metric exits nonzero. |
+| `--threshold` | `metric>=value` or `metric<=value` | - | no | Quality gate. Repeat for multiple metrics; a failing or missing metric, or a scorer that errored on any record, exits nonzero. |
 | `--output` (`-o`) | `text` \| `json` | `text` | no | Output format. |
 
 `agentbricks eval validate --data eval.jsonl` checks JSONL shape without importing project code or

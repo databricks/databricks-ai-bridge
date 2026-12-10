@@ -278,23 +278,50 @@ def parse_thresholds(values: Sequence[str]) -> list[dict[str, Any]]:
     return checks
 
 
+def scorer_error_counts(result: Any) -> dict[str, int]:
+    """Count the records each scorer failed on, from MLflow's `<scorer>/error_message` columns."""
+    frame = getattr(result, "result_df", None)
+    if frame is None:
+        return {}
+    suffix = "/error_message"
+    counts = {}
+    for column in frame.columns:
+        if column.endswith(suffix):
+            failed = int(frame[column].fillna("").astype(str).str.len().gt(0).sum())
+            if failed:
+                counts[column.removesuffix(suffix)] = failed
+    return counts
+
+
 def check_thresholds(
-    specs: Sequence[dict[str, Any]], metrics: dict[str, Any]
+    specs: Sequence[dict[str, Any]],
+    metrics: dict[str, Any],
+    scorer_errors: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
+    """Check each gate; a gate also fails when its scorer errored on any record.
+
+    MLflow aggregates only the records a scorer succeeded on, so a judge that fails on the hardest
+    records (for example, on an auth error) can otherwise raise the metric and pass the gate.
+    """
+    errors = scorer_errors or {}
     checks = []
     for spec in specs:
         metric = spec["metric"]
+        failed_records = errors.get(metric.rsplit("/", 1)[0], 0)
+        error_fields = {"scorer_errors": failed_records} if failed_records else {}
         if metric not in metrics:
-            checks.append({**spec, "actual": None, "passed": False, "missing": True})
+            checks.append(
+                {**spec, "actual": None, "passed": False, "missing": True, **error_fields}
+            )
             continue
         actual = float(metrics[metric])
-        if not math.isfinite(actual):
+        if failed_records or not math.isfinite(actual):
             passed = False
         elif spec["operator"] == ">=":
             passed = actual >= spec["threshold"]
         else:
             passed = actual <= spec["threshold"]
-        checks.append({**spec, "actual": actual, "passed": passed})
+        checks.append({**spec, "actual": actual, "passed": passed, **error_fields})
     return checks
 
 

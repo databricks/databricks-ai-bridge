@@ -67,6 +67,11 @@ class MLflowEvalClient:
                         "`databricks-agentbricks[eval]`."
                     ),
                 )
+            if self._profile:
+                # The Databricks-managed judge and the project's predictor build their own SDK
+                # clients from the environment, not from the tracking URI. Without this they fall
+                # back to the default profile, and a judge on another workspace fails per record.
+                os.environ["DATABRICKS_CONFIG_PROFILE"] = self._profile
             mlflow.set_tracking_uri(self.tracking_uri)
             self._module = mlflow
         return self._module
