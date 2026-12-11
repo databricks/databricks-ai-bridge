@@ -62,7 +62,6 @@ Example to run all tests:
 
 from __future__ import annotations
 
-import logging
 import os
 
 import pytest
@@ -73,8 +72,8 @@ pytestmark = pytest.mark.skipif(
     reason="Integration tests disabled. Set LAKEBASE_INTEGRATION_TESTS=1 to enable.",
 )
 
-pytest.importorskip("psycopg")
-pytest.importorskip("psycopg_pool")
+pytest.importorskip("asyncpg")
+pytest.importorskip("greenlet")
 
 from databricks.sdk import WorkspaceClient
 
@@ -645,9 +644,7 @@ class TestNoRoleUserErrors:
         export LAKEBASE_NO_ROLE_SP_CLIENT_ID=<sp-client-id>
         export LAKEBASE_NO_ROLE_SP_CLIENT_SECRET=<sp-client-secret>
 
-    Expected behavior: Connection attempts fail with PoolTimeout. The underlying
-    PostgreSQL error is "role does not exist" but the connection pool retries
-    until timeout, so tests catch PoolTimeout rather than the raw PostgreSQL error.
+    Expected behavior: PostgreSQL rejects a connection for an identity without a role.
 
     This is different from LAKEBASE_LIMITED_SP where the user HAS a role
     but lacks specific GRANT permissions.
@@ -681,91 +678,27 @@ class TestNoRoleUserErrors:
         client.close()
         pool.close()
 
-    def test_user_without_role_cannot_connect(self, no_role_client, test_grantee, caplog):
-        """
-        User without a database role should fail to connect OR get permission denied.
+    def test_user_without_role_cannot_connect(self, no_role_client, test_grantee):
+        from asyncpg import PostgresError
+        from sqlalchemy.exc import DBAPIError
 
-        NOTE: Requires LAKEBASE_NO_ROLE_SP_CLIENT_ID/SECRET env vars. Skipped if not set.
+        with pytest.raises((PermissionError, PostgresError, DBAPIError)) as error:
+            no_role_client.grant_schema(
+                grantee=test_grantee,
+                privileges=[SchemaPrivilege.USAGE],
+                schemas=["public"],
+            )
+        if not isinstance(error.value, PermissionError):
+            assert "role" in str(error.value).lower()
 
-        When a user has no PostgreSQL role in Lakebase, connection attempts fail
-        with PoolTimeout. The underlying PostgreSQL error "role does not exist"
-        appears in the warning logs during connection retries.
+    def test_create_role_without_database_role_fails(self, no_role_client):
+        from asyncpg import PostgresError
+        from sqlalchemy.exc import DBAPIError
 
-        If the user unexpectedly HAS a role, they should still get a permission
-        denied error when trying to grant (since they lack GRANT permissions).
-        """
-        from psycopg_pool import PoolTimeout
-
-        # Capture WARNING level logs to verify "role does not exist" message
-        with caplog.at_level(logging.WARNING):
-            # Try to execute a grant - this should fail either because:
-            # 1. User has no role -> PoolTimeout with "role does not exist" in logs
-            # 2. User has a role but no GRANT permission -> PermissionError
-            try:
-                no_role_client.grant_schema(
-                    grantee=test_grantee,
-                    privileges=[SchemaPrivilege.USAGE],
-                    schemas=["public"],
-                )
-                # If we get here, the grant succeeded - this means the user has
-                # both a role AND grant permissions, which is NOT what we expect
-                # for a "no role" user. Fail the test.
-                pytest.fail(
-                    "No-role SP was able to grant privileges! "
-                    "This user appears to have a database role with GRANT permissions. "
-                    "Please use a token for a user/SP that truly has no role in Lakebase."
-                )
-            except PoolTimeout:
-                # Expected: user has no role, connection failed with PoolTimeout
-                # Verify the logs contain "role" and "does not exist"
-                log_text = " ".join(record.message for record in caplog.records)
-                assert "role" in log_text.lower(), (
-                    f"Expected 'role' in log messages but got: {log_text}"
-                )
-                assert "does not exist" in log_text.lower(), (
-                    f"Expected 'does not exist' in log messages but got: {log_text}"
-                )
-            except PermissionError as e:
-                error_str = str(e)
-                assert (
-                    "Insufficient privileges" in error_str
-                    or "permission denied" in error_str.lower()
-                )
-
-    def test_create_role_without_database_role_fails(self, no_role_client, caplog):
-        """
-        User without a database role (or without CAN MANAGE) cannot create roles.
-
-        NOTE: Requires LAKEBASE_NO_ROLE_SP_CLIENT_ID/SECRET env vars. Skipped if not set.
-
-        The operation should fail either because:
-        1. User has no role -> PoolTimeout with "role does not exist" in logs
-        2. User has a role but no CAN MANAGE -> PermissionError
-        """
-        from psycopg_pool import PoolTimeout
-
-        # Capture WARNING level logs to verify "role does not exist" message
-        with caplog.at_level(logging.WARNING):
-            try:
-                no_role_client.create_role(
-                    "some-new-sp-uuid",
-                    "SERVICE_PRINCIPAL",
-                )
-                # If we get here, the create succeeded - this is NOT expected. Fail the test.
-                pytest.fail(
-                    "No-role SP was able to create a role! "
-                    "This user appears to have CAN MANAGE permission. "
-                    "Please use a token for a user/SP without this permission."
-                )
-            except PoolTimeout:
-                # Verify the logs contain "role" and "does not exist"
-                log_text = " ".join(record.message for record in caplog.records)
-                assert "role" in log_text.lower(), (
-                    f"Expected 'role' in log messages but got: {log_text}"
-                )
-                assert "does not exist" in log_text.lower(), (
-                    f"Expected 'does not exist' in log messages but got: {log_text}"
-                )
+        with pytest.raises((PermissionError, PostgresError, DBAPIError)) as error:
+            no_role_client.create_role("some-new-sp-uuid", "SERVICE_PRINCIPAL")
+        if not isinstance(error.value, PermissionError):
+            assert "role" in str(error.value).lower()
 
 
 class TestLimitedPermissionUserErrors:

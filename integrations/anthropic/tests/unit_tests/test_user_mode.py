@@ -877,7 +877,7 @@ class FakeConnection:
     def __exit__(self, *exc):
         return False
 
-    def execute(self, sql, params=None):
+    def exec_driver_sql(self, sql, params=None):
         if self.fail:
             raise OSError("could not translate host name")
         self.log.append((" ".join(sql.split()), params))
@@ -1049,7 +1049,7 @@ def test_lakebase_purge_deletes_only_expired_codes_and_their_uses():
         "cma_dispatcher.connect_codes",
         "cma_dispatcher.connect_uses",
     ]
-    assert "expires_at < now() - make_interval(secs => %s)" in deletes[0][0] and deletes[0][1] == (
+    assert "expires_at < now() - make_interval(secs => $1)" in deletes[0][0] and deletes[0][1] == (
         86400.0,
     )
     assert not any(("bindings" in sql or ".audit" in sql) for sql, _ in deletes)

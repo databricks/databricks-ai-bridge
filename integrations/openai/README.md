@@ -21,6 +21,18 @@ pip install git+https://git@github.com/databricks/databricks-ai-bridge.git#subdi
 
 ## Getting Started
 
+### PostgreSQL session memory
+
+Install `databricks-openai[memory]` to use `AsyncDatabricksSession`. Sessions
+created within the same event loop share an engine until disposal; engines
+are never shared across event loops or different workspace clients. After the
+sessions finish and before shutting down the loop, call
+`await AsyncDatabricksSession.dispose_cached_engines()`. A session
+constructed outside a running loop, or with
+`use_cached_engine=False`, owns an uncached engine: dispose it with
+`await session.engine.dispose()` on the loop that used it. Construct a new
+session for each loop.
+
 ### Use Vector Search on Databricks
 ```python
 # Step 1: call model with VectorSearchRetrieverTool defined

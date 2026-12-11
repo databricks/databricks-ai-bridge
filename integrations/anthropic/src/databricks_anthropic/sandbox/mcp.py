@@ -8,7 +8,7 @@ you create agents, with your own Databricks identity. Requires ``databricks-anth
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, cast
 
 from databricks.sdk import WorkspaceClient
 
@@ -101,8 +101,12 @@ async def alist_mcp_custom_tools(
         **workspace_client.config.authenticate(),
         "User-Agent": tag(workspace_client).config.user_agent,
     }
-    async with http_lib.AsyncClient(headers=headers, timeout=http_lib.Timeout(60.0)) as http:
-        async with streamable_http_client(server.url, http_client=http) as (read, write, *_):
+    async with http_lib.AsyncClient(headers=headers, timeout=60.0) as http:
+        async with streamable_http_client(server.url, http_client=cast(Any, http)) as (
+            read,
+            write,
+            *_,
+        ):
             async with ClientSession(read, write) as session:
                 await session.initialize()
                 listed = await session.list_tools()
