@@ -16,6 +16,15 @@ import time
 from typing import TYPE_CHECKING, Any, Optional
 from urllib.parse import quote
 
+import requests
+from databricks.sdk.errors import DatabricksError
+from databricks.sdk.errors.platform import (
+    Cancelled,
+    DeadlineExceeded,
+    InternalError,
+    TemporarilyUnavailable,
+)
+
 from databricks_agentbricks.errors import TRANSIENT_ERROR_CODES, AgentCliError, wrap_api_error
 from databricks_agentkit import models
 from databricks_agentkit._pagination import validate_page_size
@@ -25,7 +34,11 @@ from databricks_agentkit._permissions import (
     validate_permission,
 )
 from databricks_agentkit.runtime import model_services, prompt_registry
-from databricks_agentkit.runtime.workspace import post_once
+from databricks_agentkit.runtime.workspace import (
+    PostMayHaveAppliedError,
+    _never_sent,
+    post_once,
+)
 
 if TYPE_CHECKING:
     from databricks.sdk import WorkspaceClient
@@ -116,6 +129,46 @@ def memory_entry_path(store: str, entry: str) -> str:
     if not entry:
         raise AgentCliError("A memory entry id or resource name is required.")
     return f"{memory_store_path(store)}/entries/{entry}"
+
+
+# Server errors after which a sent request may still have committed. A 4xx is a definite answer.
+_MAY_HAVE_APPLIED_ERRORS = (Cancelled, DeadlineExceeded, InternalError, TemporarilyUnavailable)
+_MAY_HAVE_APPLIED_ERROR_CODES = TRANSIENT_ERROR_CODES - {"ABORTED"}
+
+
+def _may_have_applied(exc: Exception) -> bool:
+    """Whether a failed session-item POST may have reached the server and committed there."""
+    if isinstance(exc, PostMayHaveAppliedError):
+        return True
+    # post_once retries a request that was never sent (and a 429) until its budget runs out, then
+    # raises a plain TimeoutError: nothing was applied.
+    if isinstance(exc, TimeoutError):
+        return False
+    # post_once re-raises a sent failure the SDK would not retry for a POST (on SDK 0.172+ a read
+    # timeout, or a 503 without Retry-After) as is.
+    if isinstance(exc, requests.RequestException):
+        return not _never_sent(exc)
+    if isinstance(exc, DatabricksError):
+        return (
+            isinstance(exc, _MAY_HAVE_APPLIED_ERRORS)
+            or exc.error_code in _MAY_HAVE_APPLIED_ERROR_CODES
+        )
+    return False
+
+
+def _session_item_post_error(exc: Exception, store: str, session_id: str) -> AgentCliError:
+    error = wrap_api_error(exc)
+    if not _may_have_applied(exc):
+        return error
+    # Re-running an append or pop that already landed adds or removes a second item.
+    return AgentCliError(
+        f"{error.message.rstrip('.')}. The request may have been applied, so it was not resent.",
+        error_code=error.error_code,
+        hint=(
+            "Check the session's items (`agentbricks sessions items list --store "
+            f"{store} --session-id {session_id}`) before re-running the command."
+        ),
+    )
 
 
 def _memory_change_id(value: str, label: str) -> str:
@@ -1008,7 +1061,7 @@ class _AgentBricksApiClient:
                 body={"items": [{"data": item} for item in items]},
             )
         except Exception as exc:  # noqa: BLE001 - normalized to AgentCliError, as _do does
-            raise wrap_api_error(exc) from exc
+            raise _session_item_post_error(exc, store, session_id) from exc
         return _as(models.SessionItemList, response)
 
     def pop_session_item(self, store: str, session_id: str) -> models.PoppedSessionItem:
@@ -1020,7 +1073,7 @@ class _AgentBricksApiClient:
                 body={},
             )
         except Exception as exc:  # noqa: BLE001 - normalized to AgentCliError, as _do does
-            raise wrap_api_error(exc) from exc
+            raise _session_item_post_error(exc, store, session_id) from exc
         return _as(models.PoppedSessionItem, response)
 
     def clear_session_items(self, store: str, session_id: str) -> dict:

@@ -21,7 +21,7 @@ from databricks.sdk.clock import Clock
 from databricks.sdk.config import Config
 from databricks.sdk.errors import DatabricksError
 
-from databricks_agentbricks.errors import AgentCliError
+from databricks_agentbricks.errors import AgentCliError, set_output_mode, wrap_api_error
 from databricks_agentkit._api_client import _AgentBricksApiClient
 from databricks_agentkit.runtime.session_store_client import Session, SessionStoreClient
 
@@ -51,6 +51,9 @@ class _Store(http.server.BaseHTTPRequestHandler):
                 429, {"error_code": "REQUEST_LIMIT_EXCEEDED", "message": "slow"}, retry_after
             )
             return
+        if fault == "not-found":
+            self._reply(404, {"error_code": "NOT_FOUND", "message": "Session not found"})
+            return
         result = self._commit(body)
         if fault == "timeout":
             time.sleep(_HTTP_TIMEOUT_S + 0.5)
@@ -58,8 +61,16 @@ class _Store(http.server.BaseHTTPRequestHandler):
             self.close_connection = True  # committed, but no response is written
         elif fault == "unavailable":
             self._reply(503, {"error_code": "TEMPORARILY_UNAVAILABLE", "message": "busy"}, "0")
+        elif fault == "grpc-unavailable":
+            self._reply(503, {"error_code": "UNAVAILABLE", "message": "upstream unavailable"}, "0")
+        elif fault == "grpc-unavailable-no-retry-after":
+            self._reply(503, {"error_code": "UNAVAILABLE", "message": "upstream unavailable"})
+        elif fault == "deadline":
+            self._reply(504, {"error_code": "DEADLINE_EXCEEDED", "message": "deadline exceeded"})
         elif fault == "unexpected":
             self._reply(500, {"error_code": "INTERNAL_ERROR", "message": "Unexpected error"})
+        elif fault == "internal":
+            self._reply(500, {"error_code": "INTERNAL_ERROR", "message": "boom"})
         else:
             self._reply(200, result)
 
@@ -160,6 +171,10 @@ def _agentkit_append(w: WorkspaceClient, items: list[Any]) -> Any:
     return _AgentBricksApiClient(workspace_client=w).append_session_items("store-a", "s-1", items)
 
 
+def _agentkit_append_new(w: WorkspaceClient) -> Any:
+    return _agentkit_append(w, [_NEW])
+
+
 def _runtime_pop(w: WorkspaceClient) -> Any:
     return SessionStoreClient(w).set_session_store("store-a").pop_item(_SESSION)
 
@@ -170,7 +185,15 @@ def _agentkit_pop(w: WorkspaceClient) -> Any:
 
 _CLIENTS = ["runtime", "agentkit"]
 _APPENDS = [_runtime_append, _agentkit_append]
-_LOST_RESPONSES = ["timeout", "reset", "unavailable", "unexpected"]
+_LOST_RESPONSES = [
+    "timeout",
+    "reset",
+    "unavailable",
+    "grpc-unavailable-no-retry-after",
+    "deadline",
+    "unexpected",
+    "internal",
+]
 
 
 def _data() -> list[Any]:
@@ -239,18 +262,79 @@ def test_a_lost_response_the_sdk_would_retry_still_raises_timeout_error(
     assert len(_Store.posts) == 1
 
 
-@pytest.mark.parametrize("fault", ["reset", "unavailable"])
-def test_the_agentkit_client_still_reports_the_service_error_behind_the_timeout(
-    workspace: WorkspaceClient, fault: str
+# Some of these reach post_once's caller as the SDK's own error, not a TimeoutError: the SDK does not
+# retry a POST after a read timeout (0.172+) or a 503/504 without Retry-After.
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "timeout",
+        "reset",
+        "unavailable",
+        "grpc-unavailable",
+        "grpc-unavailable-no-retry-after",
+        "deadline",
+        "unexpected",
+        "internal",
+    ],
+)
+@pytest.mark.parametrize("call", [_agentkit_append_new, _agentkit_pop], ids=["append", "pop"])
+def test_the_agentkit_client_reports_the_service_error_and_warns_against_a_blind_rerun(
+    workspace: WorkspaceClient, call: Callable[[WorkspaceClient], Any], fault: str
 ) -> None:
     _Store.faults = [fault]
 
     with pytest.raises(AgentCliError) as raised:
-        _agentkit_append(workspace, [_NEW])
+        call(workspace)
 
-    assert "Timed out" not in str(raised.value)
-    assert "not resent" not in str(raised.value)
+    error = raised.value
+    assert "Timed out" not in error.message
+    assert error.message.endswith("The request may have been applied, so it was not resent.")
+    assert error.hint is not None
+    assert "agentbricks sessions items list --store store-a --session-id s-1" in error.hint
+    assert "re-running the command often succeeds" not in error.hint
     assert len(_Store.posts) == 1
+    assert _data() != ["a", "b", "c"]  # the request committed
+
+
+@pytest.mark.parametrize("call", [_agentkit_append_new, _agentkit_pop], ids=["append", "pop"])
+def test_a_definite_service_error_keeps_the_agentkit_clients_usual_error(
+    workspace: WorkspaceClient, call: Callable[[WorkspaceClient], Any]
+) -> None:
+    _Store.faults = ["not-found"]
+
+    with pytest.raises(AgentCliError) as raised:
+        call(workspace)
+
+    cause = raised.value.__cause__
+    assert isinstance(cause, DatabricksError)
+    usual = wrap_api_error(cause)
+    assert (raised.value.message, raised.value.error_code, raised.value.hint) == (
+        usual.message,
+        "NOT_FOUND",
+        usual.hint,
+    )
+    assert "may have been applied" not in raised.value.message
+    assert len(_Store.posts) == 1
+    assert _data() == ["a", "b", "c"]
+
+
+def test_the_may_have_applied_warning_is_kept_in_json_output(
+    workspace: WorkspaceClient, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _Store.faults = ["grpc-unavailable"]
+    with pytest.raises(AgentCliError) as raised:
+        _agentkit_pop(workspace)
+
+    set_output_mode("json")
+    try:
+        raised.value.show()
+    finally:
+        set_output_mode("text")
+
+    payload = json.loads(capsys.readouterr().err)["error"]
+    assert payload["code"] == "UNAVAILABLE"
+    assert "may have been applied" in payload["message"]
+    assert "agentbricks sessions items list" in payload["hint"]
 
 
 _CALLS = {
@@ -370,3 +454,22 @@ def test_an_append_whose_credentials_timed_out_before_sending_is_retried(
 
     assert len(_Store.posts) == 1
     assert _data() == ["a", "b", "c", _NEW]
+
+
+@pytest.mark.parametrize("call", [_agentkit_append_new, _agentkit_pop], ids=["append", "pop"])
+def test_a_never_sent_post_keeps_the_agentkit_clients_usual_error(
+    clock: _Clock, call: Callable[[WorkspaceClient], Any]
+) -> None:
+    workspace, reserved, _ = _refusing_port(clock)
+    try:
+        with pytest.raises(AgentCliError) as raised:
+            call(workspace)
+    finally:
+        reserved.close()
+
+    cause = raised.value.__cause__
+    assert isinstance(cause, TimeoutError)
+    usual = wrap_api_error(cause)
+    assert (raised.value.message, raised.value.hint) == (usual.message, usual.hint)
+    assert "may have been applied" not in raised.value.message
+    assert _Store.posts == []
