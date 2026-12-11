@@ -73,13 +73,14 @@ def build_tracing_service(obj) -> TracingService:
 
 
 def _build_mlflow_trace_client(obj) -> MLflowTraceClient:
-    def default_warehouse() -> str | None:
+    def default_warehouse() -> tuple[str | None, str | None]:
         # The workspace's default SQL warehouse, so UC-backed traces a deploy linked with no user
         # input can also be read with none. Reached only when --warehouse and the env var are
-        # both unset and the experiment is UC-backed; failures are handled by the client.
+        # both unset and the experiment is UC-backed; the id and the reason why it is unusable
+        # both flow to the client, which reports them.
         provider = getattr(obj, "api_client_provider", None)
         client = provider.get() if provider is not None else obj.client()
-        return read_default_warehouse_id(client.workspace_client)[0]
+        return read_default_warehouse_id(client.workspace_client)
 
     return MLflowTraceClient(
         obj.profile,

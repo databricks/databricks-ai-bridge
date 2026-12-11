@@ -247,6 +247,9 @@ def read_default_warehouse_id(workspace: Any) -> tuple[Optional[str], Optional[s
 
     The default warehouse is what keeps UC traces knob-less to read: the MLflow UI and the
     tracing APIs query the UC trace tables through it when no explicit warehouse is given.
+    The setting's value is confirmed against the warehouses API, because a settings value can
+    outlive its warehouse and a gone one must read as "no default" - here on the deploy path and
+    on the read path's default-warehouse fallback alike - rather than crash a read later.
     """
     from databricks.sdk.errors import NotFound  # noqa: PLC0415
 
@@ -259,6 +262,12 @@ def read_default_warehouse_id(workspace: Any) -> tuple[Optional[str], Optional[s
     warehouse_id = getattr(getattr(setting, "string_val", None), "value", None)
     if not isinstance(warehouse_id, str) or not warehouse_id:
         return None, "the workspace has no default SQL warehouse"
+    try:
+        workspace.warehouses.get(warehouse_id)
+    except NotFound:
+        return None, f"the workspace's default SQL warehouse {warehouse_id} no longer exists"
+    except Exception as exc:  # noqa: BLE001 - a warehouse the caller cannot even see is unusable
+        return None, f"the workspace's default SQL warehouse could not be read ({exc})"
     return warehouse_id, None
 
 
