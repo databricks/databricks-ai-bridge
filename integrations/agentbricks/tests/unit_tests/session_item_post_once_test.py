@@ -7,6 +7,7 @@ import enum
 import http.server
 import inspect
 import json
+import logging
 import socket
 import threading
 import time
@@ -17,12 +18,15 @@ from typing import Any
 import pytest
 import requests
 from databricks.sdk import WorkspaceClient
+from databricks.sdk._base_client import _BaseClient
 from databricks.sdk.clock import Clock
 from databricks.sdk.config import Config
+from databricks.sdk.core import ApiClient
 from databricks.sdk.errors import DatabricksError
 
 from databricks_agentbricks.errors import AgentCliError
 from databricks_agentkit._api_client import _AgentBricksApiClient
+from databricks_agentkit.runtime import workspace as workspace_module
 from databricks_agentkit.runtime.session_store_client import Session, SessionStoreClient
 
 _HTTP_TIMEOUT_S = 1
@@ -370,3 +374,74 @@ def test_an_append_whose_credentials_timed_out_before_sending_is_retried(
 
     assert len(_Store.posts) == 1
     assert _data() == ["a", "b", "c", _NEW]
+
+
+def _fallback_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [
+        r
+        for r in caplog.records
+        if r.name == workspace_module.__name__ and r.levelno == logging.WARNING
+    ]
+
+
+@pytest.mark.parametrize("name", list(_CALLS))
+def test_an_sdk_whose_retry_check_changed_signature_falls_back_to_do_and_warns_once(
+    workspace: WorkspaceClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    name: str,
+) -> None:
+    monkeypatch.setattr(workspace_module, "_fallback_warned", False)
+    monkeypatch.setattr(
+        _BaseClient, "_is_retryable", staticmethod(lambda err, *, method, attempt: None)
+    )
+    real_do = ApiClient.do
+    do_calls: list[tuple[str, str]] = []
+
+    def do(self: ApiClient, method: str, path: str | None = None, **kwargs: Any) -> Any:
+        do_calls.append((method, path or ""))
+        return real_do(self, method, path, **kwargs)
+
+    monkeypatch.setattr(ApiClient, "do", do)
+    caplog.set_level(logging.WARNING, logger=workspace_module.__name__)
+
+    _CALLS[name](workspace)
+    _CALLS[name](workspace)
+
+    suffix = ":append" if name.endswith("append") else ":pop"
+    assert do_calls == [("POST", f"{_ITEMS}{suffix}")] * 2
+    assert len(_Store.posts) == 2
+    assert len(_fallback_warnings(caplog)) == 1
+
+
+class _ApiClientWithoutTransport:
+    """An SDK ``ApiClient`` that no longer has the private ``_api_client`` transport."""
+
+    def __init__(self, response: Any) -> None:
+        self.response = response
+        self.calls: list[tuple[str, str, Any]] = []
+
+    def do(self, method: str, path: str, *, body: Any) -> Any:
+        self.calls.append((method, path, body))
+        return self.response
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"), [({"item": {"a": 1}}, {"item": {"a": 1}}), (None, {})]
+)
+def test_an_sdk_without_the_private_transport_sends_through_do_once(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    response: Any,
+    expected: Any,
+) -> None:
+    monkeypatch.setattr(workspace_module, "_fallback_warned", False)
+    caplog.set_level(logging.WARNING, logger=workspace_module.__name__)
+    api_client = _ApiClientWithoutTransport(response)
+
+    first = workspace_module.post_once(api_client, f"{_ITEMS}:pop", body={})
+    second = workspace_module.post_once(api_client, f"{_ITEMS}:pop", body={})
+
+    assert first == second == expected
+    assert api_client.calls == [("POST", f"{_ITEMS}:pop", {})] * 2
+    assert len(_fallback_warnings(caplog)) == 1
