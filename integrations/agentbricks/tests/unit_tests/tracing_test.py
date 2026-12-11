@@ -469,21 +469,84 @@ def test_provision_keeps_grants_when_an_ambiguous_failure_lands_the_link(monkeyp
     )
 
 
+def test_provision_uses_the_configured_workspace_id_without_a_lookup():
+    # The config's workspace id feeds the per-experiment prefix directly; the SDK's own
+    # discovery (a SCIM Me round-trip) is never paid for it.
+    mlflow = mock.Mock()
+    mlflow.get_experiment_by_name.side_effect = [  # absent, then the post-link re-read
+        None,
+        _prefix_linked_experiment("eid-new"),
+    ]
+    mlflow.create_experiment.return_value = "eid-new"
+    workspace = _fake_workspace()
+    result = _provision(mlflow, workspace)
+    workspace.get_workspace_id.assert_not_called()
+    assert (
+        result.tables.spans == "uc_catalog.default.experiment_6051921418418893_eid-new_otel_spans"
+    )
+
+
+def test_provision_resolves_the_workspace_id_when_host_metadata_missed_it():
+    # Host metadata can leave config.workspace_id unset while authenticated APIs still work:
+    # the SDK's get_workspace_id() (an int, from the X-Databricks-Org-Id header) resolves the
+    # id and the prefix uses it.
+    mlflow = mock.Mock()
+    mlflow.get_experiment_by_name.side_effect = [  # absent, then the post-link re-read
+        None,
+        _prefix_linked_experiment("eid-new"),
+    ]
+    mlflow.create_experiment.return_value = "eid-new"
+    workspace = _fake_workspace(workspace_id=None)
+    workspace.get_workspace_id.return_value = 6051921418418893
+    result = _provision(mlflow, workspace)
+    workspace.get_workspace_id.assert_called_once()
+    assert (
+        result.tables.spans == "uc_catalog.default.experiment_6051921418418893_eid-new_otel_spans"
+    )
+
+
 def test_provision_falls_back_when_the_workspace_id_is_unresolvable(monkeypatch):
     # The per-experiment table prefix is workspace-scoped so experiment ids cannot collide
-    # across workspaces sharing a metastore; without a workspace id there is no safe prefix, so
-    # the link fails and the deploy falls back.
+    # across workspaces sharing a metastore; with neither the config id nor the SDK's discovery
+    # resolving one there is no safe prefix, the link never runs, and the deploy falls back to
+    # managed tracing (not the recoverable error: no call has gone out).
     monkeypatch.setattr(tracing_client.time, "sleep", lambda _: None)
     attempts = tracing_client._LINKED_TABLE_READ_ATTEMPTS
     mlflow = mock.Mock()
     managed = types.SimpleNamespace(experiment_id="eid-1", tags={})
     mlflow.get_experiment_by_name.side_effect = [None, *([managed] * attempts)]
     mlflow.create_experiment.return_value = "eid-1"
-    result = _provision(mlflow, _fake_workspace(workspace_id=None))
+    workspace = _fake_workspace(workspace_id=None)
+    workspace.get_workspace_id.side_effect = RuntimeError("scim unavailable")
+    result = _provision(mlflow, workspace)
     assert result.experiment_id == "eid-1"
     assert result.tables == tracing_mod.MLflowTraceTables()
-    assert result.uc_note is not None
-    assert "workspace id" in result.uc_note
+    assert result.uc_note == (
+        "linking the experiment to uc_catalog.default failed "
+        "(Could not resolve the workspace id for the experiment's trace tables.)"
+    )
+    # Resolution happens before any link call: no create, no link.
+    assert workspace.api_client.do.call_args_list == []
+
+
+def test_provision_falls_back_when_the_resolved_workspace_id_is_invalid(monkeypatch):
+    # A discovery result that is not a plain decimal id is unusable for a table prefix: the
+    # link never runs and the deploy keeps the managed fallback.
+    monkeypatch.setattr(tracing_client.time, "sleep", lambda _: None)
+    attempts = tracing_client._LINKED_TABLE_READ_ATTEMPTS
+    mlflow = mock.Mock()
+    managed = types.SimpleNamespace(experiment_id="eid-1", tags={})
+    mlflow.get_experiment_by_name.side_effect = [None, *([managed] * attempts)]
+    mlflow.create_experiment.return_value = "eid-1"
+    workspace = _fake_workspace(workspace_id=None)
+    workspace.get_workspace_id.return_value = "not-a-number"  # invalid for a table prefix
+    result = _provision(mlflow, workspace)
+    assert result.tables == tracing_mod.MLflowTraceTables()
+    assert result.uc_note == (
+        "linking the experiment to uc_catalog.default failed "
+        "(Could not resolve the workspace id for the experiment's trace tables.)"
+    )
+    assert workspace.api_client.do.call_args_list == []
 
 
 def test_provision_keeps_grants_when_the_link_lands_but_reports_an_error():

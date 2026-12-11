@@ -275,6 +275,14 @@ class _LinkRejected(Exception):
         self.rejection = rejection
 
 
+def _unresolvable_workspace_id() -> AgentCliError:
+    """The definitive error when no workspace id can be resolved for the table prefix.
+
+    Raised before any link call runs, so the deploy keeps the managed fallback.
+    """
+    return AgentCliError("Could not resolve the workspace id for the experiment's trace tables.")
+
+
 def _link_rejections() -> tuple[type[Exception], ...]:
     """The databricks-sdk's 4xx error classes: a REST rejection that cannot have committed.
 
@@ -321,11 +329,16 @@ def _link_uc_trace_location(client: Any, experiment_id: str, defaults: UcTraceDe
     """
     workspace = client.workspace_client
     workspace_id = workspace.config.workspace_id
-    if not isinstance(workspace_id, str) or not workspace_id:
-        # No call has run, so the experiment is definitively not linked.
-        raise _LinkRejected(
-            AgentCliError("Could not resolve the workspace id for the experiment's trace tables.")
-        )
+    if not (isinstance(workspace_id, str) and workspace_id.isdigit()):
+        # Host-metadata discovery can leave the config id unset while authenticated APIs still
+        # work, so resolve through the SDK's own discovery - the X-Databricks-Org-Id header on
+        # its SCIM Me call, returned as an int (databricks-sdk 0.124.0 and 0.175.0 alike).
+        try:
+            workspace_id = str(workspace.get_workspace_id())
+        except Exception as exc:  # noqa: BLE001 - no link call has run yet, so this is definitive
+            raise _LinkRejected(_unresolvable_workspace_id()) from exc
+    if not workspace_id.isdigit():
+        raise _LinkRejected(_unresolvable_workspace_id())
     location = {
         "catalog_name": defaults.catalog,
         "schema_name": defaults.schema,
