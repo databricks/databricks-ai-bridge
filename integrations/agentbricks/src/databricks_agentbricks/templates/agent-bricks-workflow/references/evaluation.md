@@ -39,18 +39,17 @@ per-record output to a new private CSV and never overwrites an existing file.
 
 ## Saved traces
 
-Score traces from an MLflow run or selected trace IDs without invoking the predictor again:
+Score traces from an MLflow run or selected trace IDs without invoking the predictor again. The
+scores are added to that run, and the experiment comes from the run:
 
 ```sh
-uv run agentbricks eval traces evaluate-local \
-  --experiment-id <experiment-id> \
-  --run-id <run-id> \
-  --scorer agent.eval:delivery_date_matches
+uv run agentbricks eval traces score --run-id <run-id> --scorer agent.eval:delivery_date_matches
 ```
 
 For Unity Catalog-backed experiments, pass `--warehouse <id>` on the `traces` group or set
-`MLFLOW_TRACING_SQL_WAREHOUSE_ID`. MLflow's `traces search`, `get`, `evaluate`, `log-feedback`, and
-`log-expectation` commands are forwarded to the installed MLflow CLI. Use
+`MLFLOW_TRACING_SQL_WAREHOUSE_ID`. MLflow's `traces search`, `get`, `log-feedback`, and
+`log-expectation` commands are forwarded to the installed MLflow CLI. With `-o json`, every eval
+command prints JSON, including an `mlflow_url` link to the run, trace, or comparison in the MLflow UI. Use
 `agentbricks eval scorers list --builtin` to discover scorers. A judge scorer may call a hosted model.
 
 Every score and label on a trace (judge and code scores, `log-feedback`, `log-expectation`) is an

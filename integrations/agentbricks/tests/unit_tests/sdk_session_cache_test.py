@@ -18,7 +18,11 @@ from databricks_agentbricks.clients import sdk_session_cache
 def cli_tokens(monkeypatch: pytest.MonkeyPatch):
     """Patch the CLI token source for one test; record every CLI command it runs."""
     source = credentials_provider.DatabricksCliTokenSource
-    monkeypatch.setattr(source, "refresh", source.refresh)
+    # Start from the SDK's own method: an earlier test in this process may have installed the cache.
+    original = source.refresh
+    while hasattr(original, "__wrapped__"):
+        original = original.__wrapped__
+    monkeypatch.setattr(source, "refresh", original)
     monkeypatch.setattr(sdk_session_cache, "_tokens", {})
     commands: list[list[str]] = []
     lifetimes: dict[bool, timedelta] = {False: timedelta(hours=1), True: timedelta(hours=1)}

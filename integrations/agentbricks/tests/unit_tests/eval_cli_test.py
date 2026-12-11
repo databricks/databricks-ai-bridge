@@ -299,9 +299,7 @@ def test_saved_traces_can_be_rescored_without_predictor(tmp_path: pathlib.Path):
             "traces",
             "--tracking-uri",
             tracking_uri,
-            "evaluate-local",
-            "--experiment-id",
-            experiment_id,
+            "score",
             "--run-id",
             initial_payload["run_id"],
             "--scorer",
@@ -314,8 +312,123 @@ def test_saved_traces_can_be_rescored_without_predictor(tmp_path: pathlib.Path):
     payload = json.loads(rescored.stdout)
     assert payload["trace_ids"]
     assert payload["prediction_rerun"] is False
-    assert payload["run_id"] != initial_payload["run_id"]
+    # The scores join the run the traces came from, and the experiment comes from that run.
+    assert payload["run_id"] == initial_payload["run_id"]
+    assert payload["added_to_existing_run"] is True
     assert initial_payload["experiment_id"] == payload["experiment_id"] == experiment_id
+    run = mlflow.MlflowClient(tracking_uri=tracking_uri).get_run(initial_payload["run_id"])
+    assert "date_matches/mean" in run.data.metrics
+    assert run.info.status == "FINISHED"
+    runs = mlflow.MlflowClient(tracking_uri=tracking_uri).search_runs([experiment_id])
+    assert len(runs) == 1
+
+
+def _evaluate_locally(tmp_path: pathlib.Path, module_name: str, data: pathlib.Path) -> dict:
+    result = CliRunner().invoke(
+        eval_cli.evaluation,
+        [
+            "--data",
+            str(data),
+            "--predict",
+            f"{module_name}:predict",
+            "--scorer",
+            f"{module_name}:date_matches",
+            "--source",
+            str(tmp_path),
+            "--experiment",
+            "local-trace-eval",
+            "--tracking-uri",
+            _tracking_uri(tmp_path),
+        ],
+        obj=_Context(),
+    )
+    assert result.exit_code == 0, result.output
+    return json.loads(result.stdout)
+
+
+def _score(tmp_path: pathlib.Path, *arguments: str) -> dict:
+    result = CliRunner().invoke(
+        eval_cli.evaluation,
+        ["traces", "--tracking-uri", _tracking_uri(tmp_path), "score", *arguments],
+        obj=_Context(),
+    )
+    assert result.exit_code == 0, result.output
+    return json.loads(result.stdout)
+
+
+def _run_trace_ids(tmp_path: pathlib.Path, experiment_id: str, run_id: str) -> list[str]:
+    traces = mlflow.MlflowClient(tracking_uri=_tracking_uri(tmp_path)).search_traces(
+        locations=[experiment_id], run_id=run_id
+    )
+    return [trace.info.trace_id for trace in traces]
+
+
+def test_scoring_traces_from_one_run_adds_to_that_run(tmp_path: pathlib.Path):
+    module_name, data = _project(tmp_path)
+    initial = _evaluate_locally(tmp_path, module_name, data)
+    trace_id = _run_trace_ids(tmp_path, initial["experiment_id"], initial["run_id"])[0]
+
+    payload = _score(tmp_path, "--trace-id", trace_id, "--scorer", f"{module_name}:date_matches")
+
+    assert payload["run_id"] == initial["run_id"]
+    assert payload["added_to_existing_run"] is True
+    assert payload["experiment_id"] == initial["experiment_id"]
+
+
+def test_scoring_traces_from_different_runs_writes_a_new_run(tmp_path: pathlib.Path):
+    module_name, data = _project(tmp_path)
+    first = _evaluate_locally(tmp_path, module_name, data)
+    second = _evaluate_locally(tmp_path, module_name, data)
+    trace_ids = [
+        _run_trace_ids(tmp_path, run["experiment_id"], run["run_id"])[0] for run in (first, second)
+    ]
+
+    payload = _score(
+        tmp_path,
+        "--trace-id",
+        trace_ids[0],
+        "--trace-id",
+        trace_ids[1],
+        "--scorer",
+        f"{module_name}:date_matches",
+    )
+
+    assert payload["added_to_existing_run"] is False
+    assert payload["run_id"] not in {first["run_id"], second["run_id"]}
+
+
+def test_score_rejects_an_experiment_that_does_not_hold_the_run(tmp_path: pathlib.Path):
+    module_name, data = _project(tmp_path)
+    initial = _evaluate_locally(tmp_path, module_name, data)
+
+    result = CliRunner().invoke(
+        eval_cli.evaluation,
+        [
+            "traces",
+            "--tracking-uri",
+            _tracking_uri(tmp_path),
+            "score",
+            "--run-id",
+            initial["run_id"],
+            "--experiment-id",
+            "999",
+            "--scorer",
+            f"{module_name}:date_matches",
+        ],
+        obj=_Context(),
+    )
+
+    assert result.exit_code != 0
+    assert f"belongs to experiment {initial['experiment_id']!r}" in result.output
+
+
+def test_score_needs_exactly_one_trace_selector():
+    result = CliRunner().invoke(
+        eval_cli.evaluation, ["traces", "score", "--scorer", "correctness"], obj=_Context()
+    )
+
+    assert result.exit_code != 0
+    assert "Choose either --run-id or --trace-id." in result.output
 
 
 def test_mlflow_passthrough_forwards_mlflow_options(monkeypatch: pytest.MonkeyPatch):
@@ -323,7 +436,7 @@ def test_mlflow_passthrough_forwards_mlflow_options(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(
         eval_cli,
         "_run_mlflow_cli",
-        lambda _context, command, args: calls.append((command, args)),
+        lambda _context, command, args, **_kwargs: calls.append((command, args)),
     )
 
     result = CliRunner().invoke(
@@ -383,7 +496,7 @@ def test_mlflow_passthrough_forwards_help_token_used_as_option_value(
     monkeypatch.setattr(
         eval_cli,
         "_run_mlflow_cli",
-        lambda _context, command, args: calls.append((command, args)),
+        lambda _context, command, args, **_kwargs: calls.append((command, args)),
     )
     arguments = ("--name", "--help", "--instructions", "Is {{ outputs }} polite?", "-x", "1")
 
@@ -476,6 +589,11 @@ def test_compare_checks_one_metric_and_returns_failure_for_regression(
     class _RunsClient:
         def __init__(self, *_args, **_kwargs):
             pass
+
+        ui = None
+
+        def get_run_summary(self, run_id: str) -> tuple[dict[str, float], str]:
+            return self.get_run_metrics(run_id), "experiment"
 
         def get_run_metrics(self, run_id: str) -> dict[str, float]:
             return {"quality/mean": 0.9 if run_id == "baseline" else 0.7}
@@ -861,6 +979,11 @@ def _compare(monkeypatch: pytest.MonkeyPatch, metrics_by_run: dict[str, dict[str
         def __init__(self, *_args, **_kwargs):
             pass
 
+        ui = None
+
+        def get_run_summary(self, run_id: str) -> tuple[dict[str, float], str]:
+            return self.get_run_metrics(run_id), "experiment"
+
         def get_run_metrics(self, run_id: str) -> dict[str, float]:
             return metrics_by_run[run_id]
 
@@ -927,6 +1050,11 @@ def test_compare_text_output_names_runs_with_scorer_errors(monkeypatch: pytest.M
     class _RunsClient:
         def __init__(self, *_args, **_kwargs):
             pass
+
+        ui = None
+
+        def get_run_summary(self, run_id: str) -> tuple[dict[str, float], str]:
+            return self.get_run_metrics(run_id), "experiment"
 
         def get_run_metrics(self, run_id: str) -> dict[str, float]:
             return {"quality/mean": 0.8, "quality/error_count": 2 if run_id == "baseline" else 0}

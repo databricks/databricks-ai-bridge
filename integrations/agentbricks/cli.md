@@ -89,7 +89,7 @@ predictor and says what to install.
 
 A `--scorer` without a `:` names an MLflow built-in scorer or a scorer registered in the run's
 experiment, such as a judge from `agentbricks eval scorers register-llm-judge`. Built-in names win when
-both exist, as in `agentbricks eval traces evaluate`. Dataset evaluation looks in the `--experiment`
+both exist. Dataset evaluation looks in the `--experiment`
 experiment, or MLflow's active experiment without it.
 
 Each non-empty JSONL line must contain an `inputs` object and may contain an `expectations` object.
@@ -146,21 +146,29 @@ deprecated `--sql-warehouse-id`; use `--warehouse` on the `traces` group instead
 | --- | --- |
 | `traces search` | Search saved traces in an experiment by run, model, or filter expression. |
 | `traces get` | Print one saved trace as JSON. `--extract-fields info.assessments` keeps only its scores and labels. |
-| `traces evaluate` | Score saved traces with built-in or registered MLflow scorers. Judge scorers call a hosted model. |
 | `traces log-feedback` | Attach feedback, such as a score or label with a rationale, to a saved trace or span. |
 | `traces log-expectation` | Attach a ground-truth label to a saved trace or span. |
-| `traces evaluate-local` | Score saved traces with local Python scorers without rerunning the predictor. |
+| `traces score` | Score saved traces with any scorer without rerunning the predictor, adding the scores to the traces' run. |
 
 ```sh
-uv run agentbricks eval traces evaluate-local --experiment-id <experiment-id> \\
-  --run-id <run-id> --scorer agent.eval:delivery_date_matches
+uv run agentbricks eval traces score --run-id <run-id> --scorer factual_accuracy
 ```
 
-`traces evaluate-local` requires `--experiment-id`, one or more `--scorer` options (resolved as for
-dataset evaluation, with registered scorers read from `--experiment-id`),
-and exactly one trace selector: repeat `--trace-id`, or pass `--run-id`. The run selector accepts
-`--max-results` (default: 100), the most traces to read for `--run-id`. It re-scores recorded trace
-inputs and outputs without calling the predictor.
+`traces score` takes one or more `--scorer` options, resolved as for dataset evaluation (a Python
+`module:callable`, a built-in scorer, or a judge registered in the experiment), and exactly one trace
+selector: `--run-id`, or repeated `--trace-id`. It reads the experiment from the run or the first
+trace; `--experiment-id` is optional and must match. `--max-results` (default: 100) caps the traces
+read for `--run-id`. It re-scores recorded trace inputs and outputs without calling the predictor.
+
+Scores are added to the run the traces came from: with `--run-id`, that run; with `--trace-id`, the
+traces' run when they all share one, otherwise a new run. The output says which (`added_to_existing_run`
+in JSON). Re-running a scorer on the same run replaces its metric, such as `factual_accuracy/mean`.
+
+`traces search`, `get`, `log-feedback`, and `log-expectation` end with a link to the experiment's
+traces table in the MLflow UI, opened on the trace for single-trace commands; `traces get` prints it
+on stderr so its JSON stays parseable. With `-o json`, every command prints JSON, and the link is the
+`mlflow_url` field. `log-feedback` and `log-expectation` print `trace_id`, `name`, `kind`, and
+`assessment_id`; `scorers register-llm-judge` prints `name`, `experiment_id`, and `registered`.
 
 #### `agentbricks eval scorers`
 
@@ -177,9 +185,8 @@ the `scorers` group.
 instructions must reference at least one of `{{ inputs }}`, `{{ outputs }}`, `{{ expectations }}`, or
 `{{ trace }}`. Registering an existing name adds a new version. The judge model is saved at
 registration; without `--model`, MLflow picks its default judge model for the tracking URI. Use a
-registered judge by name with `agentbricks eval --scorer <name>`, `agentbricks eval traces
-evaluate-local --scorer <name>`, or `agentbricks eval traces evaluate --scorers <name>`. In
-`agentbricks eval` and `traces evaluate-local`, a judge that answers "yes" or "no" logs a
+registered judge by name with `agentbricks eval --scorer <name>` or `agentbricks eval traces score
+--scorer <name>`. In `agentbricks eval` and `traces score`, a judge that answers "yes" or "no" logs a
 `<name>/mean` metric ("yes" counts as 1, "no" as 0, and other answers are left out), so
 `--threshold <name>/mean>=0.8` and `agentbricks eval compare --metric <name>/mean` work on it. A judge
 calls a hosted model when it scores and may incur cost.
@@ -219,10 +226,14 @@ agentbricks eval compare --baseline-run-id <run-id> --candidate-run-id <run-id> 
 | `--output` (`-o`) | `text` \| `json` | `text` | no | Output format. |
 
 A scorer's metric, such as `correctness/mean`, leaves out the records that scorer failed on, so a run
-with failures can look better or worse than it is. `agentbricks eval` and `traces evaluate-local`
+with failures can look better or worse than it is. `agentbricks eval` and `traces score`
 record each scorer's failures as a `<scorer>/error_count` run metric. `compare` fails when either
 run has errors for the compared scorer, and warns when a run has no error count, as for runs from
 before this metric or from other tools.
+
+On a Databricks workspace, `compare` ends with a link to the MLflow comparison view: the candidate
+run's evaluation page compared against the baseline (`mlflow_url` in JSON). Runs in different
+experiments get a link to each run's page instead (`baseline_mlflow_url`, `candidate_mlflow_url`).
 
 #### Warm mode for faster eval commands
 

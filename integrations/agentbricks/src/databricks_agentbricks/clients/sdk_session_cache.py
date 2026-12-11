@@ -28,6 +28,7 @@ import pathlib
 import sys
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -110,37 +111,51 @@ def _cache_cli_tokens() -> None:
     source.refresh = refresh  # ty: ignore[invalid-assignment]
 
 
-def _metadata_cache_file(host: str) -> pathlib.Path:
+def _cache_file(kind: str, host: str) -> pathlib.Path:
     base = os.environ.get("AGENTBRICKS_CONFIG_HOME")
     root = pathlib.Path(base) if base else pathlib.Path.home() / ".agentbricks"
     digest = hashlib.sha256(host.encode("utf-8")).hexdigest()[:32]
-    return root / "cache" / "host-metadata" / f"{digest}.json"
+    return root / "cache" / kind / f"{digest}.json"
 
 
-def _read_cached_metadata(host: str) -> dict[str, Any] | None:
+def _read_cached(kind: str, host: str) -> Any | None:
     try:
-        record = json.loads(_metadata_cache_file(host).read_text(encoding="utf-8"))
+        record = json.loads(_cache_file(kind, host).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(record, dict) or record.get("host") != host:
         return None
     if time.time() - float(record.get("fetched_at", 0)) > _HOST_METADATA_TTL_S:
         return None
-    metadata = record.get("metadata")
-    return metadata if isinstance(metadata, dict) else None
+    return record.get("value")
 
 
-def _write_cached_metadata(host: str, metadata: dict[str, Any]) -> None:
-    path = _metadata_cache_file(host)
+def _write_cached(kind: str, host: str, value: Any) -> None:
+    path = _cache_file(kind, host)
     try:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-            json.dump({"host": host, "fetched_at": time.time(), "metadata": metadata}, output)
+            json.dump({"host": host, "fetched_at": time.time(), "value": value}, output)
         os.replace(temporary, path)
     except OSError:
         pass
+
+
+def cached_host_value(kind: str, host: str, fetch: Callable[[], str | None]) -> str | None:
+    """A public, per-host value such as the workspace ID, cached in a private file.
+
+    `fetch` runs on a miss; a `None` result is not cached, so the next command tries again.
+    """
+    key = str(host).rstrip("/")
+    stored = _read_cached(kind, key)
+    if isinstance(stored, str):
+        return stored
+    value = fetch()
+    if value is not None:
+        _write_cached(kind, key, value)
+    return value
 
 
 def _cache_host_metadata() -> None:
@@ -158,8 +173,8 @@ def _cache_host_metadata() -> None:
             cached = _host_metadata.get(key)
         if cached is not None:
             return cached
-        stored = _read_cached_metadata(key)
-        if stored is not None:
+        stored = _read_cached("host-metadata", key)
+        if isinstance(stored, dict):
             try:
                 metadata = oauth.HostMetadata.from_dict(stored)
             except (TypeError, ValueError, KeyError):
@@ -171,7 +186,7 @@ def _cache_host_metadata() -> None:
         metadata = original(host, *args, **kwargs)
         with _lock:
             _host_metadata[key] = metadata
-        _write_cached_metadata(key, metadata.as_dict())
+        _write_cached("host-metadata", key, metadata.as_dict())
         return metadata
 
     sdk_config.get_host_metadata = get_host_metadata  # ty: ignore[invalid-assignment]

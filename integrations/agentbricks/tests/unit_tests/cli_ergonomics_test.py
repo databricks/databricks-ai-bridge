@@ -332,7 +332,7 @@ def test_mlflow_passthrough_forwards_mlflow_output(monkeypatch, root):
     monkeypatch.setattr(
         eval_cli,
         "_run_mlflow_cli",
-        lambda _context, command, arguments: received.append((command, arguments)),
+        lambda _context, command, arguments, **_kwargs: received.append((command, arguments)),
     )
     result = CliRunner().invoke(
         root,
@@ -366,7 +366,9 @@ def test_passthrough_uses_global_json_output_for_supported_mlflow_commands(monke
     monkeypatch.setattr(
         eval_cli,
         "_run_mlflow_cli",
-        lambda context, command, arguments: received.append((context.output, command, arguments)),
+        lambda context, command, arguments, **_kwargs: received.append(
+            (context.output, command, arguments)
+        ),
     )
     result = CliRunner().invoke(
         root,

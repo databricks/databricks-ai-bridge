@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import importlib
 import importlib.util
 import json
@@ -15,6 +16,26 @@ from typing import Any
 
 from databricks_agentbricks.clients.mlflow_eval_client import MLflowEvalClient
 from databricks_agentbricks.errors import AgentCliError
+
+# MLflow's `TraceMetadataKey.SOURCE_RUN`; named here so reading it does not import MLflow.
+_SOURCE_RUN_KEY = "mlflow.sourceRun"
+
+
+@dataclasses.dataclass(frozen=True)
+class TraceScoring:
+    result: Any
+    traces: list[Any]
+    experiment_id: str
+    # Whether the scores joined the run the traces came from, rather than a new run.
+    added_to_existing_run: bool
+
+
+def source_run_id(trace: Any) -> str | None:
+    """The run that logged `trace`, from its `mlflow.sourceRun` metadata."""
+    info = trace.info
+    metadata = getattr(info, "trace_metadata", None) or getattr(info, "request_metadata", None)
+    value = metadata.get(_SOURCE_RUN_KEY) if isinstance(metadata, dict) else None
+    return str(value) if value else None
 
 
 class EvalService:
@@ -46,23 +67,45 @@ class EvalService:
             experiment_id = self._client.get_run_experiment_id(run_id)
         return result, len(records), experiment_id
 
-    def evaluate_traces(
+    def score_traces(
         self,
-        experiment_id: str,
         scorer_refs: Sequence[str],
         *,
         trace_ids: Sequence[str] = (),
         run_id: str | None = None,
+        experiment_id: str | None = None,
         max_results: int = 100,
-    ) -> tuple[Any, list[Any]]:
+    ) -> TraceScoring:
+        """Score saved traces, adding the scores to the run the traces came from when there is one.
+
+        The experiment comes from the run or the first trace unless `experiment_id` is given.
+        """
         if bool(trace_ids) == bool(run_id):
-            raise AgentCliError("Choose either --trace-id or --run-id.")
+            raise AgentCliError(
+                "Choose either --run-id or --trace-id.",
+                hint="Pass --run-id to score every trace in a run, or --trace-id for specific traces.",
+            )
         if run_id:
+            run_experiment_id = self._client.get_run_experiment_id(run_id)
+            if experiment_id is not None and experiment_id != run_experiment_id:
+                raise AgentCliError(
+                    f"Run {run_id!r} belongs to experiment {run_experiment_id!r}, not "
+                    f"{experiment_id!r}."
+                )
+            experiment_id = run_experiment_id
             traces = self._client.search_traces(
                 experiment_id, run_id=run_id, max_results=max_results
             )
+            target_run_id: str | None = run_id
         else:
             unique_ids = list(dict.fromkeys(trace_ids))
+            if experiment_id is None:
+                experiment_id = self._client.get_trace_experiment_id(unique_ids[0])
+                if experiment_id is None:
+                    raise AgentCliError(
+                        f"Trace {unique_ids[0]!r} is not stored in an MLflow experiment.",
+                        hint="Pass --experiment-id with the experiment that holds the traces.",
+                    )
             traces = [
                 self._client.get_trace(trace_id, experiment_id=experiment_id)
                 for trace_id in unique_ids
@@ -72,13 +115,23 @@ class EvalService:
                 if actual_experiment_id is not None and str(actual_experiment_id) != experiment_id:
                     raise AgentCliError(
                         f"Trace {trace.info.trace_id!r} belongs to experiment "
-                        f"{actual_experiment_id!r}, not {experiment_id!r}."
+                        f"{actual_experiment_id!r}, not {experiment_id!r}.",
+                        hint="Score traces from one experiment at a time.",
                     )
+            # Traces from one run get their scores in that run; a mix gets a new run.
+            source_runs = {source_run_id(trace) for trace in traces}
+            target_run_id = source_runs.pop() if len(source_runs) == 1 else None
         if not traces:
             raise AgentCliError("No traces matched the selection.")
         self._client.set_experiment(experiment_id=experiment_id)
         scorers = self._load_scorers(scorer_refs, experiment_id)
-        return self._client.evaluate(traces, scorers), traces
+        result = self._client.evaluate(traces, scorers, run_id=target_run_id)
+        return TraceScoring(
+            result=result,
+            traces=traces,
+            experiment_id=experiment_id,
+            added_to_existing_run=target_run_id is not None,
+        )
 
     def _load_scorers(self, references: Sequence[str], experiment_id: str | None) -> list[Any]:
         scorers = [

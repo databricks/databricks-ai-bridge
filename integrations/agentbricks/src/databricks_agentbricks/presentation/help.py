@@ -72,8 +72,8 @@ _EXAMPLES: dict[CommandPath, tuple[Example, ...]] = {
     ("eval", "traces"): (
         ("agentbricks eval traces search --experiment-id <id> --run-id <id>", "find saved traces"),
         (
-            "agentbricks eval traces evaluate-local --experiment-id <id> --run-id <id> --scorer agent.eval:matches",
-            "score saved traces without rerunning the predictor",
+            "agentbricks eval traces score --run-id <id> --scorer my_judge",
+            "score saved traces without rerunning the agent",
         ),
     ),
     ("eval", "traces", "search"): (
@@ -98,16 +98,6 @@ _EXAMPLES: dict[CommandPath, tuple[Example, ...]] = {
             "print selected fields",
         ),
     ),
-    ("eval", "traces", "evaluate"): (
-        (
-            "agentbricks eval traces evaluate --experiment-id <id> --trace-ids <id>,<id> --scorers Correctness,Safety",
-            "score with built-in judges",
-        ),
-        (
-            "agentbricks eval traces evaluate --experiment-id <id> --trace-ids <id> --scorers my_judge",
-            "score with a registered judge",
-        ),
-    ),
     ("eval", "traces", "log-feedback"): (
         (
             'agentbricks eval traces log-feedback --trace-id <id> --name relevance --value 0.9 --rationale "On topic"',
@@ -124,10 +114,14 @@ _EXAMPLES: dict[CommandPath, tuple[Example, ...]] = {
             "record the expected answer",
         ),
     ),
-    ("eval", "traces", "evaluate-local"): (
+    ("eval", "traces", "score"): (
         (
-            "agentbricks eval traces evaluate-local --experiment-id <id> --run-id <id> --scorer agent.eval:matches",
-            "score traces from an MLflow run",
+            "agentbricks eval traces score --run-id <id> --scorer my_judge",
+            "add a registered judge's scores to an evaluation run",
+        ),
+        (
+            "agentbricks eval traces score --trace-id <id> --scorer correctness --scorer agent.eval:matches",
+            "score one trace with a built-in judge and a Python scorer",
         ),
     ),
     ("eval", "scorers"): (

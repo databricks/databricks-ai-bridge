@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import dataclasses
+import io
 import json
 import os
 import pathlib
@@ -96,6 +97,7 @@ def _render_evaluation(
     trace_ids: list[str] | None = None,
     threshold_checks: list[dict[str, Any]] | None = None,
     results_csv: pathlib.Path | None = None,
+    added_to_existing_run: bool | None = None,
 ) -> bool:
     metrics = _result_metrics(result)
     checks = threshold_checks or []
@@ -111,6 +113,15 @@ def _render_evaluation(
         payload.update(
             {"mode": "existing_traces", "trace_ids": trace_ids, "prediction_rerun": False}
         )
+    if added_to_existing_run is not None:
+        payload["added_to_existing_run"] = added_to_existing_run
+    run_id = payload["run_id"]
+    ui = _client(context).ui if run_id and experiment_id else None
+    mlflow_url = (
+        ui.evaluation_run(experiment_id, run_id) if ui and run_id and experiment_id else None
+    )
+    if mlflow_url:
+        payload["mlflow_url"] = mlflow_url
     if checks:
         payload["threshold_checks"] = checks
     if results_csv is not None:
@@ -126,7 +137,7 @@ def _render_evaluation(
             [("Metric", "left"), ("Score", "right")],
             [[name, value] for name, value in sorted(metrics.items())],
         )
-    # Follow-up commands (traces, evaluate-local, datasets) take the experiment ID, not its name.
+    # Follow-up commands (traces, datasets) take the experiment ID, not its name.
     fields: dict[str, Any] = {
         "Run ID": payload["run_id"] or "-",
         "Experiment ID": experiment_id or "-",
@@ -134,12 +145,15 @@ def _render_evaluation(
     }
     if trace_ids is not None:
         fields["Traces"] = len(trace_ids)
+    if added_to_existing_run is not None:
+        fields["Scores added to"] = "this existing run" if added_to_existing_run else "a new run"
     if results_csv is not None:
         fields["Results CSV"] = results_csv
     if passed:
         render.success("Evaluation complete", fields=fields)
     else:
         render.detail("Agent Evaluation", "Quality gate failed", fields, status="FAILED")
+    render.link_line("View in MLflow", mlflow_url, style=render.MLFLOW_LINK)
     if checks:
         columns: list[tuple[str, Any]] = [
             ("Metric", "left"),
@@ -173,13 +187,18 @@ def _render_evaluation(
 
 _MLFLOW_OUTPUT_COMMANDS = {
     ("traces", "search"),
-    ("traces", "evaluate"),
     ("scorers", "list"),
     ("datasets", "list"),
 }
 
 
-def _run_mlflow_cli(context: EvalContext, command: list[str], arguments: tuple[str, ...]) -> None:
+def _run_mlflow_cli(
+    context: EvalContext,
+    command: list[str],
+    arguments: tuple[str, ...],
+    *,
+    capture: io.StringIO | None = None,
+) -> None:
     """Run an MLflow CLI command in this process, as `agentbricks eval <group> <command>`.
 
     In-process, MLflow reuses this process's imports and Databricks sign-in. A separate `python -c`
@@ -204,12 +223,16 @@ def _run_mlflow_cli(context: EvalContext, command: list[str], arguments: tuple[s
         from mlflow.exceptions import MlflowException
 
         sdk_session_cache.install()
+        output = (
+            contextlib.redirect_stdout(capture) if capture is not None else contextlib.nullcontext()
+        )
         try:
-            result = group.main(
-                args=[command[1], *forwarded],
-                prog_name=f"{_MLFLOW_PROG_NAME} {command[0]}",
-                standalone_mode=False,
-            )
+            with output:
+                result = group.main(
+                    args=[command[1], *forwarded],
+                    prog_name=f"{_MLFLOW_PROG_NAME} {command[0]}",
+                    standalone_mode=False,
+                )
         except MlflowException as error:
             raise _mlflow_failure_error(
                 command, {"message": error.message, "error_code": error.error_code}
@@ -317,15 +340,6 @@ _PASSTHROUGHS: tuple[_MLflowPassthrough, ...] = (
         },
     ),
     _MLflowPassthrough(
-        "evaluate",
-        ("traces", "evaluate"),
-        "Score saved traces with MLflow scorers.",
-        "Score saved traces with built-in scorers or scorers registered in the experiment, such as "
-        "a judge from `agentbricks eval scorers register-llm-judge`. Judge scorers call a hosted "
-        "model and may incur cost. To score with local Python scorers, use "
-        "`agentbricks eval traces evaluate-local`.",
-    ),
-    _MLflowPassthrough(
         "log-feedback",
         ("traces", "log-feedback"),
         "Attach feedback to a saved trace.",
@@ -353,8 +367,7 @@ _PASSTHROUGHS: tuple[_MLflowPassthrough, ...] = (
         "Register an LLM judge in an experiment.",
         "Register a named LLM judge, written as plain-language instructions, in an experiment. "
         "Registering an existing name adds a new version. Use it by name with "
-        "`agentbricks eval --scorer <name>`, `agentbricks eval traces evaluate-local --scorer "
-        "<name>`, or `agentbricks eval traces evaluate --scorers <name>`.\n\n"
+        "`agentbricks eval --scorer <name>` or `agentbricks eval traces score --scorer <name>`.\n\n"
         "The judge model is saved at registration. Without `--model`, MLflow picks its default "
         "judge model for the tracking URI. A judge calls a hosted model when it scores and may "
         "incur cost.",
@@ -534,7 +547,107 @@ def _mlflow_passthrough(group: click.Group, spec: _MLflowPassthrough) -> None:
             # the call is forwarded unchanged.
             view = _help_view(ctx, spec, _installed_mlflow_command(spec.command))
             view.make_context(ctx.info_name, list(mlflow_args), parent=ctx.parent)
-        _run_mlflow_cli(ctx.obj, list(spec.command), mlflow_args)
+        if spec.command not in _FINISHED_COMMANDS:
+            _run_mlflow_cli(ctx.obj, list(spec.command), mlflow_args)
+            return
+        captured = io.StringIO()
+        try:
+            _run_mlflow_cli(ctx.obj, list(spec.command), mlflow_args, capture=captured)
+        except BaseException:
+            sys.stdout.write(captured.getvalue())
+            raise
+        _finish_mlflow_command(ctx.obj, spec.command, mlflow_args, captured.getvalue())
+
+
+# MLflow commands whose output Agent Bricks finishes: JSON for `-o json`, and MLflow UI links.
+_FINISHED_COMMANDS = {
+    ("traces", "search"),
+    ("traces", "get"),
+    ("traces", "log-feedback"),
+    ("traces", "log-expectation"),
+    ("scorers", "register-llm-judge"),
+}
+
+
+def _mlflow_command_params(command: tuple[str, str], arguments: tuple[str, ...]) -> dict[str, Any]:
+    """The option values MLflow parsed from `arguments`, by parameter name."""
+    try:
+        delegate = _installed_mlflow_command(command)
+        parsed = delegate.make_context(command[1], list(arguments), resilient_parsing=True)
+    except (AgentCliError, click.exceptions.ClickException, click.exceptions.Exit):
+        return {}
+    return dict(parsed.params)
+
+
+def _trace_url(client: MLflowEvalClient, trace_id: str | None) -> str | None:
+    """The trace opened in its experiment's traces table, or `None` off Databricks."""
+    ui = client.ui
+    if ui is None or not trace_id:
+        return None
+    try:
+        experiment_id = client.get_trace_experiment_id(trace_id)
+    except Exception:  # The command already succeeded; a missing link must not fail it.
+        return None
+    return ui.traces(experiment_id, trace_id) if experiment_id else None
+
+
+def _finish_mlflow_command(
+    context: EvalContext, command: tuple[str, str], arguments: tuple[str, ...], text: str
+) -> None:
+    """Print an MLflow command's output with links, or as JSON for `-o json`."""
+    params = _mlflow_command_params(command, arguments)
+    client = _client(context)
+    as_json = context.output == "json"
+    if command == ("scorers", "register-llm-judge"):
+        if as_json:
+            render.emit_json(
+                {
+                    "name": params.get("name"),
+                    "experiment_id": params.get("experiment_id")
+                    or os.environ.get("MLFLOW_EXPERIMENT_ID"),
+                    "registered": True,
+                    "message": text.strip(),
+                }
+            )
+        else:
+            sys.stdout.write(text)
+        return
+    if command == ("traces", "search"):
+        experiment_id = params.get("experiment_id") or os.environ.get("MLFLOW_EXPERIMENT_ID")
+        url = client.ui.traces(str(experiment_id)) if client.ui and experiment_id else None
+        label = "View traces in MLflow"
+    else:
+        url = _trace_url(client, params.get("trace_id"))
+        label = "View trace in MLflow"
+    if command in {("traces", "log-feedback"), ("traces", "log-expectation")} and as_json:
+        match = re.search(r"Assessment ID: (\S+)", text)
+        payload: dict[str, Any] = {
+            "trace_id": params.get("trace_id"),
+            "name": params.get("name"),
+            "kind": "feedback" if command[1] == "log-feedback" else "expectation",
+            "assessment_id": match.group(1) if match else None,
+        }
+        if match is None:
+            payload["message"] = text.strip()
+        if url:
+            payload["mlflow_url"] = url
+        render.emit_json(payload)
+        return
+    if as_json:
+        try:
+            data = json.loads(text)
+        except ValueError:
+            sys.stdout.write(text)
+            return
+        if isinstance(data, dict) and url:
+            data["mlflow_url"] = url
+        render.emit_json(data)
+        return
+    sys.stdout.write(text)
+    sys.stdout.flush()
+    # `traces get` prints JSON even as text, so keep its stdout parseable.
+    stream = render.stderr_console() if command == ("traces", "get") else None
+    render.link_line(label, url, con=stream, style=render.MLFLOW_LINK)
 
 
 def _register_passthroughs(group: click.Group) -> None:
@@ -543,12 +656,46 @@ def _register_passthroughs(group: click.Group) -> None:
             _mlflow_passthrough(group, spec)
 
 
-@click.group(name="eval", invoke_without_command=True)
+_DATASET_FORMAT = """\
+Dataset format: a JSONL file with one JSON object per line.
+
+\b
+  inputs         Required object. Its keys are passed to --predict as keyword arguments.
+  expectations   Optional object of ground truth for scorers. Built-in judges such as
+                 `correctness` read `expected_response` or `expected_facts`; Python
+                 scorers receive the whole object as `expectations`.
+
+\b
+  {"inputs": {"question": "What is the capital of France?"}, "expectations": {"expected_facts": ["Paris"]}}
+  {"inputs": {"question": "Is 7 prime?"}, "expectations": {"expected_response": "Yes, 7 is prime."}}
+
+For these records, the predictor is `def predict(question: str) -> str`."""
+
+_EVAL_HELP = f"""Evaluate an agent against a dataset, or score saved traces without rerunning it.
+
+With no subcommand, pass the dataset, predictor, and scorers directly:
+
+\b
+  agentbricks eval --data eval.jsonl --predict agent.eval:predict --scorer agent.eval:matches
+
+Run from the project's Python environment so agent dependencies are available. Evaluation writes
+an MLflow run. The predictor or judge scorers may call hosted models and incur cost.
+
+{_DATASET_FORMAT}
+"""
+
+_DATA_OPTION_HELP = (
+    'JSONL file, one record per line, such as `{"inputs": {"question": "..."}, '
+    '"expectations": {"expected_facts": ["..."]}}`. See "Dataset format" above.'
+)
+
+
+@click.group(name="eval", invoke_without_command=True, help=_EVAL_HELP)
 @click.option(
     "--data",
     type=click.Path(exists=True, dir_okay=False, readable=True, path_type=pathlib.Path),
     default=None,
-    help="JSONL file with one `inputs` / optional `expectations` record per line.",
+    help=_DATA_OPTION_HELP,
 )
 @click.option(
     "--predict", "predict_ref", default=None, help="Project predictor as `module:callable`."
@@ -610,16 +757,6 @@ def evaluation(
     results_csv: pathlib.Path | None,
     threshold_values: tuple[str, ...],
 ) -> None:
-    """Evaluate an agent against a dataset, or score saved traces without rerunning it.
-
-    With no subcommand, pass the dataset, predictor, and scorers directly:
-
-    \b
-      agentbricks eval --data eval.jsonl --predict agent.eval:predict --scorer agent.eval:matches
-
-    Run from the project's Python environment so agent dependencies are available. Evaluation writes
-    an MLflow run. The predictor or judge scorers may call hosted models and incur cost.
-    """
     root = ctx.obj
     context = EvalContext(
         profile=root.profile,
@@ -669,19 +806,22 @@ def evaluation(
         raise click.exceptions.Exit(1)
 
 
-@evaluation.command("validate", short_help="Check dataset shape without running code.")
+@evaluation.command(
+    "validate",
+    short_help="Check dataset shape without running code.",
+    help=f"Validate JSONL shape without importing project code or contacting MLflow.\n\n{_DATASET_FORMAT}",
+)
 @click.option(
     "--data",
     required=True,
     type=click.Path(exists=True, dir_okay=False, readable=True, path_type=pathlib.Path),
-    help="JSONL file with one `inputs` / optional `expectations` record per line.",
+    help=_DATA_OPTION_HELP,
 )
 @click.option(
     "--limit", type=click.IntRange(min=1), default=None, help="Validate only the first N records."
 )
 @click.pass_obj
 def validate(context: EvalContext, data: pathlib.Path, limit: int | None) -> None:
-    """Validate JSONL shape without importing project code or contacting MLflow."""
     records = load_eval_records(data, limit=limit)
     payload = {"valid": True, "record_count": len(records), "data": str(data)}
     if context.output == "json":
@@ -708,18 +848,14 @@ def traces(ctx: click.Context, tracking_uri: str | None, warehouse_id: str | Non
     ctx.obj = _context(ctx.obj, tracking_uri=tracking_uri, warehouse_id=warehouse_id)
 
 
-@traces.command("evaluate-local", short_help="Score saved traces with local scorers.")
-@click.option("--experiment-id", required=True, help="Experiment containing the saved traces.")
+@traces.command("score", short_help="Score saved traces without rerunning the agent.")
 @click.option(
-    "--trace-id", "trace_ids", multiple=True, help="Trace ID to score; repeat for multiple traces."
+    "--run-id",
+    default=None,
+    help="Score every trace in this run, such as the `Run ID` that `agentbricks eval` prints.",
 )
-@click.option("--run-id", default=None, help="Score traces associated with this MLflow run.")
 @click.option(
-    "--max-results",
-    type=click.IntRange(min=1),
-    default=100,
-    show_default=True,
-    help="Most traces to read for `--run-id`.",
+    "--trace-id", "trace_ids", multiple=True, help="Trace to score; repeat for multiple traces."
 )
 @click.option(
     "--scorer",
@@ -727,41 +863,60 @@ def traces(ctx: click.Context, tracking_uri: str | None, warehouse_id: str | Non
     multiple=True,
     required=True,
     help=(
-        "Python scorer as `module:callable`, an MLflow built-in scorer, or a judge registered in "
-        "the experiment. Repeat for multiple scorers."
+        "Python scorer as `module:callable`, an MLflow built-in scorer such as `correctness`, or "
+        "a judge registered in the experiment. Repeat for multiple scorers."
     ),
 )
+@click.option(
+    "--experiment-id",
+    default=None,
+    help="Experiment holding the traces. Defaults to the run's or the first trace's experiment.",
+)
+@click.option(
+    "--max-results",
+    type=click.IntRange(min=1),
+    default=100,
+    show_default=True,
+    help="Most traces to read for `--run-id`.",
+)
 @click.pass_obj
-def evaluate_local_traces(
+def score_traces(
     context: EvalContext,
-    experiment_id: str,
-    trace_ids: tuple[str, ...],
     run_id: str | None,
-    max_results: int,
+    trace_ids: tuple[str, ...],
     scorer_refs: tuple[str, ...],
+    experiment_id: str | None,
+    max_results: int,
 ) -> None:
-    """Score existing traces with local code without rerunning the predictor."""
+    """Score saved traces with any scorer, without rerunning the agent.
+
+    Scores are added to the run the traces came from: with `--run-id`, that run; with `--trace-id`,
+    the traces' run when they all share one, otherwise a new run. Re-running a scorer on the same
+    run replaces its metric, such as `correctness/mean`, with the new value. Judge scorers call a
+    hosted model and may incur cost.
+    """
     output_context = (
         contextlib.redirect_stdout(sys.stderr)
         if context.output == "json"
         else contextlib.nullcontext()
     )
     with output_context:
-        result, selected = _service(context).evaluate_traces(
-            experiment_id,
+        scoring = _service(context).score_traces(
             scorer_refs,
             trace_ids=trace_ids,
             run_id=run_id,
+            experiment_id=experiment_id,
             max_results=max_results,
         )
     failed = not _render_evaluation(
         context,
-        result,
-        record_count=len(selected),
-        experiment_id=experiment_id,
-        trace_ids=[trace.info.trace_id for trace in selected],
+        scoring.result,
+        record_count=len(scoring.traces),
+        experiment_id=scoring.experiment_id,
+        trace_ids=[trace.info.trace_id for trace in scoring.traces],
+        added_to_existing_run=scoring.added_to_existing_run,
     )
-    _log_scorer_error_counts(context, result)
+    _log_scorer_error_counts(context, scoring.result)
     if failed:
         raise click.exceptions.Exit(1)
 
@@ -992,8 +1147,13 @@ def compare(
     if max_regression < 0:
         raise AgentCliError("--max-regression must be zero or greater.")
     client = MLflowEvalClient(context.profile, tracking_uri=tracking_uri or context.tracking_uri)
-    baseline_metrics = client.get_run_metrics(baseline_run_id)
-    candidate_metrics = client.get_run_metrics(candidate_run_id)
+    baseline_metrics, baseline_experiment_id = client.get_run_summary(baseline_run_id)
+    candidate_metrics, candidate_experiment_id = client.get_run_summary(candidate_run_id)
+    links = _comparison_links(
+        client,
+        baseline=(baseline_experiment_id, baseline_run_id),
+        candidate=(candidate_experiment_id, candidate_run_id),
+    )
     if metric not in baseline_metrics or metric not in candidate_metrics:
         raise AgentCliError(f"Metric {metric!r} must exist in both runs.")
     baseline = float(baseline_metrics[metric])
@@ -1030,6 +1190,7 @@ def compare(
     ]
     if warnings:
         payload["warnings"] = warnings
+    payload.update(links)
     if context.output == "json":
         render.emit_json(payload)
     else:
@@ -1061,7 +1222,37 @@ def compare(
             )
         else:
             render.detail(
-                "Evaluation runs", "Regression threshold exceeded", payload, status="FAILED"
+                "Evaluation runs",
+                "Regression threshold exceeded",
+                {key: value for key, value in payload.items() if key not in links},
+                status="FAILED",
             )
+        render.link_line("Compare in MLflow", links.get("mlflow_url"), style=render.MLFLOW_LINK)
+        render.link_line(
+            "Baseline in MLflow", links.get("baseline_mlflow_url"), style=render.MLFLOW_LINK
+        )
+        render.link_line(
+            "Candidate in MLflow", links.get("candidate_mlflow_url"), style=render.MLFLOW_LINK
+        )
     if not passed:
         raise click.exceptions.Exit(1)
+
+
+def _comparison_links(
+    client: MLflowEvalClient, *, baseline: tuple[str, str], candidate: tuple[str, str]
+) -> dict[str, str]:
+    """The MLflow comparison view, or each run's page when the runs are in different experiments."""
+    ui = client.ui
+    if ui is None:
+        return {}
+    if baseline[0] == candidate[0]:
+        # The candidate's page, compared against the baseline: baseline values show beside it.
+        return {
+            "mlflow_url": ui.evaluation_run(
+                candidate[0], candidate[1], compare_to_run_id=baseline[1]
+            )
+        }
+    return {
+        "baseline_mlflow_url": ui.evaluation_run(*baseline),
+        "candidate_mlflow_url": ui.evaluation_run(*candidate),
+    }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import os
 import time
 from collections.abc import Callable, Sequence
@@ -9,6 +10,7 @@ from typing import Any, Optional
 
 from databricks_agentbricks.clients import sdk_session_cache
 from databricks_agentbricks.clients.mlflow_trace_client import MLflowTraceClient
+from databricks_agentbricks.clients.mlflow_ui import MlflowUi, workspace_ui
 from databricks_agentbricks.clients.tracing_client import _mlflow, _workspace_uri
 from databricks_agentbricks.errors import AgentCliError
 from databricks_agentbricks.telemetry import background
@@ -95,14 +97,31 @@ class MLflowEvalClient:
         data: Any,
         scorers: Sequence[Any],
         predict_fn: Callable[..., Any] | None = None,
+        *,
+        run_id: str | None = None,
     ) -> Any:
+        """Run `mlflow.genai.evaluate`, in the existing run `run_id` when given."""
         kwargs: dict[str, Any] = {"data": data, "scorers": list(scorers)}
         if predict_fn is not None:
             kwargs["predict_fn"] = predict_fn
         _send_eval_usage_events_in_background()
-        return self._mlflow_call(
-            "MLflow evaluation failed", lambda: self.module.genai.evaluate(**kwargs)
-        )
+        _skip_mlflow_results_banner()
+        module = self.module
+
+        def evaluate() -> Any:
+            if run_id is None:
+                return module.genai.evaluate(**kwargs)
+            # MLflow scores into the active run, so its metrics and assessments join that run.
+            with module.start_run(run_id=run_id):
+                return module.genai.evaluate(**kwargs)
+
+        return self._mlflow_call("MLflow evaluation failed", evaluate)
+
+    @functools.cached_property
+    def ui(self) -> MlflowUi | None:
+        """Links into the workspace's MLflow UI, or `None` when tracking is not on Databricks."""
+        self.module  # noqa: B018 - installs the sign-in caches the lookup reuses.
+        return workspace_ui(self.tracking_uri)
 
     def _require_experiment_read_access(self, experiment_id: str) -> None:
         module = self.module
@@ -199,11 +218,27 @@ class MLflowEvalClient:
         return str(run.info.experiment_id)
 
     def get_run_metrics(self, run_id: str) -> dict[str, float]:
+        return self.get_run_summary(run_id)[0]
+
+    def get_run_summary(self, run_id: str) -> tuple[dict[str, float], str]:
+        """The run's metrics and the ID of its experiment, from one read."""
         run = self._mlflow_call(
             f"Could not read MLflow run {run_id!r}",
             lambda: self.module.MlflowClient(tracking_uri=self.tracking_uri).get_run(run_id),
         )
-        return dict(run.data.metrics)
+        return dict(run.data.metrics), str(run.info.experiment_id)
+
+    def get_trace_experiment_id(self, trace_id: str) -> str | None:
+        """The experiment a trace was logged to, or `None` for a trace stored outside one."""
+        self.module  # noqa: B018 - sets the tracking URI and sign-in caches first.
+        from mlflow.tracing.client import TracingClient
+
+        info = self._mlflow_call(
+            f"Could not read MLflow trace {trace_id!r}",
+            lambda: TracingClient(tracking_uri=self.tracking_uri).get_trace_info(trace_id),
+        )
+        experiment_id = getattr(info, "experiment_id", None)
+        return str(experiment_id) if experiment_id else None
 
     @property
     def tracks_to_databricks(self) -> bool:
@@ -301,3 +336,21 @@ def _send_eval_usage_events_in_background() -> None:
 
     emit_metric_usage_event.__agentbricks_background__ = True  # ty: ignore[unresolved-attribute]
     harness.emit_metric_usage_event = emit_metric_usage_event  # ty: ignore[invalid-assignment]
+
+
+def _skip_mlflow_results_banner() -> None:
+    """Drop the summary MLflow prints after `evaluate`; Agent Bricks prints its own.
+
+    MLflow's banner links to the experiment's evaluation-runs overview, not the run's page, and
+    reads the run again to build it.
+    """
+    try:
+        from mlflow.genai.evaluation import base
+    except ImportError:
+        return
+    if callable(getattr(base, "display_evaluation_output", None)):
+        base.display_evaluation_output = _no_results_banner  # ty: ignore[invalid-assignment]
+
+
+def _no_results_banner(run_id: str) -> None:
+    del run_id
