@@ -33,6 +33,10 @@ def workspace_client() -> WorkspaceClient:
     return WorkspaceClient(custom_headers=headers)
 
 
+class PostMayHaveAppliedError(TimeoutError):
+    """A POST that failed after it was sent and was not resent, since it may have been applied."""
+
+
 def post_once(api_client: Any, path: str, *, body: dict[str, Any]) -> dict[str, Any]:
     """POST a non-idempotent call once, outside the SDK's retry loop.
 
@@ -43,7 +47,8 @@ def post_once(api_client: Any, path: str, *, body: dict[str, Any]) -> dict[str, 
     Retry-After delay, and a request that was never sent (connection refused, DNS, connect timeout,
     credentials timing out). Errors still surface as the SDK's own exceptions, except that an error
     the SDK would have retried raises the built-in ``TimeoutError`` (chaining it), as the SDK does
-    once its retries run out, so callers catching that still do.
+    once its retries run out, so callers catching that still do. When that request was sent, it is
+    ``PostMayHaveAppliedError``, a ``TimeoutError`` subclass.
     """
     transport = api_client._api_client
     headers = {**api_client._cfg._custom_headers, "User-Agent": transport._user_agent_base}
@@ -62,7 +67,7 @@ def post_once(api_client: Any, path: str, *, body: dict[str, Any]) -> dict[str, 
             elif _never_sent(err):
                 wait = min(10, attempt)
             elif retry_after is not None or _sdk_retries(transport, err):
-                raise TimeoutError(
+                raise PostMayHaveAppliedError(
                     f"POST {path} not resent, since it may have been applied"
                 ) from err
             else:

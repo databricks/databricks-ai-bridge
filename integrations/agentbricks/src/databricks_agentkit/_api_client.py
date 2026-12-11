@@ -25,7 +25,7 @@ from databricks_agentkit._permissions import (
     validate_permission,
 )
 from databricks_agentkit.runtime import model_services, prompt_registry
-from databricks_agentkit.runtime.workspace import post_once
+from databricks_agentkit.runtime.workspace import PostMayHaveAppliedError, post_once
 
 if TYPE_CHECKING:
     from databricks.sdk import WorkspaceClient
@@ -116,6 +116,21 @@ def memory_entry_path(store: str, entry: str) -> str:
     if not entry:
         raise AgentCliError("A memory entry id or resource name is required.")
     return f"{memory_store_path(store)}/entries/{entry}"
+
+
+def _session_item_post_error(exc: Exception, store: str, session_id: str) -> AgentCliError:
+    error = wrap_api_error(exc)
+    if not isinstance(exc, PostMayHaveAppliedError):
+        return error
+    # Re-running an append or pop that already landed adds or removes a second item.
+    return AgentCliError(
+        f"{error.message.rstrip('.')}. The request may have been applied, so it was not resent.",
+        error_code=error.error_code,
+        hint=(
+            "Check the session's items (`agentbricks sessions items list --store "
+            f"{store} --session-id {session_id}`) before re-running the command."
+        ),
+    )
 
 
 def _memory_change_id(value: str, label: str) -> str:
@@ -1008,7 +1023,7 @@ class _AgentBricksApiClient:
                 body={"items": [{"data": item} for item in items]},
             )
         except Exception as exc:  # noqa: BLE001 - normalized to AgentCliError, as _do does
-            raise wrap_api_error(exc) from exc
+            raise _session_item_post_error(exc, store, session_id) from exc
         return _as(models.SessionItemList, response)
 
     def pop_session_item(self, store: str, session_id: str) -> models.PoppedSessionItem:
@@ -1020,7 +1035,7 @@ class _AgentBricksApiClient:
                 body={},
             )
         except Exception as exc:  # noqa: BLE001 - normalized to AgentCliError, as _do does
-            raise wrap_api_error(exc) from exc
+            raise _session_item_post_error(exc, store, session_id) from exc
         return _as(models.PoppedSessionItem, response)
 
     def clear_session_items(self, store: str, session_id: str) -> dict:
