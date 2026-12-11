@@ -178,11 +178,10 @@ def _get_or_create_experiment(
 
 @dataclass(frozen=True)
 class UcTraceDefaults:
-    """The UC location a fresh experiment's traces go to, derived from workspace defaults."""
+    """The UC location a fresh experiment's traces go to, derived from the default catalog."""
 
     catalog: str
     schema: str
-    warehouse_id: str
 
 
 # The schema under the default catalog that fresh experiments' traces are linked to. `default` is
@@ -241,54 +240,17 @@ def _assigned_default_catalog(workspace: Any) -> tuple[Optional[str], Optional[s
     return catalog, None
 
 
-def read_default_warehouse_id(workspace: Any) -> tuple[Optional[str], Optional[str]]:
-    """Read the default SQL warehouse id from the workspace settings API, or a short reason
-    none backs UC tracing.
-
-    The default warehouse is what keeps UC traces knob-less to read: the MLflow UI and the
-    tracing APIs query the UC trace tables through it when no explicit warehouse is given.
-    The setting's value is confirmed against the warehouses API, because a settings value can
-    outlive its warehouse and a gone one must read as "no default" - here on the deploy path and
-    on the read path's default-warehouse fallback alike - rather than crash a read later.
-    """
-    from databricks.sdk.errors import NotFound  # noqa: PLC0415
-
-    try:
-        setting = workspace.settings.default_warehouse_id.get()
-    except NotFound:
-        return None, "the workspace has no default SQL warehouse"
-    except Exception as exc:  # noqa: BLE001 - unreadable means unavailable, never a deploy failure
-        return None, f"the workspace's default SQL warehouse could not be read ({exc})"
-    warehouse_id = getattr(getattr(setting, "string_val", None), "value", None)
-    if not isinstance(warehouse_id, str) or not warehouse_id:
-        return None, "the workspace has no default SQL warehouse"
-    try:
-        workspace.warehouses.get(warehouse_id)
-    except NotFound:
-        return None, f"the workspace's default SQL warehouse {warehouse_id} no longer exists"
-    except Exception as exc:  # noqa: BLE001 - a warehouse the caller cannot even see is unusable
-        return None, f"the workspace's default SQL warehouse could not be read ({exc})"
-    return warehouse_id, None
-
-
 def resolve_uc_trace_defaults(client: Any) -> tuple[Optional[UcTraceDefaults], Optional[str]]:
-    """The workspace's UC tracing defaults when both default catalog and warehouse are available.
+    """The workspace's UC tracing default when a default catalog is available.
 
-    MLflow's UC tracing needs a governed location to write to and a queryable default warehouse
-    to read through, so a workspace missing either keeps the managed (non-UC) trace store.
+    MLflow's UC tracing needs a governed location to write to; reads resolve their own compute
+    (MLflow's managed compute, or an explicit `--warehouse` / env var), so only the catalog
+    gates the link.
     """
     catalog, why_not = _read_default_catalog(client.workspace_client)
     if catalog is None:
         return None, why_not
-    warehouse_id, why_not = read_default_warehouse_id(client.workspace_client)
-    if warehouse_id is None:
-        return None, why_not
-    return (
-        UcTraceDefaults(
-            catalog=catalog, schema=_DEFAULT_CATALOG_TRACE_SCHEMA, warehouse_id=warehouse_id
-        ),
-        None,
-    )
+    return (UcTraceDefaults(catalog=catalog, schema=_DEFAULT_CATALOG_TRACE_SCHEMA), None)
 
 
 # MLflow's v5 locations APIs, reached over REST with the payloads mlflow itself sends: the only
@@ -320,7 +282,7 @@ def _link_uc_trace_location(client: Any, experiment_id: str, defaults: UcTraceDe
     api.do(
         "POST",
         _V5_TRACE_LOCATIONS_ENDPOINT,
-        body={"uc_table_prefix": location, "sql_warehouse_id": defaults.warehouse_id},
+        body={"uc_table_prefix": location},
     )
     api.do(
         "POST",
@@ -403,7 +365,7 @@ def provision_trace_experiment(
 
     An experiment that already exists keeps its recorded trace config unchanged - never a silent
     migration. A freshly created one is linked to its own per-experiment UC trace tables under
-    the workspace's default catalog when both defaults are available (see
+    the workspace's default catalog when one is available (see
     :func:`resolve_uc_trace_defaults`); otherwise it stays a managed workspace experiment and
     ``uc_note`` carries the short reason why. When the post-link re-read cannot confirm where the
     fresh experiment's traces go, a recoverable error is raised instead: the deploy reports it,
@@ -487,7 +449,8 @@ class TracingClient:
 
         Project configuration is resolved by the caller; this client owns only the MLflow operation.
         Resolution is by name, never a workspace-local stored id. A NEWLY created experiment is
-        linked to UC tracing when the workspace defaults allow it (``provision_trace_experiment``).
+        linked to UC tracing when the workspace has a default catalog
+        (``provision_trace_experiment``).
         """
         if not experiment_name:
             return None

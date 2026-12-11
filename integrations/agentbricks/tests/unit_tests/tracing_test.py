@@ -174,37 +174,25 @@ def _setting_not_found():
 def _fake_workspace(
     *,
     catalog="uc_catalog",
-    warehouse="wh-1",
     catalog_error=None,
-    warehouse_error=None,
-    warehouse_get_error=None,
     assigned_catalog=None,
     assignment_error=None,
     workspace_id="6051921418418893",
 ):
     """A fake workspace client: setting GETs, the metastore assignment, and the REST transport.
 
-    A ``*_error`` is raised by that setting's GET instead of a value (the resolver reads the
-    catalog first, then the warehouse), and ``warehouse_get_error`` is raised by the
-    warehouses.get existence check. A value of ``None`` means the setting exists but its string
-    value is empty. ``assigned_catalog``/``assignment_error`` shape the metastore assignment read
-    (the default-catalog fallback), and ``workspace_id`` feeds the table prefix.
+    A ``*_error`` is raised by that read instead of a value (the resolver reads the catalog
+    setting first, then the metastore assignment). A value of ``None`` means the setting exists
+    but its string value is empty. ``assigned_catalog``/``assignment_error`` shape the metastore
+    assignment read (the default-catalog fallback), and ``workspace_id`` feeds the table prefix.
     """
     workspace = mock.Mock()
     workspace.config.workspace_id = workspace_id
-    for field, message, value, error in (
-        ("default_namespace", "namespace", catalog, catalog_error),
-        ("default_warehouse_id", "string_val", warehouse, warehouse_error),
-    ):
-        get = getattr(workspace.settings, field).get
-        if error is not None:
-            get.side_effect = error
-        else:
-            get.return_value = types.SimpleNamespace(
-                **{message: types.SimpleNamespace(value=value)}
-            )
-    if warehouse_get_error is not None:
-        workspace.warehouses.get.side_effect = warehouse_get_error
+    get = workspace.settings.default_namespace.get
+    if catalog_error is not None:
+        get.side_effect = catalog_error
+    else:
+        get.return_value = types.SimpleNamespace(namespace=types.SimpleNamespace(value=catalog))
     if assignment_error is not None:
         workspace.metastores.current.side_effect = assignment_error
     else:
@@ -270,12 +258,12 @@ def _provision(mlflow, workspace=None):
         return tracing_client.provision_trace_experiment(None, client, "/Shared/x")
 
 
-def test_provision_links_a_new_experiment_to_uc_when_both_defaults_exist():
-    # A fresh experiment in a workspace with a default catalog AND default warehouse is linked to
-    # UC under <default catalog>.default through the default warehouse, and the result carries the
-    # linked experiment's per-experiment UC OTEL tables so deploy grants the app MODIFY on them.
-    # The link goes through MLflow's v5 locations API with mlflow's own payloads: CreateLocation
-    # for the per-experiment tables, then the experiment link.
+def test_provision_links_a_new_experiment_to_uc_when_a_default_catalog_exists():
+    # A fresh experiment in a workspace with a default catalog is linked to UC under
+    # <default catalog>.default, and the result carries the linked experiment's per-experiment
+    # UC OTEL tables so deploy grants the app MODIFY on them. The link goes through MLflow's
+    # v5 locations API with mlflow's own payloads: CreateLocation for the per-experiment tables
+    # (no warehouse - reads resolve their own compute), then the experiment link.
     mlflow = mock.Mock()
     mlflow.get_experiment_by_name.side_effect = [  # absent, then the post-link re-read
         None,
@@ -296,7 +284,7 @@ def test_provision_links_a_new_experiment_to_uc_when_both_defaults_exist():
         mock.call(
             "POST",
             "/api/5.0/mlflow/tracing/locations",
-            body={"uc_table_prefix": location, "sql_warehouse_id": "wh-1"},
+            body={"uc_table_prefix": location},
         ),
         mock.call(
             "POST",
@@ -304,6 +292,8 @@ def test_provision_links_a_new_experiment_to_uc_when_both_defaults_exist():
             body={"experiment_id": "eid-new", "uc_table_prefix": location},
         ),
     ]
+    workspace.settings.default_warehouse_id.get.assert_not_called()
+    workspace.warehouses.get.assert_not_called()
     assert result == tracing_mod.ResolvedTraceExperiment(
         experiment_id="eid-new",
         tables=tracing_mod.MLflowTraceTables(
@@ -329,47 +319,6 @@ def test_provision_keeps_a_new_experiment_managed_with_no_default_catalog_set():
     assert result.experiment_id == "eid-1"
     assert result.tables == tracing_mod.MLflowTraceTables()
     assert result.uc_note == "the workspace has no default catalog"
-
-
-def test_provision_keeps_a_new_experiment_managed_with_no_default_warehouse_set():
-    # A default catalog alone is not enough: without a default warehouse the UC traces would not be
-    # knob-less to read, so the experiment stays managed.
-    mlflow = mock.Mock()
-    mlflow.get_experiment_by_name.return_value = None
-    mlflow.create_experiment.return_value = "eid-1"
-    workspace = _fake_workspace(warehouse_error=_setting_not_found())
-    result = _provision(mlflow, workspace)
-    workspace.api_client.do.assert_not_called()
-    assert result.uc_note == "the workspace has no default SQL warehouse"
-
-
-def test_provision_falls_back_when_the_default_warehouse_no_longer_exists():
-    # A settings value can outlive its warehouse: a default that no longer exists is not a
-    # usable default (linking with it would poison every later read), so the experiment stays
-    # managed and the note names the stale id.
-    mlflow = mock.Mock()
-    mlflow.get_experiment_by_name.return_value = None
-    mlflow.create_experiment.return_value = "eid-1"
-    workspace = _fake_workspace(warehouse_get_error=_setting_not_found())
-    result = _provision(mlflow, workspace)
-    workspace.api_client.do.assert_not_called()
-    workspace.warehouses.get.assert_called_once_with("wh-1")
-    assert result.uc_note == "the workspace's default SQL warehouse wh-1 no longer exists"
-
-
-def test_provision_falls_back_when_the_default_warehouse_cannot_be_seen():
-    # A default warehouse the deployer cannot even see is unusable; the reason says the read
-    # failed, with the permission error riding along.
-    mlflow = mock.Mock()
-    mlflow.get_experiment_by_name.return_value = None
-    mlflow.create_experiment.return_value = "eid-1"
-    result = _provision(
-        mlflow, _fake_workspace(warehouse_get_error=PermissionError("cannot see warehouse"))
-    )
-    assert result.tables == tracing_mod.MLflowTraceTables()
-    assert result.uc_note is not None
-    assert "could not be read" in result.uc_note
-    assert "cannot see warehouse" in result.uc_note
 
 
 def test_provision_falls_back_when_setting_reads_fail():
@@ -655,32 +604,32 @@ def test_provision_raises_when_the_link_fails_and_the_reread_stays_unreadable(mo
 def test_resolve_uc_trace_defaults_rejects_legacy_catalogs():
     # A default namespace pointing at the hive metastore is not a UC catalog; hive_metastore and
     # spark_catalog are the names the default-namespace setting itself treats as legacy.
-    client = _defaults_workspace_client(_fake_workspace(catalog="hive_metastore", warehouse="wh-1"))
+    client = _defaults_workspace_client(_fake_workspace(catalog="hive_metastore"))
     defaults, why_not = tracing_client.resolve_uc_trace_defaults(client)
     assert defaults is None
     assert why_not == "the workspace's default catalog is not in Unity Catalog"
 
 
-def test_resolve_uc_trace_defaults_treats_empty_values_as_absent():
-    # The warehouse setting exists but carries an empty value (its unset representation) and the
-    # catalog value is missing entirely: neither is usable, so no defaults.
-    client = _defaults_workspace_client(_fake_workspace(catalog="uc_catalog", warehouse=""))
-    defaults, why_not = tracing_client.resolve_uc_trace_defaults(client)
-    assert defaults is None
-    assert why_not == "the workspace has no default SQL warehouse"
-    client = _defaults_workspace_client(_fake_workspace(catalog=None, warehouse="wh-1"))
+def test_resolve_uc_trace_defaults_treats_an_empty_setting_value_as_absent():
+    # The setting exists but carries an empty value (its unset representation): that falls
+    # through to the metastore assignment, which has no catalog here.
+    client = _defaults_workspace_client(_fake_workspace(catalog=None))
     defaults, why_not = tracing_client.resolve_uc_trace_defaults(client)
     assert defaults is None
     assert why_not == "the workspace has no default catalog"
 
 
-def test_resolve_uc_trace_defaults_returns_catalog_schema_and_warehouse():
-    client = _defaults_workspace_client(_fake_workspace(catalog="uc_catalog", warehouse="wh-1"))
+def test_resolve_uc_trace_defaults_returns_catalog_and_schema():
+    client = _defaults_workspace_client(_fake_workspace(catalog="uc_catalog"))
     defaults, why_not = tracing_client.resolve_uc_trace_defaults(client)
     assert (defaults, why_not) == (
-        tracing_client.UcTraceDefaults(catalog="uc_catalog", schema="default", warehouse_id="wh-1"),
+        tracing_client.UcTraceDefaults(catalog="uc_catalog", schema="default"),
         None,
     )
+    # The warehouse never gates the link: reads resolve their own compute.
+    workspace = _defaults_workspace_client(_fake_workspace(catalog="uc_catalog"))
+    tracing_client.resolve_uc_trace_defaults(workspace)
+    workspace.workspace_client.settings.default_warehouse_id.get.assert_not_called()
 
 
 def test_resolve_uc_trace_defaults_prefers_the_setting_over_the_assignment():
@@ -691,7 +640,7 @@ def test_resolve_uc_trace_defaults_prefers_the_setting_over_the_assignment():
         _defaults_workspace_client(workspace)
     )
     assert (defaults, why_not) == (
-        tracing_client.UcTraceDefaults(catalog="uc_catalog", schema="default", warehouse_id="wh-1"),
+        tracing_client.UcTraceDefaults(catalog="uc_catalog", schema="default"),
         None,
     )
     workspace.metastores.current.assert_not_called()
@@ -704,9 +653,7 @@ def test_resolve_uc_trace_defaults_falls_back_to_the_metastore_assignment():
         _fake_workspace(catalog_error=_setting_not_found(), assigned_catalog="main")
     )
     defaults, why_not = tracing_client.resolve_uc_trace_defaults(client)
-    assert defaults == tracing_client.UcTraceDefaults(
-        catalog="main", schema="default", warehouse_id="wh-1"
-    )
+    assert defaults == tracing_client.UcTraceDefaults(catalog="main", schema="default")
     assert why_not is None
 
 
@@ -1125,37 +1072,41 @@ def test_list_reads_uc_backed_experiment_with_warehouse_from_env(tmp_path, monke
     assert os.environ[_WAREHOUSE_ENV] == "wh-env"
 
 
-def test_list_uc_backed_experiment_requires_a_warehouse(tmp_path, monkeypatch):
-    # A UC-backed target with neither --warehouse nor the env var is a clean error, not a silent
+def test_list_uc_backed_experiment_reads_without_a_warehouse(tmp_path, monkeypatch):
+    # A UC-backed target with neither --warehouse nor the env var still reads: the request is
+    # sent with no warehouse (the workspace's MLflow-managed compute serves it), never a silent
     # fallthrough to the local dev store.
     mlflow = _bound_uc_project(tmp_path)
+    mlflow.search_traces.return_value = []
     monkeypatch.delenv(_WAREHOUSE_ENV, raising=False)
     with mock.patch.object(tracing_mod, "_mlflow", return_value=mlflow):
         result = CliRunner().invoke(
-            tracing_mod.tracing_list, ["--source", str(tmp_path)], obj=_Ctx()
+            tracing_mod.tracing_list, ["--source", str(tmp_path)], obj=_Ctx(output="json")
         )
-    assert result.exit_code != 0
-    assert "requires a SQL warehouse" in result.output
-    mlflow.search_traces.assert_not_called()
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == []
+    mlflow.search_traces.assert_called_once()
 
 
-def test_list_explicit_uc_experiment_requires_a_warehouse(tmp_path, monkeypatch):
-    # An explicit --experiment-name that resolves UC-backed also requires a warehouse.
+def test_list_explicit_uc_experiment_reads_without_a_warehouse(tmp_path, monkeypatch):
+    # An explicit --experiment-name that resolves UC-backed is read the same way: no pre-gate,
+    # no warehouse, no local fallthrough.
     _project(tmp_path)
     monkeypatch.delenv(_WAREHOUSE_ENV, raising=False)
     mlflow = mock.Mock()
     mlflow.get_experiment_by_name.return_value = types.SimpleNamespace(
         experiment_id="eid-uc", tags={_DEST_TAG: "cat.schema"}
     )
+    mlflow.search_traces.return_value = []
     with mock.patch.object(tracing_mod, "_mlflow", return_value=mlflow):
         result = CliRunner().invoke(
             tracing_mod.tracing_list,
             ["--experiment-name", "/Shared/uc", "--source", str(tmp_path)],
-            obj=_Ctx(),
+            obj=_Ctx(output="json"),
         )
-    assert result.exit_code != 0
-    assert "requires a SQL warehouse" in result.output
-    mlflow.search_traces.assert_not_called()
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == []
+    mlflow.search_traces.assert_called_once()
 
 
 def test_get_reads_uc_backed_experiment_through_warehouse(tmp_path, monkeypatch):
@@ -1184,8 +1135,8 @@ def test_get_reads_uc_backed_experiment_through_warehouse(tmp_path, monkeypatch)
 def _uc_read_project(tmp_path, workspace):
     """A project bound to a UC-backed experiment, plus the CLI context reading it.
 
-    The context's client carries ``workspace`` (the fake settings surface), so the read's
-    default-warehouse fallback resolves through it.
+    The context's client carries ``workspace`` (the fake workspace surface), so reads can
+    assert nothing on it is consulted.
     """
     _project(tmp_path, experiment_name="/Shared/uc")
     mlflow = mock.Mock()
@@ -1195,11 +1146,11 @@ def _uc_read_project(tmp_path, workspace):
     return mlflow, _Ctx(output="json", client=_defaults_workspace_client(workspace))
 
 
-def test_list_uc_backed_read_uses_the_default_warehouse_id(tmp_path, monkeypatch):
-    # No --warehouse and no env var: the workspace's default SQL warehouse backs the read - the
-    # same knob-less read deploy's UC default implies. Detection goes through the same helper the
-    # deploy path uses.
-    workspace = _fake_workspace(catalog="uc_catalog", warehouse="wh-default")
+def test_list_uc_backed_read_carries_no_warehouse_without_flag_or_env(tmp_path, monkeypatch):
+    # Mirroring MLflow: with neither --warehouse nor the env var the read is sent with no
+    # warehouse, so the workspace's MLflow-managed compute serves it. Nothing is looked up and
+    # no pre-gate blocks the read.
+    workspace = _fake_workspace()
     mlflow, ctx = _uc_read_project(tmp_path, workspace)
     monkeypatch.delenv(_WAREHOUSE_ENV, raising=False)
     seen = {}
@@ -1212,13 +1163,15 @@ def test_list_uc_backed_read_uses_the_default_warehouse_id(tmp_path, monkeypatch
     with mock.patch.object(tracing_mod, "_mlflow", return_value=mlflow):
         result = CliRunner().invoke(tracing_mod.tracing_list, ["--source", str(tmp_path)], obj=ctx)
     assert result.exit_code == 0, result.output
-    assert seen["warehouse"] == "wh-default"
+    assert seen["warehouse"] is None  # MLflow itself resolves compute when no warehouse is set
     assert json.loads(result.output)[0]["trace_id"] == "tr-uc"
+    workspace.settings.default_warehouse_id.get.assert_not_called()
 
 
-def test_list_explicit_warehouse_wins_over_the_default(tmp_path, monkeypatch):
-    # --warehouse beats the workspace default: no default-warehouse lookup happens at all.
-    workspace = _fake_workspace(catalog="uc_catalog", warehouse="wh-default")
+def test_list_explicit_warehouse_reaches_the_read(tmp_path, monkeypatch):
+    # --warehouse is written to the env var MLflow reads; that is the only channel its read
+    # APIs consume.
+    workspace = _fake_workspace()
     mlflow, ctx = _uc_read_project(tmp_path, workspace)
     monkeypatch.delenv(_WAREHOUSE_ENV, raising=False)
     seen = {}
@@ -1236,12 +1189,11 @@ def test_list_explicit_warehouse_wins_over_the_default(tmp_path, monkeypatch):
         )
     assert result.exit_code == 0, result.output
     assert seen["warehouse"] == "wh-flag"
-    workspace.settings.default_warehouse_id.get.assert_not_called()
 
 
-def test_list_warehouse_env_var_wins_over_the_default(tmp_path, monkeypatch):
-    # MLFLOW_TRACING_SQL_WAREHOUSE_ID beats the workspace default: no lookup happens.
-    workspace = _fake_workspace(catalog="uc_catalog", warehouse="wh-default")
+def test_list_env_var_warehouse_reaches_the_read(tmp_path, monkeypatch):
+    # A preset MLFLOW_TRACING_SQL_WAREHOUSE_ID is left untouched: MLflow reads it itself.
+    workspace = _fake_workspace()
     mlflow, ctx = _uc_read_project(tmp_path, workspace)
     monkeypatch.setenv(_WAREHOUSE_ENV, "wh-env")
     mlflow.search_traces.return_value = [_trace("tr-uc")]
@@ -1250,43 +1202,37 @@ def test_list_warehouse_env_var_wins_over_the_default(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
     assert mlflow.search_traces.call_args.kwargs["locations"] == ["eid-uc"]
     assert os.environ[_WAREHOUSE_ENV] == "wh-env"
-    workspace.settings.default_warehouse_id.get.assert_not_called()
 
 
-def test_list_uc_backed_read_without_any_warehouse_still_errors(tmp_path, monkeypatch):
-    # No --warehouse, no env var, and no detectable default either -> today's clean error, now
-    # also pointing at the default-warehouse option.
-    workspace = _fake_workspace(catalog="uc_catalog", warehouse_error=_setting_not_found())
+@pytest.mark.parametrize(
+    "rejection",
+    [
+        # What MLflow's client maps the backend's "Could not resolve a SQL warehouse ID"
+        # rejection to (both 3.10.1 and 3.18.1), and the newer backend's raw message.
+        "SQL warehouse ID is required for accessing traces in UC tables.\n"
+        "Please set the MLFLOW_TRACING_SQL_WAREHOUSE_ID environment variable.",
+        "sql_warehouse_id is required",
+    ],
+)
+def test_list_reports_no_managed_compute_for_trace_reads_cleanly(tmp_path, monkeypatch, rejection):
+    # With no warehouse and no MLflow-managed compute in the workspace, the backend rejects the
+    # read and MLflow surfaces that as an MlflowException; this CLI converts it into a clean
+    # error (whitespace-normalized full text) instead of a traceback, for both message shapes.
+    from mlflow.exceptions import MlflowException
+
+    workspace = _fake_workspace()
     mlflow, ctx = _uc_read_project(tmp_path, workspace)
     monkeypatch.delenv(_WAREHOUSE_ENV, raising=False)
-    with mock.patch.object(tracing_mod, "_mlflow", return_value=mlflow):
-        result = CliRunner().invoke(tracing_mod.tracing_list, ["--source", str(tmp_path)], obj=ctx)
-    assert result.exit_code != 0
-    assert "requires a SQL warehouse" in result.output
-    assert "default SQL warehouse" in result.output
-    mlflow.search_traces.assert_not_called()
-
-
-def test_list_uc_backed_read_errors_when_the_default_warehouse_is_gone(tmp_path, monkeypatch):
-    # A stale default warehouse (the setting outlived the warehouse) surfaces as this CLI's
-    # clean error naming the id, not as MLflow's traceback from deep inside the read. The full
-    # rendered message and hint are asserted (whitespace-normalized for the terminal wrap), so a
-    # truncated hint cannot pass.
-    workspace = _fake_workspace(
-        catalog="uc_catalog", warehouse="wh-default", warehouse_get_error=_setting_not_found()
-    )
-    mlflow, ctx = _uc_read_project(tmp_path, workspace)
-    monkeypatch.delenv(_WAREHOUSE_ENV, raising=False)
+    mlflow.search_traces.side_effect = MlflowException(rejection)
     with mock.patch.object(tracing_mod, "_mlflow", return_value=mlflow):
         result = CliRunner().invoke(tracing_mod.tracing_list, ["--source", str(tmp_path)], obj=ctx)
     assert result.exit_code != 0
     assert " ".join(result.output.split()) == (
-        "error: Reading traces from a UC-backed experiment requires a SQL warehouse."
-        " help: The workspace's default SQL warehouse wh-default no longer exists."
-        " Pass `--warehouse <id>` or set MLFLOW_TRACING_SQL_WAREHOUSE_ID to an"
-        " existing warehouse."
+        "error: This workspace has no MLflow-managed compute for trace reads."
+        " help: Pass `--warehouse <id>` or set MLFLOW_TRACING_SQL_WAREHOUSE_ID to"
+        " read UC-backed traces."
     )
-    mlflow.search_traces.assert_not_called()
+    mlflow.search_traces.assert_called_once()
 
 
 def test_list_reports_a_nonexistent_explicit_warehouse_cleanly(tmp_path, monkeypatch):
@@ -1296,7 +1242,7 @@ def test_list_reports_a_nonexistent_explicit_warehouse_cleanly(tmp_path, monkeyp
     # cannot pass.
     from databricks.sdk.errors.platform import ResourceDoesNotExist
 
-    workspace = _fake_workspace(catalog="uc_catalog", warehouse="wh-default")
+    workspace = _fake_workspace()
     mlflow, ctx = _uc_read_project(tmp_path, workspace)
     monkeypatch.delenv(_WAREHOUSE_ENV, raising=False)
     mlflow.search_traces.side_effect = ResourceDoesNotExist("SQL warehouse wh-gone does not exist.")
@@ -1316,10 +1262,11 @@ def test_list_reports_a_nonexistent_explicit_warehouse_cleanly(tmp_path, monkeyp
     workspace.warehouses.get.assert_not_called()  # an explicit id is never pre-validated
 
 
-def test_list_managed_read_never_looks_up_the_default_warehouse_id(tmp_path, monkeypatch):
-    # A managed (non-UC) experiment returns before the fallback, so the settings lookup never runs.
+def test_list_managed_read_needs_no_warehouse(tmp_path, monkeypatch):
+    # A managed (non-UC) experiment never touches compute: the read works with no flag, no env,
+    # and no warehouse resolution at all.
     _project(tmp_path, experiment_name="/Shared/agentbricks_traces/demo")
-    workspace = _fake_workspace(catalog="uc_catalog", warehouse="wh-default")
+    workspace = _fake_workspace()
     mlflow = mock.Mock()
     mlflow.get_experiment_by_name.return_value = mock.Mock(experiment_id="p1", tags={})
     mlflow.search_traces.return_value = [_trace("tr-1")]
@@ -1332,7 +1279,7 @@ def test_list_managed_read_never_looks_up_the_default_warehouse_id(tmp_path, mon
         )
     assert result.exit_code == 0, result.output
     assert json.loads(result.output)[0]["trace_id"] == "tr-1"
-    workspace.settings.default_warehouse_id.get.assert_not_called()
+    assert os.environ.get(_WAREHOUSE_ENV) is None
 
 
 def test_list_empty_when_no_experiment_exists(tmp_path: pathlib.Path):

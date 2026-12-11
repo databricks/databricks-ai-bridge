@@ -309,7 +309,7 @@ class TracingProvisioner:
     def reconcile(self, ctx: ResourceContext) -> TracingState:
         """Get-or-create the experiment bound in agent.toml and wire the two env vars the runtime reads.
 
-        A NEWLY created experiment is linked to UC tracing when the workspace's defaults allow it,
+        A NEWLY created experiment is linked to UC tracing when the workspace has a default catalog,
         and a note explains why not otherwise; an experiment that already exists is never relinked.
         Resolved by experiment NAME (never a stored id), and nothing is written back to agent.toml.
         (`agentbricks dev` traces to a local MLflow server instead and never touches this experiment.)

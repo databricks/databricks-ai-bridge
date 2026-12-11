@@ -88,9 +88,11 @@ class TracingService:
         self._targets = targets
 
     def list(self, request: TraceReadRequest, limit: int) -> TraceListResult:
-        warehouse_id = self._mlflow.resolve_warehouse_id(request.warehouse_id)
+        # Resolving also writes an explicit --warehouse into the env var MLflow reads; with
+        # neither, the read carries no warehouse and MLflow's managed compute serves it.
+        self._mlflow.resolve_warehouse_id(request.warehouse_id)
         with self._targets.resolve(
-            request.source, request.experiment_name, request.experiment_id, warehouse_id
+            request.source, request.experiment_name, request.experiment_id
         ) as target:
             traces = (
                 self._mlflow.search_traces(target.experiment_id, limit)
@@ -111,16 +113,16 @@ class TracingService:
         trace_id: str,
         on_warning: Callable[[str, str | None], None] | None = None,
     ) -> TraceGetResult:
-        warehouse_id = self._mlflow.resolve_warehouse_id(request.warehouse_id)
+        self._mlflow.resolve_warehouse_id(request.warehouse_id)
         with self._targets.resolve(
-            request.source, request.experiment_name, request.experiment_id, warehouse_id
+            request.source, request.experiment_name, request.experiment_id
         ) as target:
             # Surface a failed local read server before the workspace fallback. The fallback may
             # raise or find no trace, in which case there is no result to carry the warning.
             if target.warning and on_warning:
                 on_warning(target.warning, target.help)
             if target.tracking_uri is None:
-                self._mlflow.select_fallback_workspace(warehouse_id)
+                self._mlflow.select_fallback_workspace()
             trace = self._mlflow.get_trace(trace_id)
             if trace is None:
                 raise AgentCliError(f"No trace found with id {trace_id!r}.")
