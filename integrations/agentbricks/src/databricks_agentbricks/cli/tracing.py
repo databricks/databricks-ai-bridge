@@ -17,10 +17,10 @@ from databricks_agentbricks.clients.tracing_client import (
     ResolvedTraceExperiment,
     TraceTable,
     TraceTableKind,
-    _default_warehouse,
     _mlflow,
     _set_tracking_uri,
     create_experiment_idempotent,
+    read_default_warehouse_id,
     uc_trace_tables,
 )
 from databricks_agentbricks.errors import AgentCliError
@@ -79,7 +79,7 @@ def _build_mlflow_trace_client(obj) -> MLflowTraceClient:
         # both unset and the experiment is UC-backed; failures are handled by the client.
         provider = getattr(obj, "api_client_provider", None)
         client = provider.get() if provider is not None else obj.client()
-        return _default_warehouse(client.workspace_client)[0]
+        return read_default_warehouse_id(client.workspace_client)[0]
 
     return MLflowTraceClient(
         obj.profile,

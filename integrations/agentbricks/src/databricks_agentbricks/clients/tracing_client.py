@@ -7,6 +7,7 @@ the tracing provisioner.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -14,6 +15,7 @@ from typing import Any, Optional
 
 from databricks_agentbricks.clients.api_client_provider import ApiClientProvider
 from databricks_agentbricks.clients.apps_client import AppsClient
+from databricks_agentbricks.errors import AgentCliError
 
 
 class TraceTableKind(str, Enum):
@@ -137,8 +139,9 @@ class ResolvedTraceExperiment:
 
     experiment_id: str
     tables: MLflowTraceTables
-    # Why a NEWLY created experiment was left a managed workspace experiment instead of being
-    # linked to UC; set only on the create path, so an unchanged experiment carries no note.
+    # Outcome of linking a NEWLY created experiment to UC, set only on the create path (so an
+    # unchanged experiment carries no note): why it stayed a managed workspace experiment, or a
+    # warning that the link landed despite reporting an error.
     uc_note: Optional[str] = None
 
 
@@ -192,8 +195,9 @@ _DEFAULT_CATALOG_TRACE_SCHEMA = "default"
 _LEGACY_CATALOG_NAMES = frozenset({"hive_metastore", "spark_catalog"})
 
 
-def _default_catalog(workspace: Any) -> tuple[Optional[str], Optional[str]]:
-    """The workspace's default catalog, or a short reason it can't back UC tracing.
+def _read_default_catalog(workspace: Any) -> tuple[Optional[str], Optional[str]]:
+    """Read the default catalog from the workspace settings API, or a short reason it can't
+    back UC tracing.
 
     Both are None-safe for every oddity the API can return (unset setting, non-string value); a
     read failure is a reason, never an exception, so a deploy never fails over detection.
@@ -215,8 +219,9 @@ def _default_catalog(workspace: Any) -> tuple[Optional[str], Optional[str]]:
     return catalog, None
 
 
-def _default_warehouse(workspace: Any) -> tuple[Optional[str], Optional[str]]:
-    """The workspace's default SQL warehouse, or a short reason none backs UC tracing.
+def read_default_warehouse_id(workspace: Any) -> tuple[Optional[str], Optional[str]]:
+    """Read the default SQL warehouse id from the workspace settings API, or a short reason
+    none backs UC tracing.
 
     The default warehouse is what keeps UC traces knob-less to read: the MLflow UI and the
     tracing APIs query the UC trace tables through it when no explicit warehouse is given.
@@ -241,10 +246,10 @@ def resolve_uc_trace_defaults(client: Any) -> tuple[Optional[UcTraceDefaults], O
     MLflow's UC tracing needs a governed location to write to and a queryable default warehouse
     to read through, so a workspace missing either keeps the managed (non-UC) trace store.
     """
-    catalog, why_not = _default_catalog(client.workspace_client)
+    catalog, why_not = _read_default_catalog(client.workspace_client)
     if catalog is None:
         return None, why_not
-    warehouse_id, why_not = _default_warehouse(client.workspace_client)
+    warehouse_id, why_not = read_default_warehouse_id(client.workspace_client)
     if warehouse_id is None:
         return None, why_not
     return (
@@ -271,17 +276,58 @@ def _link_uc_trace_location(mlflow: Any, experiment_id: str, defaults: UcTraceDe
     )
 
 
-def _linked_tables(mlflow: Any, name: str) -> MLflowTraceTables:
-    """Re-read the experiment's UC table tags, or empty tables when the read itself fails.
+# Retries for re-reading a just-linked experiment's UC table tags before the link outcome is
+# declared unresolvable: the tags drive the app's table grants, so a flaky read gets a bounded
+# converge loop (the same shape as the CLI's other retry paths) instead of silently dropping them.
+_LINKED_TABLE_READ_ATTEMPTS = 3
+_LINKED_TABLE_READ_RETRY_S = 1.0
+
+
+def _linked_tables(mlflow: Any, name: str) -> tuple[Optional[MLflowTraceTables], Optional[str]]:
+    """Re-read the experiment's UC table tags, plus why the read failed when it stayed unconfirmed.
 
     The link stamps the tags; the re-read turns them into the tables that drive the app's grants.
-    A flaky re-read must not turn a settled outcome into a deploy failure.
+    Tables are returned only once the read confirms them (empty = the experiment is managed); an
+    unconfirmed read returns no tables with the last failure, so it can never be mistaken for a
+    confirmed managed experiment - the link outcome is then unknown to the caller.
     """
-    try:
-        linked = mlflow.get_experiment_by_name(name)
-    except Exception:  # noqa: BLE001 - best-effort re-read, never a deploy failure
-        return MLflowTraceTables()
-    return uc_trace_tables(linked) if linked else MLflowTraceTables()
+    read_error: Optional[str] = None
+    for attempt in range(_LINKED_TABLE_READ_ATTEMPTS):
+        read_error = None
+        try:
+            linked = mlflow.get_experiment_by_name(name)
+        except Exception as exc:  # noqa: BLE001 - retried here, then reported by the caller
+            linked, read_error = None, str(exc)
+        if linked is not None:
+            return uc_trace_tables(linked), None
+        # The experiment was created moments ago, so a read returning nothing is as unconfirmed
+        # as one that errors.
+        read_error = read_error or "the experiment was not visible"
+        if attempt + 1 < _LINKED_TABLE_READ_ATTEMPTS:
+            time.sleep(_LINKED_TABLE_READ_RETRY_S)
+    return None, read_error
+
+
+def _unresolved_link_error(
+    location: str, link_error: Optional[Exception], read_error: str
+) -> AgentCliError:
+    """The recoverable error for a fresh experiment whose UC tables stayed unreadable.
+
+    What is known differs - the link call succeeded, or it only raised - so the message says
+    which. Both end the same way: the experiment already exists, so rerunning the deploy reads
+    its settled tags and applies the grants (keeping the experiment managed if the link never
+    landed), instead of the deploy guessing where its traces go.
+    """
+    rerun = "; rerunning `agentbricks deploy` finishes the setup"
+    if link_error is None:
+        return AgentCliError(
+            f"linking the experiment to {location} succeeded, but its UC trace tables could "
+            f"not be read back ({read_error}){rerun}"
+        )
+    return AgentCliError(
+        f"linking the experiment to {location} failed ({link_error}) and its UC trace tables "
+        f"could not be read back ({read_error}){rerun}"
+    )
 
 
 def provision_trace_experiment(
@@ -292,7 +338,9 @@ def provision_trace_experiment(
     An experiment that already exists keeps its recorded trace config unchanged - never a silent
     migration. A freshly created one is linked to UC under the workspace's default catalog when
     both defaults are available (see :func:`resolve_uc_trace_defaults`); otherwise it stays a
-    managed workspace experiment and ``uc_note`` carries the short reason why.
+    managed workspace experiment and ``uc_note`` carries the short reason why. When the post-link
+    re-read cannot confirm where the fresh experiment's traces go, a recoverable error is raised
+    instead: the deploy reports it, and a rerun finishes the setup from the settled tags.
     """
     mlflow = _mlflow()
     _set_tracking_uri(mlflow, profile)
@@ -306,30 +354,39 @@ def provision_trace_experiment(
             tables=MLflowTraceTables(),
             uc_note=why_not,
         )
+    link_error: Optional[Exception] = None
     try:
         _link_uc_trace_location(mlflow, provision.experiment_id, defaults)
-    except Exception as exc:  # noqa: BLE001 - the deploy continues whether or not the link landed
+    except Exception as exc:  # noqa: BLE001 - whether the link landed is decided by the re-read
         # The link can raise after it already landed (e.g. while the warehouse builds the GenAI
-        # views). A landed link still needs its table grants, so a non-empty re-read is treated as
-        # linked; only a truly unlinked experiment falls back to the managed trace store.
-        tables = _linked_tables(mlflow, name)
+        # views), so the re-read - not the call's outcome - decides what the experiment now is.
+        link_error = exc
+    tables, read_error = _linked_tables(mlflow, name)
+    if tables is None:
+        assert read_error is not None  # the retry loop records the last failure before giving up
+        raise _unresolved_link_error(
+            f"{defaults.catalog}.{defaults.schema}", link_error, read_error
+        ) from link_error
+    if link_error is not None:
         if tables:
+            # A landed link still needs its table grants, so the tables are returned with a
+            # warning about the link rather than a managed-store fallback.
             return ResolvedTraceExperiment(
                 experiment_id=provision.experiment_id,
                 tables=tables,
                 uc_note=(
                     f"linking the experiment to {defaults.catalog}.{defaults.schema} reported "
-                    f"an error ({exc}); the experiment is UC-linked"
+                    f"an error ({link_error}); the experiment is UC-linked"
                 ),
             )
         return ResolvedTraceExperiment(
             experiment_id=provision.experiment_id,
             tables=MLflowTraceTables(),
-            uc_note=f"linking the experiment to {defaults.catalog}.{defaults.schema} failed ({exc})",
+            uc_note=f"linking the experiment to {defaults.catalog}.{defaults.schema} failed ({link_error})",
         )
     return ResolvedTraceExperiment(
         experiment_id=provision.experiment_id,
-        tables=_linked_tables(mlflow, name),
+        tables=tables,
     )
 
 
