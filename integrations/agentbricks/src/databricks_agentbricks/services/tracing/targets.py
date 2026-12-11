@@ -36,7 +36,6 @@ class TraceTargetResolver:
         source: pathlib.Path,
         experiment_name: Optional[str],
         experiment_id: Optional[str],
-        warehouse_id: Optional[str],
     ) -> Iterator[TraceReadTarget]:
         if experiment_id or experiment_name:
             self._mlflow.select_workspace()
@@ -57,7 +56,6 @@ class TraceTargetResolver:
                         hint="Check the name, or omit it to use this project's experiment.",
                     )
                 resolved_id = experiment.experiment_id
-            self._mlflow.require_warehouse_for_uc_read(experiment, warehouse_id)
             yield TraceReadTarget(self._mlflow.workspace_uri, resolved_id)
             return
 
@@ -73,7 +71,6 @@ class TraceTargetResolver:
             except Exception:
                 experiment = None
             if experiment is not None:
-                self._mlflow.require_warehouse_for_uc_read(experiment, warehouse_id)
                 yield TraceReadTarget(self._mlflow.workspace_uri, experiment.experiment_id)
                 return
 

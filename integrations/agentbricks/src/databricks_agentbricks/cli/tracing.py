@@ -72,10 +72,7 @@ def build_tracing_service(obj) -> TracingService:
 
 
 def _build_mlflow_trace_client(obj) -> MLflowTraceClient:
-    return MLflowTraceClient(
-        obj.profile,
-        mlflow_loader=_mlflow,
-    )
+    return MLflowTraceClient(obj.profile, mlflow_loader=_mlflow)
 
 
 def _check_experiment_flags(
@@ -103,9 +100,9 @@ def _experiment_read_options(command):
         "--warehouse",
         "warehouse_id",
         default=None,
-        help="SQL warehouse id used to read traces from a UC-backed experiment (required for UC "
-        "experiments; ignored for managed). Falls back to the MLFLOW_TRACING_SQL_WAREHOUSE_ID "
-        "env var.",
+        help="SQL warehouse id used to read traces from a UC-backed experiment. Falls back to "
+        "the MLFLOW_TRACING_SQL_WAREHOUSE_ID env var; with neither, MLflow's managed compute "
+        "serves the read when the workspace has it. Ignored for managed experiments.",
     )(command)
     command = click.option(
         "--experiment-id",
@@ -235,7 +232,8 @@ def tracing_list(obj, experiment_name, experiment_id, warehouse_id, limit, sourc
     neither, this project's experiment is read: the **workspace** one if it's been provisioned (by
     `agentbricks deploy`), otherwise the local `agentbricks dev` store (``.agentbricks/mlflow.db``), so a not-yet-deployed
     dev run's traces still show up here (tagged "(local dev)"). Nothing traced anywhere yet lists
-    nothing. A UC-backed experiment is read through a SQL warehouse (``--warehouse``).
+    nothing. A UC-backed experiment is read through MLflow's managed compute when the workspace
+    has it, and otherwise through ``--warehouse`` or the MLFLOW_TRACING_SQL_WAREHOUSE_ID env var.
     """
     _check_experiment_flags(experiment_name, experiment_id)
     result = build_tracing_service(obj).list(
@@ -261,7 +259,8 @@ def tracing_get(obj, trace_id, experiment_name, experiment_id, warehouse_id, sou
     Reads from the same place as `agentbricks tracing list`: an explicit ``--experiment-name`` /
     ``--experiment-id`` targets that workspace store and must name one that exists (errors otherwise);
     otherwise this project's workspace experiment if provisioned, else its local `agentbricks dev` store.
-    A UC-backed experiment is read through a SQL warehouse (``--warehouse``).
+    A UC-backed experiment is read through MLflow's managed compute when the workspace has it,
+    and otherwise through ``--warehouse`` or the MLFLOW_TRACING_SQL_WAREHOUSE_ID env var.
     """
     _check_experiment_flags(experiment_name, experiment_id)
     result = build_tracing_service(obj).get(

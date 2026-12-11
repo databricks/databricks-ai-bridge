@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any, Optional
 
 from databricks_agentbricks.clients.tracing_client import _mlflow, _workspace_uri
 from databricks_agentbricks.errors import AgentCliError
 
-_UC_TRACE_TAG = "mlflow.experiment.databricksTraceDestinationPath"
 _SQL_WAREHOUSE_ENV = "MLFLOW_TRACING_SQL_WAREHOUSE_ID"
 
 
@@ -24,14 +24,73 @@ def _get_experiment_by_id(mlflow: Any, experiment_id: str) -> Any | None:
         raise
 
 
+def _missing_warehouse_error(exc: Exception) -> Optional[AgentCliError]:
+    """A clean error for MLflow escaping a nonexistent-warehouse NotFound, else None.
+
+    MLflow resolves the configured warehouse against the warehouses API inside its reads and
+    lets the SDK's NotFound surface as a traceback; its message names the warehouse, which is
+    how a warehouse NotFound is told apart from an unrelated one.
+    """
+    if "SQL warehouse" not in str(exc):
+        return None
+    return AgentCliError(
+        f"{str(exc).rstrip('.')}. Pass `--warehouse <id>` or set {_SQL_WAREHOUSE_ENV} to an "
+        "existing warehouse.",
+    )
+
+
+def _no_managed_compute_error(exc: Exception) -> Optional[AgentCliError]:
+    """A clean error for a UC read the backend rejected for having no warehouse, else None.
+
+    With neither `--warehouse` nor the env var the read is sent with no warehouse, so the
+    workspace's MLflow-managed compute serves it; a workspace without one rejects the read.
+    MLflow surfaces that (or pre-maps it) as an MlflowException whose message names the SQL
+    warehouse requirement, which is how it is told apart from unrelated errors.
+    """
+    text = str(exc)
+    if not (
+        "SQL warehouse ID is required for accessing traces in UC tables" in text
+        or "sql_warehouse_id is required" in text
+        or "Could not resolve a SQL warehouse ID" in text
+    ):
+        return None
+    return AgentCliError(
+        "This workspace has no MLflow-managed compute for trace reads.",
+        hint=f"Pass `--warehouse <id>` or set {_SQL_WAREHOUSE_ENV} to read UC-backed traces.",
+    )
+
+
+@contextmanager
+def _clean_warehouse_errors() -> Iterator[None]:
+    """Run one MLflow read, converting warehouse failures into clean CLI errors.
+
+    A read fails over the warehouse in two ways: the configured warehouse does not exist (the
+    SDK's NotFound escapes MLflow's warehouse check), or no warehouse was configured and the
+    workspace has no MLflow-managed compute to serve the read (MLflow surfaces the backend's
+    rejection). Only these convert; everything else passes through unchanged.
+    """
+    from databricks.sdk.errors import NotFound  # noqa: PLC0415
+    from mlflow.exceptions import MlflowException  # noqa: PLC0415
+
+    try:
+        yield
+    except NotFound as exc:
+        error = _missing_warehouse_error(exc)
+        if error is not None:
+            raise error from exc
+        raise
+    except MlflowException as exc:
+        error = _no_managed_compute_error(exc)
+        if error is not None:
+            raise error from exc
+        raise
+
+
 class MLflowTraceClient:
     """Keep MLflow's profile, tracking URI, and warehouse effects behind one adapter."""
 
     def __init__(
-        self,
-        profile: Optional[str],
-        *,
-        mlflow_loader: Callable[[], Any] = _mlflow,
+        self, profile: Optional[str], *, mlflow_loader: Callable[[], Any] = _mlflow
     ) -> None:
         self._profile = profile
         self._mlflow_loader = mlflow_loader
@@ -66,27 +125,27 @@ class MLflowTraceClient:
         return self.module.get_experiment_by_name(experiment_name)
 
     def search_traces(self, experiment_id: str, limit: int) -> list[Any]:
-        return self.module.search_traces(
-            locations=[experiment_id], max_results=limit, return_type="list"
-        )
+        with _clean_warehouse_errors():
+            return self.module.search_traces(
+                locations=[experiment_id], max_results=limit, return_type="list"
+            )
 
     def get_trace(self, trace_id: str) -> Any | None:
-        return self.module.get_trace(trace_id)
+        with _clean_warehouse_errors():
+            return self.module.get_trace(trace_id)
 
     def resolve_warehouse_id(self, warehouse_id: Optional[str]) -> Optional[str]:
-        return warehouse_id or os.environ.get(_SQL_WAREHOUSE_ENV)
+        """The read warehouse, mirroring MLflow's own resolution: the flag, else the env var.
 
-    def require_warehouse_for_uc_read(self, experiment: Any, warehouse_id: Optional[str]) -> None:
-        if _UC_TRACE_TAG not in (getattr(experiment, "tags", None) or {}):
-            return
+        With neither, the read is sent with no warehouse and the workspace's MLflow-managed
+        compute serves it (or the backend rejects it, which the read boundary converts). An
+        explicit flag is written back to the env var because that is the only channel MLflow's
+        read APIs read.
+        """
         if warehouse_id is None:
-            raise AgentCliError(
-                "Reading traces from a UC-backed experiment requires a SQL warehouse.",
-                hint=f"Pass --warehouse <id> (or set {_SQL_WAREHOUSE_ENV}).",
-            )
+            return os.environ.get(_SQL_WAREHOUSE_ENV)
         os.environ[_SQL_WAREHOUSE_ENV] = warehouse_id
+        return warehouse_id
 
-    def select_fallback_workspace(self, warehouse_id: Optional[str]) -> None:
+    def select_fallback_workspace(self) -> None:
         self.select_workspace()
-        if warehouse_id:
-            os.environ[_SQL_WAREHOUSE_ENV] = warehouse_id

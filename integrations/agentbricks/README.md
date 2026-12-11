@@ -267,7 +267,14 @@ To exercise the agent (locally under `agentbricks dev` or once deployed), `agent
 it an HTTP request. MLflow tracing is on by default (`agentbricks init` binds a default
 `/Shared/agentbricks_traces/<project>` experiment): `agentbricks dev` traces to a local MLflow server under
 `.agentbricks/` and `agentbricks deploy` to the bound workspace experiment; `agentbricks tracing list` shows the
-available traces.
+available traces. When the workspace has a default catalog, `agentbricks deploy` stores a newly created
+experiment's traces in Unity Catalog under `<default catalog>.default`, in that experiment's own trace tables (the
+experiment id stays the identifier); when the workspace has no default catalog, when detection fails, or when
+linking fails, traces stay in the workspace MLflow store; a link whose outcome cannot be confirmed is reported as a
+recoverable error instead, and rerunning `agentbricks deploy` finishes the setup. UC-backed traces are read through
+MLflow's managed compute when the workspace has it, and otherwise through `agentbricks tracing list --warehouse
+<id>` or the `MLFLOW_TRACING_SQL_WAREHOUSE_ID` env var. An experiment that already exists is never relinked: it
+keeps its current storage configuration, UC-backed or managed.
 
 ## Coding-agent workflow skills
 

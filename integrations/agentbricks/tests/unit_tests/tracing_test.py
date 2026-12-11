@@ -16,6 +16,7 @@ from unittest import mock
 
 import pytest
 from click.testing import CliRunner
+from databricks.sdk.errors import Cancelled, InternalError, NotFound, PermissionDenied
 
 from databricks_agentbricks.cli import tracing as tracing_mod
 from databricks_agentbricks.clients import local_tracing_client, mlflow_trace_client, tracing_client
@@ -37,13 +38,14 @@ def _not_found_exc():
 class _Ctx:
     """Stand-in for CliContext: tracing reads .profile / .output, and .client() for the list default."""
 
-    def __init__(self, output: str = "text", profile=None, user="me@example.com"):
+    def __init__(self, output: str = "text", profile=None, user="me@example.com", client=None):
         self.output = output
         self.profile = profile
         self._user = user
+        self._client = client
 
     def client(self):
-        return mock.Mock(current_user=self._user, host="https://ws")
+        return self._client or mock.Mock(current_user=self._user, host="https://ws")
 
 
 def _project(tmp_path: pathlib.Path, *, experiment_name: str | None = None):
@@ -156,6 +158,691 @@ def test_create_experiment_idempotent_returns_uc_tables():
     mlflow.create_experiment.assert_not_called()
 
 
+# --- provision_trace_experiment: UC-based tracing by default --------------------------
+#
+# The fixtures below carry the SHARED schema-table tags (mlflow_experiment_trace_* tables, 2-part
+# catalog.schema destination) that the v4 link stamps; they stand in for the existing
+# experiments a workspace already holds. New provisioning links per-experiment table-prefix
+# locations instead (see _prefix_linked_experiment).
+
+
+def _setting_not_found():
+    """The SDK NotFound error the platform raises for an unset setting or an unavailable API."""
+    from databricks.sdk.errors import NotFound
+
+    return NotFound("not found")
+
+
+def _fake_workspace(
+    *,
+    catalog="uc_catalog",
+    catalog_error=None,
+    assigned_catalog=None,
+    assignment_error=None,
+    workspace_id="6051921418418893",
+):
+    """A fake workspace client: setting GETs, the metastore assignment, and the REST transport.
+
+    A ``*_error`` is raised by that read instead of a value (the resolver reads the catalog
+    setting first, then the metastore assignment). A value of ``None`` means the setting exists
+    but its string value is empty. ``assigned_catalog``/``assignment_error`` shape the metastore
+    assignment read (the default-catalog fallback), and ``workspace_id`` feeds the table prefix.
+    """
+    workspace = mock.Mock()
+    workspace.config.workspace_id = workspace_id
+    get = workspace.settings.default_namespace.get
+    if catalog_error is not None:
+        get.side_effect = catalog_error
+    else:
+        get.return_value = types.SimpleNamespace(namespace=types.SimpleNamespace(value=catalog))
+    if assignment_error is not None:
+        workspace.metastores.current.side_effect = assignment_error
+    else:
+        workspace.metastores.current.return_value = types.SimpleNamespace(
+            workspace_id=int(workspace_id) if workspace_id else 0,
+            metastore_id="m-1",
+            default_catalog_name=assigned_catalog,
+        )
+    return workspace
+
+
+def _uc_linked_experiment(experiment_id: str, location: str = "uc_catalog.default"):
+    """An experiment carrying the tags MLflow's v4 schema link stamps (one shared table set)."""
+    return types.SimpleNamespace(
+        experiment_id=experiment_id,
+        tags={
+            _DEST_TAG: location,
+            _SPAN_TAG: f"{location}.mlflow_experiment_trace_otel_spans",
+            _LOG_TAG: f"{location}.mlflow_experiment_trace_otel_logs",
+            _ANNOTATION_TAG: f"{location}.mlflow_experiment_trace_otel_annotations",
+            _UNIFIED_TAG: f"{location}.mlflow_experiment_trace_unified",
+        },
+    )
+
+
+def _prefix_linked_experiment(
+    experiment_id: str, *, workspace_id: str = "6051921418418893", catalog: str = "uc_catalog"
+):
+    """An experiment carrying the tags MLflow's v5 table-prefix link stamps.
+
+    The destination is the 3-part catalog.schema.prefix and the tables are the per-experiment
+    ``{prefix}_otel_*`` ones; the unified-view tag points at the (shared) charts view.
+    """
+    prefix = f"experiment_{workspace_id}_{experiment_id}"
+    location = f"{catalog}.default.{prefix}"
+    return types.SimpleNamespace(
+        experiment_id=experiment_id,
+        tags={
+            _DEST_TAG: location,
+            _SPAN_TAG: f"{location}_otel_spans",
+            _LOG_TAG: f"{location}_otel_logs",
+            _ANNOTATION_TAG: f"{location}_otel_annotations",
+            _UNIFIED_TAG: f"{catalog}.default.mlflow_experiment_trace_unified",
+        },
+    )
+
+
+def _defaults_workspace_client(workspace) -> mock.Mock:
+    """An api client whose workspace client is ``workspace`` (the settings surface under test)."""
+    return mock.Mock(workspace_client=workspace)
+
+
+def _provision(mlflow, workspace=None):
+    """Run provision_trace_experiment with a mocked mlflow module against ``workspace``'s settings.
+
+    The default workspace carries a default catalog (the linking cases); tests covering a
+    fallback reason pass their own. Returns the provisioned result.
+    """
+    if workspace is None:
+        workspace = _fake_workspace()
+    client = _defaults_workspace_client(workspace)
+    with mock.patch.object(tracing_client, "_mlflow", return_value=mlflow):
+        return tracing_client.provision_trace_experiment(None, client, "/Shared/x")
+
+
+def test_provision_links_a_new_experiment_to_uc_when_a_default_catalog_exists():
+    # A fresh experiment in a workspace with a default catalog is linked to UC under
+    # <default catalog>.default, and the result carries the linked experiment's per-experiment
+    # UC OTEL tables so deploy grants the app MODIFY on them. The link goes through MLflow's
+    # v5 locations API with mlflow's own payloads: CreateLocation for the per-experiment tables
+    # (no warehouse - reads resolve their own compute), then the experiment link.
+    mlflow = mock.Mock()
+    mlflow.get_experiment_by_name.side_effect = [  # absent, then the post-link re-read
+        None,
+        _prefix_linked_experiment("eid-new"),
+    ]
+    mlflow.create_experiment.return_value = "eid-new"
+    workspace = _fake_workspace()
+    client = _defaults_workspace_client(workspace)
+    with mock.patch.object(tracing_client, "_mlflow", return_value=mlflow):
+        result = tracing_client.provision_trace_experiment(None, client, "/Shared/x")
+    prefix = "experiment_6051921418418893_eid-new"
+    location = {
+        "catalog_name": "uc_catalog",
+        "schema_name": "default",
+        "table_prefix": prefix,
+    }
+    assert workspace.api_client.do.call_args_list == [
+        mock.call(
+            "POST",
+            "/api/5.0/mlflow/tracing/locations",
+            body={"uc_table_prefix": location},
+        ),
+        mock.call(
+            "POST",
+            "/api/5.0/mlflow/experiments/eid-new/trace-location:link",
+            body={"experiment_id": "eid-new", "uc_table_prefix": location},
+        ),
+    ]
+    workspace.settings.default_warehouse_id.get.assert_not_called()
+    workspace.warehouses.get.assert_not_called()
+    assert result == tracing_mod.ResolvedTraceExperiment(
+        experiment_id="eid-new",
+        tables=tracing_mod.MLflowTraceTables(
+            spans=f"uc_catalog.default.{prefix}_otel_spans",
+            logs=f"uc_catalog.default.{prefix}_otel_logs",
+            annotations=f"uc_catalog.default.{prefix}_otel_annotations",
+            metrics=f"uc_catalog.default.{prefix}_otel_metrics",
+        ),
+    )
+    assert result.uc_note is None
+    client.ensure_workspace_dir.assert_called_once_with("/Shared")
+
+
+def test_provision_keeps_a_new_experiment_managed_with_no_default_catalog_set():
+    # No default catalog anywhere (neither the setting nor the metastore assignment has one) -> the
+    # experiment stays managed, the deploy is not blocked, and the short reason rides along.
+    mlflow = mock.Mock()
+    mlflow.get_experiment_by_name.return_value = None
+    mlflow.create_experiment.return_value = "eid-1"
+    workspace = _fake_workspace(catalog_error=_setting_not_found())
+    result = _provision(mlflow, workspace)
+    workspace.api_client.do.assert_not_called()
+    assert result.experiment_id == "eid-1"
+    assert result.tables == tracing_mod.MLflowTraceTables()
+    assert result.uc_note == "the workspace has no default catalog"
+
+
+def test_provision_falls_back_when_setting_reads_fail():
+    # A detection error (permission, API off, network) is a reason, not an exception: the experiment
+    # stays managed and the deploy proceeds.
+    mlflow = mock.Mock()
+    mlflow.get_experiment_by_name.return_value = None
+    mlflow.create_experiment.return_value = "eid-1"
+    result = _provision(
+        mlflow,
+        _fake_workspace(
+            catalog_error=PermissionError("settings api disabled"),
+            assignment_error=PermissionError("metastores api disabled"),
+        ),
+    )
+    assert result.experiment_id == "eid-1"
+    assert result.uc_note is not None
+    assert "could not be read" in result.uc_note
+
+
+def test_provision_falls_back_when_link_fails(monkeypatch):
+    # Linking is best-effort: when the re-read keeps confirming the experiment carries no UC
+    # tags (e.g. schema permissions or a gated tracing API blocked the link), the managed
+    # experiment is kept and the reason reported, instead of failing the deploy.
+    monkeypatch.setattr(tracing_client.time, "sleep", lambda _: None)
+    attempts = tracing_client._LINKED_TABLE_READ_ATTEMPTS
+    mlflow = mock.Mock()
+    managed = types.SimpleNamespace(experiment_id="eid-1", tags={})  # visible, not UC-linked
+    mlflow.get_experiment_by_name.side_effect = [None, *([managed] * attempts)]
+    mlflow.create_experiment.return_value = "eid-1"
+    workspace = _fake_workspace()
+    workspace.api_client.do.side_effect = RuntimeError("no USE_SCHEMA")
+    result = _provision(mlflow, workspace)
+    assert result.experiment_id == "eid-1"
+    assert result.tables == tracing_mod.MLflowTraceTables()
+    assert result.uc_note is not None
+    assert "uc_catalog.default" in result.uc_note
+    assert mlflow.get_experiment_by_name.call_count == 1 + attempts  # empty reads retried too
+
+
+def test_provision_degrades_to_managed_when_the_locations_api_is_unavailable(monkeypatch):
+    # A workspace whose backend lacks the v5 locations API (preview off, older MLflow) answers
+    # the create with ENDPOINT_NOT_FOUND: the deploy keeps the managed trace store and reports
+    # the short reason instead of failing.
+    monkeypatch.setattr(tracing_client.time, "sleep", lambda _: None)
+    attempts = tracing_client._LINKED_TABLE_READ_ATTEMPTS
+    mlflow = mock.Mock()
+    managed = types.SimpleNamespace(experiment_id="eid-1", tags={})
+    mlflow.get_experiment_by_name.side_effect = [None, *([managed] * attempts)]
+    mlflow.create_experiment.return_value = "eid-1"
+    workspace = _fake_workspace()
+    workspace.api_client.do.side_effect = _setting_not_found()
+    result = _provision(mlflow, workspace)
+    assert result.experiment_id == "eid-1"
+    assert result.tables == tracing_mod.MLflowTraceTables()
+    assert result.uc_note is not None
+    assert "uc_catalog.default" in result.uc_note
+
+
+def test_provision_falls_back_when_the_location_create_fails(monkeypatch):
+    # A create failure of any kind is definitive: the link request never went out, so the
+    # experiment is not UC-linked, and the deploy falls back to managed tracing.
+    monkeypatch.setattr(tracing_client.time, "sleep", lambda _: None)
+    attempts = tracing_client._LINKED_TABLE_READ_ATTEMPTS
+    mlflow = mock.Mock()
+    managed = types.SimpleNamespace(experiment_id="eid-1", tags={})
+    mlflow.get_experiment_by_name.side_effect = [None, *([managed] * attempts)]
+    mlflow.create_experiment.return_value = "eid-1"
+    workspace = _fake_workspace()
+    workspace.api_client.do.side_effect = RuntimeError("no CREATE_TABLE")
+    result = _provision(mlflow, workspace)
+    assert result.tables == tracing_mod.MLflowTraceTables()
+    assert result.uc_note == "linking the experiment to uc_catalog.default failed (no CREATE_TABLE)"
+    # The link call never ran: only the create endpoint was reached.
+    assert [call.args[1] for call in workspace.api_client.do.call_args_list] == [
+        "/api/5.0/mlflow/tracing/locations"
+    ]
+
+
+@pytest.mark.parametrize("rejection", [PermissionDenied("no MODIFY"), NotFound("no experiment")])
+def test_provision_falls_back_when_the_link_call_is_rejected(monkeypatch, rejection):
+    # A 4xx rejection of the link request is definitive (the request cannot have committed),
+    # so with the re-read confirming no UC tags the deploy falls back to managed tracing.
+    monkeypatch.setattr(tracing_client.time, "sleep", lambda _: None)
+    attempts = tracing_client._LINKED_TABLE_READ_ATTEMPTS
+    mlflow = mock.Mock()
+    managed = types.SimpleNamespace(experiment_id="eid-1", tags={})
+    mlflow.get_experiment_by_name.side_effect = [None, *([managed] * attempts)]
+    mlflow.create_experiment.return_value = "eid-1"
+    workspace = _fake_workspace()
+    workspace.api_client.do.side_effect = [None, rejection]  # create ok, link rejected
+    result = _provision(mlflow, workspace)
+    assert result.tables == tracing_mod.MLflowTraceTables()
+    assert result.uc_note == f"linking the experiment to uc_catalog.default failed ({rejection})"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [InternalError("db down"), TimeoutError("timed out"), Cancelled("client closed")],
+)
+def test_provision_raises_when_an_ambiguous_link_failure_leaves_no_tags(monkeypatch, failure):
+    # A 5xx, transport failure, or cancelled request may have committed the link with its tags
+    # not yet visible: the deploy must not claim managed storage (the app would silently miss
+    # its MODIFY grants), so the recoverable error carries the link failure and the rerun
+    # instruction.
+    monkeypatch.setattr(tracing_client.time, "sleep", lambda _: None)
+    attempts = tracing_client._LINKED_TABLE_READ_ATTEMPTS
+    mlflow = mock.Mock()
+    managed = types.SimpleNamespace(experiment_id="eid-1", tags={})
+    mlflow.get_experiment_by_name.side_effect = [None, *([managed] * attempts)]
+    mlflow.create_experiment.return_value = "eid-1"
+    workspace = _fake_workspace()
+    workspace.api_client.do.side_effect = [None, failure]  # create ok, link failed ambiguously
+    with pytest.raises(AgentCliError) as raised:
+        _provision(mlflow, workspace)
+    assert str(raised.value) == (
+        f"linking the experiment to uc_catalog.default failed ({failure}) and its UC trace "
+        "tables could not be confirmed (the read showed no UC trace tables); rerunning "
+        "`agentbricks deploy` finishes the setup"
+    )
+
+
+def test_provision_keeps_grants_when_an_ambiguous_failure_lands_the_link(monkeypatch):
+    # The ambiguous failure did commit: the re-read confirms the UC tags, so the tables are
+    # returned (the app keeps its MODIFY grants) and the note says the experiment is UC-linked.
+    monkeypatch.setattr(tracing_client.time, "sleep", lambda _: None)
+    mlflow = mock.Mock()
+    mlflow.get_experiment_by_name.side_effect = [  # absent, then the post-failure re-read
+        None,
+        _prefix_linked_experiment("eid-1"),
+    ]
+    mlflow.create_experiment.return_value = "eid-1"
+    workspace = _fake_workspace()
+    workspace.api_client.do.side_effect = [None, InternalError("db down")]  # link failed late
+    result = _provision(mlflow, workspace)
+    prefix = "experiment_6051921418418893_eid-1"
+    assert result.tables == tracing_mod.MLflowTraceTables(
+        spans=f"uc_catalog.default.{prefix}_otel_spans",
+        logs=f"uc_catalog.default.{prefix}_otel_logs",
+        annotations=f"uc_catalog.default.{prefix}_otel_annotations",
+        metrics=f"uc_catalog.default.{prefix}_otel_metrics",
+    )
+    assert result.uc_note == (
+        "linking the experiment to uc_catalog.default reported an error (db down); "
+        "the experiment is UC-linked"
+    )
+
+
+def test_provision_uses_the_configured_workspace_id_without_a_lookup():
+    # The config's workspace id feeds the per-experiment prefix directly; the SDK's own
+    # discovery (a SCIM Me round-trip) is never paid for it.
+    mlflow = mock.Mock()
+    mlflow.get_experiment_by_name.side_effect = [  # absent, then the post-link re-read
+        None,
+        _prefix_linked_experiment("eid-new"),
+    ]
+    mlflow.create_experiment.return_value = "eid-new"
+    workspace = _fake_workspace()
+    result = _provision(mlflow, workspace)
+    workspace.get_workspace_id.assert_not_called()
+    assert (
+        result.tables.spans == "uc_catalog.default.experiment_6051921418418893_eid-new_otel_spans"
+    )
+
+
+def test_provision_resolves_the_workspace_id_when_host_metadata_missed_it():
+    # Host metadata can leave config.workspace_id unset while authenticated APIs still work:
+    # the SDK's get_workspace_id() (an int, from the X-Databricks-Org-Id header) resolves the
+    # id and the prefix uses it.
+    mlflow = mock.Mock()
+    mlflow.get_experiment_by_name.side_effect = [  # absent, then the post-link re-read
+        None,
+        _prefix_linked_experiment("eid-new"),
+    ]
+    mlflow.create_experiment.return_value = "eid-new"
+    workspace = _fake_workspace(workspace_id=None)
+    workspace.get_workspace_id.return_value = 6051921418418893
+    result = _provision(mlflow, workspace)
+    workspace.get_workspace_id.assert_called_once()
+    assert (
+        result.tables.spans == "uc_catalog.default.experiment_6051921418418893_eid-new_otel_spans"
+    )
+
+
+def test_provision_falls_back_when_the_workspace_id_is_unresolvable(monkeypatch):
+    # The per-experiment table prefix is workspace-scoped so experiment ids cannot collide
+    # across workspaces sharing a metastore; with neither the config id nor the SDK's discovery
+    # resolving one there is no safe prefix, the link never runs, and the deploy falls back to
+    # managed tracing (not the recoverable error: no call has gone out).
+    monkeypatch.setattr(tracing_client.time, "sleep", lambda _: None)
+    attempts = tracing_client._LINKED_TABLE_READ_ATTEMPTS
+    mlflow = mock.Mock()
+    managed = types.SimpleNamespace(experiment_id="eid-1", tags={})
+    mlflow.get_experiment_by_name.side_effect = [None, *([managed] * attempts)]
+    mlflow.create_experiment.return_value = "eid-1"
+    workspace = _fake_workspace(workspace_id=None)
+    workspace.get_workspace_id.side_effect = RuntimeError("scim unavailable")
+    result = _provision(mlflow, workspace)
+    assert result.experiment_id == "eid-1"
+    assert result.tables == tracing_mod.MLflowTraceTables()
+    assert result.uc_note == (
+        "linking the experiment to uc_catalog.default failed "
+        "(Could not resolve the workspace id for the experiment's trace tables.)"
+    )
+    # Resolution happens before any link call: no create, no link.
+    assert workspace.api_client.do.call_args_list == []
+
+
+def test_provision_falls_back_when_the_resolved_workspace_id_is_invalid(monkeypatch):
+    # A discovery result that is not a plain decimal id is unusable for a table prefix: the
+    # link never runs and the deploy keeps the managed fallback.
+    monkeypatch.setattr(tracing_client.time, "sleep", lambda _: None)
+    attempts = tracing_client._LINKED_TABLE_READ_ATTEMPTS
+    mlflow = mock.Mock()
+    managed = types.SimpleNamespace(experiment_id="eid-1", tags={})
+    mlflow.get_experiment_by_name.side_effect = [None, *([managed] * attempts)]
+    mlflow.create_experiment.return_value = "eid-1"
+    workspace = _fake_workspace(workspace_id=None)
+    workspace.get_workspace_id.return_value = "not-a-number"  # invalid for a table prefix
+    result = _provision(mlflow, workspace)
+    assert result.tables == tracing_mod.MLflowTraceTables()
+    assert result.uc_note == (
+        "linking the experiment to uc_catalog.default failed "
+        "(Could not resolve the workspace id for the experiment's trace tables.)"
+    )
+    assert workspace.api_client.do.call_args_list == []
+
+
+def test_provision_keeps_grants_when_the_link_lands_but_reports_an_error():
+    # The locations API can raise AFTER the link already landed (e.g. while the GenAI views are
+    # created). The re-read then finds the UC table tags, so the tables are still returned (the
+    # app keeps its MODIFY grants) and the note says the experiment is UC-linked rather than
+    # falling back to the managed store.
+    mlflow = mock.Mock()
+    mlflow.get_experiment_by_name.side_effect = [  # absent, then the post-failure re-read
+        None,
+        _prefix_linked_experiment("eid-1"),
+    ]
+    mlflow.create_experiment.return_value = "eid-1"
+    workspace = _fake_workspace()
+    workspace.api_client.do.side_effect = RuntimeError("view build failed")
+    result = _provision(mlflow, workspace)
+    assert result.experiment_id == "eid-1"
+    prefix = "experiment_6051921418418893_eid-1"
+    assert result.tables == tracing_mod.MLflowTraceTables(
+        spans=f"uc_catalog.default.{prefix}_otel_spans",
+        logs=f"uc_catalog.default.{prefix}_otel_logs",
+        annotations=f"uc_catalog.default.{prefix}_otel_annotations",
+        metrics=f"uc_catalog.default.{prefix}_otel_metrics",
+    )
+    assert result.uc_note is not None
+    assert "reported an error" in result.uc_note
+    assert "UC-linked" in result.uc_note
+
+
+def test_provision_never_relinks_an_existing_experiment():
+    # An experiment that already exists keeps its recorded trace config - existing agents are never
+    # silently migrated to UC, even when the workspace qualifies and the experiment is still managed.
+    mlflow = mock.Mock()
+    mlflow.get_experiment_by_name.return_value = types.SimpleNamespace(
+        experiment_id="eid-existing", tags={}
+    )
+    workspace = _fake_workspace()
+    result = _provision(mlflow, workspace)
+    mlflow.create_experiment.assert_not_called()
+    workspace.api_client.do.assert_not_called()
+    assert result == tracing_mod.ResolvedTraceExperiment(
+        experiment_id="eid-existing", tables=tracing_mod.MLflowTraceTables()
+    )
+    assert result.uc_note is None
+
+
+def test_provision_returns_an_existing_uc_backed_experiment_untouched():
+    # An existing experiment that is already UC-backed keeps that configuration: its OTEL tables
+    # are returned so the app still gets its MODIFY grants, with no link call and no note. The
+    # v4 schema-shaped tags stand in for any pre-existing UC experiment.
+    mlflow = mock.Mock()
+    mlflow.get_experiment_by_name.return_value = _uc_linked_experiment("eid-existing")
+    workspace = _fake_workspace()
+    result = _provision(mlflow, workspace)
+    mlflow.create_experiment.assert_not_called()
+    workspace.api_client.do.assert_not_called()
+    assert result == tracing_mod.ResolvedTraceExperiment(
+        experiment_id="eid-existing",
+        tables=tracing_mod.MLflowTraceTables(
+            spans="uc_catalog.default.mlflow_experiment_trace_otel_spans",
+            logs="uc_catalog.default.mlflow_experiment_trace_otel_logs",
+            annotations="uc_catalog.default.mlflow_experiment_trace_otel_annotations",
+            metrics="uc_catalog.default.mlflow_experiment_trace_otel_metrics",
+        ),
+    )
+    assert result.uc_note is None
+
+
+def test_provision_recovers_when_the_post_link_reread_fails_once(monkeypatch):
+    # A flaky re-read that succeeds within the retry budget still yields the UC tables, so the
+    # app keeps its MODIFY grants and the deploy is not disturbed.
+    sleeps = []
+    monkeypatch.setattr(tracing_client.time, "sleep", sleeps.append)
+    mlflow = mock.Mock()
+    mlflow.get_experiment_by_name.side_effect = [  # absent, flaky, then the linked experiment
+        None,
+        ConnectionError("flaky read"),
+        _uc_linked_experiment("eid-1"),
+    ]
+    mlflow.create_experiment.return_value = "eid-1"
+    result = _provision(mlflow)
+    assert result.experiment_id == "eid-1"
+    assert result.tables == tracing_mod.MLflowTraceTables(
+        spans="uc_catalog.default.mlflow_experiment_trace_otel_spans",
+        logs="uc_catalog.default.mlflow_experiment_trace_otel_logs",
+        annotations="uc_catalog.default.mlflow_experiment_trace_otel_annotations",
+        metrics="uc_catalog.default.mlflow_experiment_trace_otel_metrics",
+    )
+    assert result.uc_note is None
+    assert mlflow.get_experiment_by_name.call_count == 3  # the lookup plus two re-reads
+    assert sleeps == [tracing_client._LINKED_TABLE_READ_RETRY_S]
+
+
+def test_provision_skips_the_backoff_when_the_first_reread_confirms(monkeypatch):
+    # The common path - the link lands and the very first re-read already sees the tags - pays
+    # none of the retry backoff.
+    sleeps = []
+    monkeypatch.setattr(tracing_client.time, "sleep", sleeps.append)
+    mlflow = mock.Mock()
+    mlflow.get_experiment_by_name.side_effect = [  # absent, then the linked experiment
+        None,
+        _uc_linked_experiment("eid-1"),
+    ]
+    mlflow.create_experiment.return_value = "eid-1"
+    result = _provision(mlflow)
+    assert result.uc_note is None
+    assert result.tables.spans == "uc_catalog.default.mlflow_experiment_trace_otel_spans"
+    assert mlflow.get_experiment_by_name.call_count == 2
+    assert sleeps == []
+
+
+def test_provision_recovers_when_the_first_reread_shows_no_uc_tags(monkeypatch):
+    # A first re-read that still shows pre-link tags is retried within the same budget: once the
+    # tags appear the tables are returned, so the app keeps its MODIFY grants and the deploy is
+    # not disturbed.
+    sleeps = []
+    monkeypatch.setattr(tracing_client.time, "sleep", sleeps.append)
+    mlflow = mock.Mock()
+    mlflow.get_experiment_by_name.side_effect = [  # absent, stale, then the linked experiment
+        None,
+        types.SimpleNamespace(experiment_id="eid-1", tags={}),
+        _uc_linked_experiment("eid-1"),
+    ]
+    mlflow.create_experiment.return_value = "eid-1"
+    result = _provision(mlflow)
+    assert result.experiment_id == "eid-1"
+    assert result.tables == tracing_mod.MLflowTraceTables(
+        spans="uc_catalog.default.mlflow_experiment_trace_otel_spans",
+        logs="uc_catalog.default.mlflow_experiment_trace_otel_logs",
+        annotations="uc_catalog.default.mlflow_experiment_trace_otel_annotations",
+        metrics="uc_catalog.default.mlflow_experiment_trace_otel_metrics",
+    )
+    assert result.uc_note is None
+    assert mlflow.get_experiment_by_name.call_count == 3  # the lookup plus two re-reads
+    assert sleeps == [tracing_client._LINKED_TABLE_READ_RETRY_S]
+
+
+def test_provision_raises_when_the_reread_never_shows_uc_tags(monkeypatch):
+    # A successful link whose tables never appear is inconsistent: the deploy must not accept a
+    # managed-store reading (the app would silently miss its MODIFY grants), so the recoverable
+    # error names what the read showed instead of an exception.
+    monkeypatch.setattr(tracing_client.time, "sleep", lambda _: None)
+    attempts = tracing_client._LINKED_TABLE_READ_ATTEMPTS
+    mlflow = mock.Mock()
+    managed = types.SimpleNamespace(experiment_id="eid-1", tags={})
+    mlflow.get_experiment_by_name.side_effect = [None, *([managed] * attempts)]
+    mlflow.create_experiment.return_value = "eid-1"
+    workspace = _fake_workspace()
+    with pytest.raises(
+        AgentCliError, match="linking the experiment to uc_catalog.default succeeded"
+    ) as raised:
+        _provision(mlflow, workspace)
+    message = str(raised.value)
+    assert "could not be confirmed (the read showed no UC trace tables)" in message
+    assert "rerunning `agentbricks deploy` finishes the setup" in message
+    assert mlflow.get_experiment_by_name.call_count == 1 + attempts  # the empty reads retried
+    assert workspace.api_client.do.call_count == 2  # the link did land
+
+
+def test_provision_raises_when_the_post_link_reread_keeps_failing(monkeypatch):
+    # The link landed, but its re-read never confirms the UC tables: the result must not claim
+    # success (the app would silently miss its MODIFY grants) or a managed-store fallback, so a
+    # recoverable error is raised saying the link succeeded and a deploy rerun finishes the setup.
+    monkeypatch.setattr(tracing_client.time, "sleep", lambda _: None)
+    attempts = tracing_client._LINKED_TABLE_READ_ATTEMPTS
+    mlflow = mock.Mock()
+    mlflow.get_experiment_by_name.side_effect = [
+        None,
+        *([ConnectionError("flaky read")] * attempts),
+    ]
+    mlflow.create_experiment.return_value = "eid-1"
+    workspace = _fake_workspace()
+    with pytest.raises(
+        AgentCliError, match="linking the experiment to uc_catalog.default succeeded"
+    ) as raised:
+        _provision(mlflow, workspace)
+    message = str(raised.value)
+    assert "could not be confirmed (flaky read)" in message
+    assert "rerunning `agentbricks deploy` finishes the setup" in message
+    assert mlflow.get_experiment_by_name.call_count == 1 + attempts  # the retries ran out
+    assert workspace.api_client.do.call_count == 2  # the link did land
+
+
+def test_provision_raises_when_the_link_fails_and_the_reread_stays_unreadable(monkeypatch):
+    # The link call raised AND its re-read never confirms the outcome: whether the experiment is
+    # UC-linked is unknown, so the error says the link failed - with both exception texts - and a
+    # deploy rerun finishes the setup (the experiment stays managed if the link never landed).
+    monkeypatch.setattr(tracing_client.time, "sleep", lambda _: None)
+    attempts = tracing_client._LINKED_TABLE_READ_ATTEMPTS
+    mlflow = mock.Mock()
+    mlflow.get_experiment_by_name.side_effect = [
+        None,
+        *([ConnectionError("flaky read")] * attempts),
+    ]
+    mlflow.create_experiment.return_value = "eid-1"
+    workspace = _fake_workspace()
+    workspace.api_client.do.side_effect = RuntimeError("no USE_SCHEMA")
+    with pytest.raises(
+        AgentCliError, match="linking the experiment to uc_catalog.default failed"
+    ) as raised:
+        _provision(mlflow, workspace)
+    message = str(raised.value)
+    assert "failed (no USE_SCHEMA)" in message
+    assert "could not be confirmed (flaky read)" in message
+    assert "rerunning `agentbricks deploy` finishes the setup" in message
+    assert mlflow.get_experiment_by_name.call_count == 1 + attempts
+
+
+def test_resolve_uc_trace_defaults_rejects_legacy_catalogs():
+    # A default namespace pointing at the hive metastore is not a UC catalog; hive_metastore and
+    # spark_catalog are the names the default-namespace setting itself treats as legacy.
+    client = _defaults_workspace_client(_fake_workspace(catalog="hive_metastore"))
+    defaults, why_not = tracing_client.resolve_uc_trace_defaults(client)
+    assert defaults is None
+    assert why_not == "the workspace's default catalog is not in Unity Catalog"
+
+
+def test_resolve_uc_trace_defaults_treats_an_empty_setting_value_as_absent():
+    # The setting exists but carries an empty value (its unset representation): that falls
+    # through to the metastore assignment, which has no catalog here.
+    client = _defaults_workspace_client(_fake_workspace(catalog=None))
+    defaults, why_not = tracing_client.resolve_uc_trace_defaults(client)
+    assert defaults is None
+    assert why_not == "the workspace has no default catalog"
+
+
+def test_resolve_uc_trace_defaults_returns_catalog_and_schema():
+    client = _defaults_workspace_client(_fake_workspace(catalog="uc_catalog"))
+    defaults, why_not = tracing_client.resolve_uc_trace_defaults(client)
+    assert (defaults, why_not) == (
+        tracing_client.UcTraceDefaults(catalog="uc_catalog", schema="default"),
+        None,
+    )
+    # The warehouse never gates the link: reads resolve their own compute.
+    workspace = _defaults_workspace_client(_fake_workspace(catalog="uc_catalog"))
+    tracing_client.resolve_uc_trace_defaults(workspace)
+    workspace.workspace_client.settings.default_warehouse_id.get.assert_not_called()
+
+
+def test_resolve_uc_trace_defaults_prefers_the_setting_over_the_assignment():
+    # The default-namespace setting is authoritative; the metastore assignment only backs
+    # workspaces that never configured the setting.
+    workspace = _fake_workspace(catalog="uc_catalog", assigned_catalog="assigned")
+    defaults, why_not = tracing_client.resolve_uc_trace_defaults(
+        _defaults_workspace_client(workspace)
+    )
+    assert (defaults, why_not) == (
+        tracing_client.UcTraceDefaults(catalog="uc_catalog", schema="default"),
+        None,
+    )
+    workspace.metastores.current.assert_not_called()
+
+
+def test_resolve_uc_trace_defaults_falls_back_to_the_metastore_assignment():
+    # Dogfood-shaped: the setting was never configured, yet unqualified names still resolve
+    # through the assignment's default catalog (the platform's own fallback order).
+    client = _defaults_workspace_client(
+        _fake_workspace(catalog_error=_setting_not_found(), assigned_catalog="main")
+    )
+    defaults, why_not = tracing_client.resolve_uc_trace_defaults(client)
+    assert defaults == tracing_client.UcTraceDefaults(catalog="main", schema="default")
+    assert why_not is None
+
+
+def test_resolve_uc_trace_defaults_treats_an_unassigned_metastore_as_no_catalog():
+    # No setting and no metastore assignment: the workspace has no Unity Catalog at all.
+    client = _defaults_workspace_client(
+        _fake_workspace(catalog_error=_setting_not_found(), assignment_error=_setting_not_found())
+    )
+    defaults, why_not = tracing_client.resolve_uc_trace_defaults(client)
+    assert defaults is None
+    assert why_not == "the workspace has no default catalog"
+
+
+def test_resolve_uc_trace_defaults_rejects_a_legacy_metastore_assignment():
+    # An assignment pointing at the hive metastore is not a UC catalog either.
+    client = _defaults_workspace_client(
+        _fake_workspace(catalog_error=_setting_not_found(), assigned_catalog="hive_metastore")
+    )
+    defaults, why_not = tracing_client.resolve_uc_trace_defaults(client)
+    assert defaults is None
+    assert why_not == "the workspace's default catalog is not in Unity Catalog"
+
+
+def test_resolve_uc_trace_defaults_reports_when_both_catalog_reads_fail():
+    client = _defaults_workspace_client(
+        _fake_workspace(
+            catalog_error=PermissionError("settings api disabled"),
+            assignment_error=PermissionError("metastores api disabled"),
+        )
+    )
+    defaults, why_not = tracing_client.resolve_uc_trace_defaults(client)
+    assert defaults is None
+    assert why_not is not None and "could not be read" in why_not
+
+
 # --- uc_trace_tables --------------------------------------------------------
 
 
@@ -242,6 +929,19 @@ def test_uc_trace_tables_falls_back_to_legacy_fixed_names_for_two_part_path():
         logs="cat.schema.mlflow_experiment_trace_otel_logs",
         annotations="cat.schema.mlflow_experiment_trace_otel_annotations",
         metrics="cat.schema.mlflow_experiment_trace_otel_metrics",
+    )
+
+
+def test_uc_trace_tables_reads_per_experiment_prefix_tables():
+    # The v5 table-prefix link stamps per-experiment tags: a 3-part destination
+    # (catalog.schema.prefix) and {prefix}_otel_* base tables, so each agent's app grants cover
+    # only its own tables. The metrics table carries no tag and is derived from the destination.
+    experiment = _prefix_linked_experiment("42", workspace_id="6051921418418893", catalog="main")
+    assert tracing_mod.uc_trace_tables(experiment) == tracing_mod.MLflowTraceTables(
+        spans="main.default.experiment_6051921418418893_42_otel_spans",
+        logs="main.default.experiment_6051921418418893_42_otel_logs",
+        annotations="main.default.experiment_6051921418418893_42_otel_annotations",
+        metrics="main.default.experiment_6051921418418893_42_otel_metrics",
     )
 
 
@@ -526,37 +1226,41 @@ def test_list_reads_uc_backed_experiment_with_warehouse_from_env(tmp_path, monke
     assert os.environ[_WAREHOUSE_ENV] == "wh-env"
 
 
-def test_list_uc_backed_experiment_requires_a_warehouse(tmp_path, monkeypatch):
-    # A UC-backed target with neither --warehouse nor the env var is a clean error, not a silent
+def test_list_uc_backed_experiment_reads_without_a_warehouse(tmp_path, monkeypatch):
+    # A UC-backed target with neither --warehouse nor the env var still reads: the request is
+    # sent with no warehouse (the workspace's MLflow-managed compute serves it), never a silent
     # fallthrough to the local dev store.
     mlflow = _bound_uc_project(tmp_path)
+    mlflow.search_traces.return_value = []
     monkeypatch.delenv(_WAREHOUSE_ENV, raising=False)
     with mock.patch.object(tracing_mod, "_mlflow", return_value=mlflow):
         result = CliRunner().invoke(
-            tracing_mod.tracing_list, ["--source", str(tmp_path)], obj=_Ctx()
+            tracing_mod.tracing_list, ["--source", str(tmp_path)], obj=_Ctx(output="json")
         )
-    assert result.exit_code != 0
-    assert "requires a SQL warehouse" in result.output
-    mlflow.search_traces.assert_not_called()
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == []
+    mlflow.search_traces.assert_called_once()
 
 
-def test_list_explicit_uc_experiment_requires_a_warehouse(tmp_path, monkeypatch):
-    # An explicit --experiment-name that resolves UC-backed also requires a warehouse.
+def test_list_explicit_uc_experiment_reads_without_a_warehouse(tmp_path, monkeypatch):
+    # An explicit --experiment-name that resolves UC-backed is read the same way: no pre-gate,
+    # no warehouse, no local fallthrough.
     _project(tmp_path)
     monkeypatch.delenv(_WAREHOUSE_ENV, raising=False)
     mlflow = mock.Mock()
     mlflow.get_experiment_by_name.return_value = types.SimpleNamespace(
         experiment_id="eid-uc", tags={_DEST_TAG: "cat.schema"}
     )
+    mlflow.search_traces.return_value = []
     with mock.patch.object(tracing_mod, "_mlflow", return_value=mlflow):
         result = CliRunner().invoke(
             tracing_mod.tracing_list,
             ["--experiment-name", "/Shared/uc", "--source", str(tmp_path)],
-            obj=_Ctx(),
+            obj=_Ctx(output="json"),
         )
-    assert result.exit_code != 0
-    assert "requires a SQL warehouse" in result.output
-    mlflow.search_traces.assert_not_called()
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == []
+    mlflow.search_traces.assert_called_once()
 
 
 def test_get_reads_uc_backed_experiment_through_warehouse(tmp_path, monkeypatch):
@@ -580,6 +1284,156 @@ def test_get_reads_uc_backed_experiment_through_warehouse(tmp_path, monkeypatch)
     assert result.exit_code == 0, result.output
     assert seen["warehouse"] == "wh-2"
     assert json.loads(result.output)["trace_id"] == "tr-uc"
+
+
+def _uc_read_project(tmp_path, workspace):
+    """A project bound to a UC-backed experiment, plus the CLI context reading it.
+
+    The context's client carries ``workspace`` (the fake workspace surface), so reads can
+    assert nothing on it is consulted.
+    """
+    _project(tmp_path, experiment_name="/Shared/uc")
+    mlflow = mock.Mock()
+    mlflow.get_experiment_by_name.return_value = types.SimpleNamespace(
+        experiment_id="eid-uc", tags={_DEST_TAG: "cat.schema"}
+    )
+    return mlflow, _Ctx(output="json", client=_defaults_workspace_client(workspace))
+
+
+def test_list_uc_backed_read_carries_no_warehouse_without_flag_or_env(tmp_path, monkeypatch):
+    # Mirroring MLflow: with neither --warehouse nor the env var the read is sent with no
+    # warehouse, so the workspace's MLflow-managed compute serves it. Nothing is looked up and
+    # no pre-gate blocks the read.
+    workspace = _fake_workspace()
+    mlflow, ctx = _uc_read_project(tmp_path, workspace)
+    monkeypatch.delenv(_WAREHOUSE_ENV, raising=False)
+    seen = {}
+
+    def _search(**kwargs):
+        seen["warehouse"] = os.environ.get(_WAREHOUSE_ENV)  # captured at search time
+        return [_trace("tr-uc")]
+
+    mlflow.search_traces.side_effect = _search
+    with mock.patch.object(tracing_mod, "_mlflow", return_value=mlflow):
+        result = CliRunner().invoke(tracing_mod.tracing_list, ["--source", str(tmp_path)], obj=ctx)
+    assert result.exit_code == 0, result.output
+    assert seen["warehouse"] is None  # MLflow itself resolves compute when no warehouse is set
+    assert json.loads(result.output)[0]["trace_id"] == "tr-uc"
+    workspace.settings.default_warehouse_id.get.assert_not_called()
+
+
+def test_list_explicit_warehouse_reaches_the_read(tmp_path, monkeypatch):
+    # --warehouse is written to the env var MLflow reads; that is the only channel its read
+    # APIs consume.
+    workspace = _fake_workspace()
+    mlflow, ctx = _uc_read_project(tmp_path, workspace)
+    monkeypatch.delenv(_WAREHOUSE_ENV, raising=False)
+    seen = {}
+
+    def _search(**kwargs):
+        seen["warehouse"] = os.environ.get(_WAREHOUSE_ENV)
+        return [_trace("tr-uc")]
+
+    mlflow.search_traces.side_effect = _search
+    with mock.patch.object(tracing_mod, "_mlflow", return_value=mlflow):
+        result = CliRunner().invoke(
+            tracing_mod.tracing_list,
+            ["--warehouse", "wh-flag", "--source", str(tmp_path)],
+            obj=ctx,
+        )
+    assert result.exit_code == 0, result.output
+    assert seen["warehouse"] == "wh-flag"
+
+
+def test_list_env_var_warehouse_reaches_the_read(tmp_path, monkeypatch):
+    # A preset MLFLOW_TRACING_SQL_WAREHOUSE_ID is left untouched: MLflow reads it itself.
+    workspace = _fake_workspace()
+    mlflow, ctx = _uc_read_project(tmp_path, workspace)
+    monkeypatch.setenv(_WAREHOUSE_ENV, "wh-env")
+    mlflow.search_traces.return_value = [_trace("tr-uc")]
+    with mock.patch.object(tracing_mod, "_mlflow", return_value=mlflow):
+        result = CliRunner().invoke(tracing_mod.tracing_list, ["--source", str(tmp_path)], obj=ctx)
+    assert result.exit_code == 0, result.output
+    assert mlflow.search_traces.call_args.kwargs["locations"] == ["eid-uc"]
+    assert os.environ[_WAREHOUSE_ENV] == "wh-env"
+
+
+@pytest.mark.parametrize(
+    "rejection",
+    [
+        # What MLflow's client maps the backend's "Could not resolve a SQL warehouse ID"
+        # rejection to (both 3.10.1 and 3.18.1), and the newer backend's raw message.
+        "SQL warehouse ID is required for accessing traces in UC tables.\n"
+        "Please set the MLFLOW_TRACING_SQL_WAREHOUSE_ID environment variable.",
+        "sql_warehouse_id is required",
+    ],
+)
+def test_list_reports_no_managed_compute_for_trace_reads_cleanly(tmp_path, monkeypatch, rejection):
+    # With no warehouse and no MLflow-managed compute in the workspace, the backend rejects the
+    # read and MLflow surfaces that as an MlflowException; this CLI converts it into a clean
+    # error (whitespace-normalized full text) instead of a traceback, for both message shapes.
+    from mlflow.exceptions import MlflowException
+
+    workspace = _fake_workspace()
+    mlflow, ctx = _uc_read_project(tmp_path, workspace)
+    monkeypatch.delenv(_WAREHOUSE_ENV, raising=False)
+    mlflow.search_traces.side_effect = MlflowException(rejection)
+    with mock.patch.object(tracing_mod, "_mlflow", return_value=mlflow):
+        result = CliRunner().invoke(tracing_mod.tracing_list, ["--source", str(tmp_path)], obj=ctx)
+    assert result.exit_code != 0
+    assert " ".join(result.output.split()) == (
+        "error: This workspace has no MLflow-managed compute for trace reads."
+        " help: Pass `--warehouse <id>` or set MLFLOW_TRACING_SQL_WAREHOUSE_ID to"
+        " read UC-backed traces."
+    )
+    mlflow.search_traces.assert_called_once()
+
+
+def test_list_reports_a_nonexistent_explicit_warehouse_cleanly(tmp_path, monkeypatch):
+    # An explicit --warehouse is not pre-validated: when the warehouse turns out not to exist,
+    # MLflow's escaped NotFound becomes this CLI's clean error naming the id. The full rendered
+    # message is asserted (whitespace-normalized for the terminal wrap), so a truncated message
+    # cannot pass.
+    from databricks.sdk.errors.platform import ResourceDoesNotExist
+
+    workspace = _fake_workspace()
+    mlflow, ctx = _uc_read_project(tmp_path, workspace)
+    monkeypatch.delenv(_WAREHOUSE_ENV, raising=False)
+    mlflow.search_traces.side_effect = ResourceDoesNotExist("SQL warehouse wh-gone does not exist.")
+    with mock.patch.object(tracing_mod, "_mlflow", return_value=mlflow):
+        result = CliRunner().invoke(
+            tracing_mod.tracing_list,
+            ["--warehouse", "wh-gone", "--source", str(tmp_path)],
+            obj=ctx,
+        )
+    assert result.exit_code != 0
+    assert " ".join(result.output.split()) == (
+        "error: SQL warehouse wh-gone does not exist."
+        " Pass `--warehouse <id>` or set MLFLOW_TRACING_SQL_WAREHOUSE_ID to an"
+        " existing warehouse."
+    )
+    mlflow.search_traces.assert_called_once()
+    workspace.warehouses.get.assert_not_called()  # an explicit id is never pre-validated
+
+
+def test_list_managed_read_needs_no_warehouse(tmp_path, monkeypatch):
+    # A managed (non-UC) experiment never touches compute: the read works with no flag, no env,
+    # and no warehouse resolution at all.
+    _project(tmp_path, experiment_name="/Shared/agentbricks_traces/demo")
+    workspace = _fake_workspace()
+    mlflow = mock.Mock()
+    mlflow.get_experiment_by_name.return_value = mock.Mock(experiment_id="p1", tags={})
+    mlflow.search_traces.return_value = [_trace("tr-1")]
+    monkeypatch.delenv(_WAREHOUSE_ENV, raising=False)
+    with mock.patch.object(tracing_mod, "_mlflow", return_value=mlflow):
+        result = CliRunner().invoke(
+            tracing_mod.tracing_list,
+            ["--source", str(tmp_path)],
+            obj=_Ctx(output="json", client=_defaults_workspace_client(workspace)),
+        )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)[0]["trace_id"] == "tr-1"
+    assert os.environ.get(_WAREHOUSE_ENV) is None
 
 
 def test_list_empty_when_no_experiment_exists(tmp_path: pathlib.Path):

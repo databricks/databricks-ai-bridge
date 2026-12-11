@@ -11,6 +11,7 @@ import functools
 import json
 import pathlib
 import types
+from contextlib import nullcontext
 from dataclasses import replace
 from unittest import mock
 
@@ -35,6 +36,7 @@ from databricks_agentbricks.presentation.endpoint import agent_invoke_command
 from databricks_agentbricks.projects.agent_project import AgentProject
 from databricks_agentbricks.projects.app_manifest import AppManifest
 from databricks_agentbricks.projects.resolver import ProjectResolver
+from databricks_agentbricks.reporting import Reporter
 from databricks_agentbricks.services.deploy_service import (
     DeployRequest,
     DeployResult,
@@ -48,6 +50,12 @@ from databricks_agentbricks.services.deployment.config import (
     mlflow_tracing_config,
 )
 from databricks_agentbricks.services.deployment.names import DeploymentName
+from databricks_agentbricks.services.deployment.provisioners import (
+    GrantOutcome,
+    ProjectContext,
+    ResourceContext,
+    TracingProvisioner,
+)
 
 pytestmark = pytest.mark.usefixtures("deployable_tmp_path")
 
@@ -645,6 +653,113 @@ def test_tracing_client_reconciles_bound_experiment_resource():
     ]
 
 
+def _reconcile_tracing(tmp_path: pathlib.Path, ensure_experiment):
+    """Reconcile one deploy's bound experiment through TracingProvisioner, with a mocked client.
+
+    ``ensure_experiment`` is the mocked provisioning outcome: a ResolvedTraceExperiment, or an
+    exception the provisioning raised (the deploy's setup-error path). Returns the provisioner
+    (for grant-phase assertions), the resulting state, the reporter, and the context.
+    """
+    tracing_client = mock.Mock()
+    if isinstance(ensure_experiment, BaseException):
+        tracing_client.ensure_experiment.side_effect = ensure_experiment
+    else:
+        tracing_client.ensure_experiment.return_value = ensure_experiment
+    reporter = mock.Mock(spec=Reporter)
+    reporter.status.return_value = nullcontext()
+    provisioner = TracingProvisioner(tracing_client, reporter)
+    ctx = ResourceContext(
+        project=ProjectContext(
+            source_dir=tmp_path,
+            name=DeploymentName("agent-bricks-demo"),
+            agent_project=None,
+        ),
+        memory_store=None,
+        session_store=None,
+        experiment_name="/Shared/traces",
+    )
+    return provisioner, provisioner.reconcile(ctx), reporter, ctx
+
+
+def test_tracing_provisioner_notes_why_uc_tracing_was_not_used(tmp_path: pathlib.Path):
+    # A fresh experiment that could not be linked to UC still deploys with managed tracing; the
+    # deploy surfaces the short reason instead of failing or staying silent.
+    _, state, reporter, _ = _reconcile_tracing(
+        tmp_path,
+        ResolvedTraceExperiment(
+            "exp-42", MLflowTraceTables(), uc_note="the workspace has no default catalog"
+        ),
+    )
+
+    assert state.experiment_id == "exp-42"
+    assert state.otel_tables == ()
+    assert state.setup_error is None
+    assert state.manifest.env == mlflow_tracing_config("exp-42").env()
+    reporter.note.assert_called_once_with(
+        "Traces stay in the workspace MLflow store: the workspace has no default catalog."
+    )
+
+
+def test_tracing_provisioner_warns_when_the_link_landed_with_an_error(tmp_path: pathlib.Path):
+    # A link that landed but raised leaves the experiment UC-backed: the note is a warning about
+    # the link (with the tables still granted), not a managed-store fallback.
+    _, state, reporter, _ = _reconcile_tracing(
+        tmp_path,
+        ResolvedTraceExperiment(
+            "exp-42",
+            MLflowTraceTables(spans="cat.default.mlflow_experiment_trace_otel_spans"),
+            uc_note=(
+                "linking the experiment to cat.default reported an error (view build failed); "
+                "the experiment is UC-linked"
+            ),
+        ),
+    )
+
+    assert [table.full_name for table in state.otel_tables] == [
+        "cat.default.mlflow_experiment_trace_otel_spans"
+    ]
+    reporter.note.assert_called_once_with(
+        "UC tracing: linking the experiment to cat.default reported an error "
+        "(view build failed); the experiment is UC-linked."
+    )
+
+
+def test_tracing_provisioner_is_quiet_when_tracing_resolves_cleanly(tmp_path: pathlib.Path):
+    # Neither a linked experiment (no note on the result) nor an unbound project emits anything:
+    # the notice exists only to explain the UC fallback at the moment of the decision.
+    _, state, reporter, _ = _reconcile_tracing(
+        tmp_path,
+        ResolvedTraceExperiment(
+            "exp-42",
+            MLflowTraceTables(spans="cat.default.mlflow_experiment_trace_otel_spans"),
+        ),
+    )
+
+    assert state.setup_error is None
+    reporter.note.assert_not_called()
+
+
+def test_tracing_provisioner_surfaces_an_unresolved_post_link_read(tmp_path: pathlib.Path):
+    # A fresh experiment whose post-link table read stayed unconfirmed surfaces as the deploy's
+    # existing tracing setup error: the message rides along unchanged, no experiment env is set
+    # or pruned, no managed-store note is claimed, and the grant reconcile is skipped - so the
+    # deploy neither claims success nor applies a partial grant set. The client's message says a
+    # rerun finishes the setup.
+    error = AgentCliError(
+        "linking the experiment to uc_catalog.default succeeded, but its UC trace tables could "
+        "not be confirmed (flaky read); rerunning `agentbricks deploy` finishes the setup"
+    )
+    provisioner, state, reporter, ctx = _reconcile_tracing(tmp_path, error)
+
+    assert state.experiment_id is None
+    assert state.otel_tables == ()
+    assert state.setup_error == str(error)
+    assert state.manifest.env == {}  # an unresolved read neither wires nor prunes the MLFLOW env
+    assert state.manifest.env_removals == ()
+    reporter.note.assert_not_called()  # in particular, no managed-store fallback claim
+    assert provisioner.grant(ctx, state) == GrantOutcome.skipped()
+
+
 def test_project_resolver_reads_bindings_and_missing_project(tmp_path: pathlib.Path):
     project = AgentProject.create(
         tmp_path,
@@ -701,7 +816,7 @@ def test_real_cli_deploy_reconciles_resources_and_rolls_out_in_order(
         return ResolvedTraceExperiment("exp-42", MLflowTraceTables())
 
     monkeypatch.setattr(
-        "databricks_agentbricks.clients.tracing_client.create_experiment_idempotent",
+        "databricks_agentbricks.clients.tracing_client.provision_trace_experiment",
         resolve_trace,
     )
 
