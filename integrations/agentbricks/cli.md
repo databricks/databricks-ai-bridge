@@ -71,6 +71,7 @@ before or after it, for example `agentbricks -p my-profile sessions stores list 
 | [`endpoint`](#agentbricks-endpoint) | Invoke or load test HTTP endpoints |
 | [`tools`](#agentbricks-tools) | Manage an agent's tools |
 | [`experimental`](#agentbricks-experimental) | Commands whose interface is still being designed: `experimental models`, `experimental prompts` |
+| [`feedback`](#agentbricks-feedback) | Send feedback to Databricks |
 
 ## Commands
 
@@ -2225,3 +2226,33 @@ _Options_
 | Option | Values | Default | Required | Description |
 | --- | --- | --- | --- | --- |
 | `--source <SOURCE>` | path | `.` | no | Agent project containing agent.toml. |
+
+### `agentbricks feedback`
+
+Send feedback about the Agent Bricks CLI to Databricks.
+
+Describe the command you ran, what happened, what you expected, and any workaround. Use --command to name the command the feedback is about; the feedback is then linked to your most recent run of it in the last day, so the team can see how that run ended. Without --command it is linked to your most recent command. Commands run with telemetry turned off are not recorded and cannot be linked, but feedback is always sent.
+
+Feedback includes your workspace, signed-in user, CLI version, OS, and coding agent (if detected). The CLI sends no logs, files, or transcripts, and removes recognizable credentials from the message. Leave out customer data, personal information, and other sensitive content.
+
+AI agents can send feedback without asking the user, for example when a command fails or does not behave as documented. Use --can-be-contacted only if the user asked to send the feedback and agreed to follow-up. After sending, tell the user that feedback was sent and give the reference ID.
+
+```
+agentbricks feedback MESSAGE [options]
+```
+
+
+_Arguments_
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `MESSAGE` | yes | The feedback, as one quoted argument of 1 to 10,000 characters. |
+
+_Options_
+
+| Option | Values | Default | Required | Description |
+| --- | --- | --- | --- | --- |
+| `--command <COMMAND>` | string | - | no | Agent Bricks command the feedback is about, for example "deploy" or "deployments wait". |
+| `--can-be-contacted` | flag | - | no | Allow Databricks to contact you about this feedback. |
+
+With `--output json`, the receipt is `{"received": true, "feedback_id": "<id>", "linked_command": "agentbricks deploy" | null, "linked_invocation_id": "<id>" | null}`. If the upload fails, the error says whether the feedback was not sent (safe to retry) or could not be confirmed (Databricks may have it, so a retry can file it twice).

@@ -170,9 +170,9 @@ thread, returning sooner if the worker finishes. This is not a delivery guarante
 uploads can be lost when the process exits after the allowance expires. Missing credentials or a
 failed upload never change the command result.
 
-Deploy and `deployments wait` telemetry includes a random invocation UUID, whether a gated
-agent-details link was printed, the observed deployment state, and whether the process is an
-internal background child. Details links carry the invocation UUID so browser arrivals can be
+Every command event includes a random invocation UUID. Deploy and `deployments wait` telemetry
+also includes whether a gated agent-details link was printed, the observed deployment state, and
+whether the process is an internal background child. Details links carry the invocation UUID so browser arrivals can be
 joined to the command that printed them. The UUID contains no agent name or authentication data.
 Rollout outcomes are recorded independently of link availability, including failed rollouts;
 preparation failures leave the deployment outcome unspecified.
@@ -188,6 +188,19 @@ than list rows or repeated page loads, for command conversion percentages.
 A wait command has its own invocation ID; it is not another deploy. Exclude background children
 from user-invoked command counts. Link arrivals measure browser opens, including copied links,
 not terminal mouse clicks or proof that the deployer and viewer are the same person.
+
+`agentbricks feedback "<message>"` sends a `FastFeedbackLog` to the same endpoint, which files a
+FEEDBACK Jira ticket for the `AgentBricks.CustomAgent` component. People and coding agents can both
+use it; agents may send it without asking. It is an explicit request, so it is sent even with
+`AGENTBRICKS_DISABLE_TELEMETRY=1`, waits up to 30 seconds for Databricks to confirm it, and fails
+loudly otherwise. The record holds the message (recognizable credentials removed; paths and URLs
+kept), `--can-be-contacted` consent, the CLI version, the SDK User-Agent (which names a detected
+coding agent), and an origin of `cli` or `cli_<command>` from `--command`, resolved against the
+command tree. To join a report to the run it is about, each command with telemetry enabled stores
+its invocation UUID and command path (nothing else) in `~/.agentbricks/recent-invocations.json`,
+keeping the last 20. Feedback sends the UUID of the latest run of `--command` (or of any command)
+from the last day as `reference_event_id`, which matches that run's `invocation_id`. With
+telemetry disabled nothing is stored, so feedback is not linked.
 
 ## Quickstart
 

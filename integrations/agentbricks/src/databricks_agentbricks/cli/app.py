@@ -18,6 +18,7 @@ from databricks_agentbricks.cli.dev import dev
 from databricks_agentbricks.cli.doctor import doctor
 from databricks_agentbricks.cli.endpoint import endpoint
 from databricks_agentbricks.cli.experimental import experimental
+from databricks_agentbricks.cli.feedback import feedback
 from databricks_agentbricks.cli.init import init
 from databricks_agentbricks.cli.memory import memory
 from databricks_agentbricks.cli.sessions import sessions
@@ -107,6 +108,7 @@ agentbricks.add_command(deployments)
 agentbricks.add_command(endpoint)
 agentbricks.add_command(tools)
 agentbricks.add_command(experimental)
+agentbricks.add_command(feedback)
 configure_help(agentbricks)
 
 

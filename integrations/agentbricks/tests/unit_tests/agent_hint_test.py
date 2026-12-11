@@ -35,6 +35,7 @@ def test_supported_agent_markers_expose_local_guidance(monkeypatch, marker):
     message = agent_hint.workflow_hint()
     assert message is not None
     assert str(bundled_workflow_skill()) in message
+    assert "`agentbricks feedback --command <command>" in message
     assert len(message.splitlines()) == 1
     assert "http://" not in message and "https://" not in message
 

@@ -199,7 +199,9 @@ def test_real_init_telemetry_captures_safe_options_without_values(monkeypatch, t
         "execution_time_ms",
         "exit_code",
         "parameters",
+        "invocation_id",
     }
+    assert uuid.UUID(log["invocation_id"]).version == 4
     assert log["command_path"] == "agentbricks init"
     assert log["exit_code"] == 0
     assert log["execution_time_ms"] >= 0

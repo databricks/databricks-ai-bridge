@@ -1,9 +1,13 @@
-"""Best effort Agent Bricks CLI invocation telemetry.
+"""Best effort Agent Bricks CLI invocation telemetry, and explicit feedback submission.
 
 The CLI sends one small ``FrontendLogEntry`` payload after each leaf command.  This module keeps
 the logging schema and transport isolated from command behavior: telemetry is opt-out, never
 prints a diagnostic, and never changes the command's result when authentication or transport is
 unavailable.
+
+``send_feedback`` uses the same endpoint for ``agentbricks feedback``.  It is the opposite of
+command telemetry: the user asked for the upload, so it ignores the opt-out, waits for the server's
+answer, and reports failures.
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ from click.core import ParameterSource
 from requests.exceptions import ConnectionError as RequestsConnectionError
 from requests.exceptions import Timeout as RequestsTimeout
 
+from databricks_agentbricks.telemetry import recent_invocations
 from databricks_agentbricks.telemetry.scrub import MAX_FAILURE_INPUT_CHARS, scrub_failure_text
 
 _DISABLE_TELEMETRY_ENV = "AGENTBRICKS_DISABLE_TELEMETRY"
@@ -41,6 +46,15 @@ _MAX_PARAMETER_ENTRIES = 64
 _MAX_CONTEXT_DEPTH = 32
 _MAX_STATIC_NAME_LENGTH = 128
 _DEPLOYMENT_META_KEY = "agentbricks.deployment_telemetry"
+_INVOCATION_META_KEY = "agentbricks.invocation_id"
+# Feedback is not itself something to report on, so it never becomes the linked command.
+FEEDBACK_COMMAND_PATH = "agentbricks feedback"
+_RECENT_INVOCATIONS_FILE = "recent-invocations.json"
+
+# A person (or agent) is waiting on the receipt, and a hung upload must not hang the CLI.
+_FEEDBACK_WAIT_S = 30.0
+# The FEEDBACK Jira component for Agent Bricks custom agents, owned by the team behind this CLI.
+_FEEDBACK_COMPONENT = "AgentBricks.CustomAgent"
 DeploymentOutcome = Literal[
     "DEPLOYMENT_OUTCOME_UNSPECIFIED",
     "DEPLOYMENT_OUTCOME_RUNNING",
@@ -59,10 +73,25 @@ class DeploymentTelemetry:
     deployment_outcome: DeploymentOutcome = "DEPLOYMENT_OUTCOME_UNSPECIFIED"
 
 
+def begin_invocation(ctx: Any) -> None:
+    """Give the leaf command about to run its own invocation ID, shared by all its records."""
+    ctx.meta[_INVOCATION_META_KEY] = str(uuid.uuid4())
+
+
+def _invocation_id(ctx: Any) -> str | None:
+    value = getattr(ctx, "meta", {}).get(_INVOCATION_META_KEY)
+    return value if isinstance(value, str) else None
+
+
 def begin_deployment(*, background_child: bool = False) -> None:
     ctx = click.get_current_context()
+    invocation_id = _invocation_id(ctx)
+    if invocation_id is None:
+        # Commands built outside `AgentBricksCommand` (tests, custom trees) still get an ID.
+        invocation_id = str(uuid.uuid4())
+        ctx.meta[_INVOCATION_META_KEY] = invocation_id
     ctx.meta[_DEPLOYMENT_META_KEY] = DeploymentTelemetry(
-        invocation_id=str(uuid.uuid4()), background_child=background_child
+        invocation_id=invocation_id, background_child=background_child
     )
 
 
@@ -156,6 +185,7 @@ class _AgentBricksCliLog:
     parameters: tuple[_ParameterEntry, ...] = ()
     failure_message: str | None = None
     deployment: DeploymentTelemetry | None = None
+    invocation_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -171,9 +201,11 @@ class _AgentBricksCliLog:
             data["parameters"] = [parameter.to_dict() for parameter in self.parameters]
         if self.failure_message is not None:
             data["failure_message"] = self.failure_message
+        invocation_id = self.deployment.invocation_id if self.deployment else self.invocation_id
+        if invocation_id is not None:
+            data["invocation_id"] = invocation_id
         if self.deployment is not None:
             data.update(
-                invocation_id=self.deployment.invocation_id,
                 background_child=self.deployment.background_child,
                 details_link_emitted=self.deployment.details_link_emitted,
                 deployment_outcome=self.deployment.deployment_outcome,
@@ -182,16 +214,50 @@ class _AgentBricksCliLog:
 
 
 @dataclass(frozen=True)
+class _FastFeedbackLog:
+    """``FastFeedbackLog`` from Universe's ``proto/logs/frontend/docs-platform``.
+
+    The shared in-product feedback record: each one becomes a FEEDBACK Jira ticket for
+    ``parent_ui``'s component, with ``origin`` naming the feature.
+    """
+
+    text: str
+    origin: str
+    can_be_contacted: bool
+    ui_versions: str
+    user_agent: str | None = None
+    reference_event_id: str | None = None
+    parent_ui: str = _FEEDBACK_COMPONENT
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "parent_ui": self.parent_ui,
+            "origin": self.origin,
+            "can_be_contacted": self.can_be_contacted,
+            "ui_versions": self.ui_versions,
+            "text": self.text,
+        }
+        if self.user_agent:
+            data["user_agent"] = self.user_agent
+        if self.reference_event_id is not None:
+            data["reference_event_id"] = self.reference_event_id
+        return data
+
+
+@dataclass(frozen=True)
 class _FrontendLogPayload:
-    log: _AgentBricksCliLog
+    log: _AgentBricksCliLog | _FastFeedbackLog
     event_id: str
     upload_time_ms: int
 
     def to_json(self) -> str:
+        entry = (
+            "fast_feedback_log" if isinstance(self.log, _FastFeedbackLog) else "agentbricks_cli_log"
+        )
         return json.dumps(
             {
                 "frontend_log_event_id": self.event_id,
-                "entry": {"agentbricks_cli_log": self.log.to_dict()},
+                "entry": {entry: self.log.to_dict()},
             },
             ensure_ascii=False,
             separators=(",", ":"),
@@ -221,6 +287,7 @@ def emit_command(
         error_category=error_category,
         exception=exception,
     )
+    _remember_invocation(log)
     payload = _FrontendLogPayload(
         log=log,
         event_id=str(uuid.uuid4()),
@@ -231,6 +298,30 @@ def emit_command(
     )
     worker.start()
     worker.join(_MAX_FOREGROUND_WAIT_S)
+
+
+def recent_invocations_path() -> Any:
+    # Local import: `cli.auth` owns the `~/.agentbricks` location and its test override.
+    from databricks_agentbricks.cli.auth import _config_file
+
+    return _config_file().parent / _RECENT_INVOCATIONS_FILE
+
+
+def _remember_invocation(log: _AgentBricksCliLog) -> None:
+    """Keep the ID locally so a later `agentbricks feedback` can say which run it is about."""
+    try:
+        invocation_id = log.deployment.invocation_id if log.deployment else log.invocation_id
+        if invocation_id is None or log.command_path == FEEDBACK_COMMAND_PATH:
+            return
+        # The deploy --no-wait child is internal; the user ran (and would report on) its parent.
+        if log.deployment is not None and log.deployment.background_child:
+            return
+        recent_invocations.record(
+            recent_invocations_path(),
+            recent_invocations.RecentInvocation(invocation_id, log.command_path, time.time()),
+        )
+    except BaseException:
+        return
 
 
 def _telemetry_disabled() -> bool:
@@ -485,6 +576,7 @@ def _build_log(
         parameters=invocation.parameters,
         failure_message=_failure_message(exception) if is_failure else None,
         deployment=_deployment_metadata(ctx),
+        invocation_id=_invocation_id(ctx),
     )
 
 
@@ -569,4 +661,104 @@ def _send(ctx: Any, payload: dict[str, Any]) -> None:
         return
 
 
-__all__ = ["emit_command"]
+def send_feedback(
+    workspace_client: Any,
+    *,
+    text: str,
+    origin: str,
+    can_be_contacted: bool,
+    reference_event_id: str | None,
+    wait_s: float = _FEEDBACK_WAIT_S,
+) -> str:
+    """Upload one feedback record and return its ID once Databricks has accepted it.
+
+    Raises `AgentCliError` saying whether the feedback was not sent, or was sent but not confirmed
+    (when retrying could file it twice).  The server deduplicates on the returned ID.
+    """
+    from databricks_agentbricks.errors import AgentCliError, wrap_api_error
+
+    user_agent = getattr(getattr(workspace_client, "config", None), "user_agent", None)
+    log = _FastFeedbackLog(
+        text=text,
+        origin=origin,
+        can_be_contacted=can_be_contacted,
+        ui_versions=f"agentbricks-cli:{_package_version()}",
+        # The SDK's User-Agent names the coding agent, when it detects one, so triage can tell
+        # agent-filed reports apart.
+        user_agent=user_agent if isinstance(user_agent, str) else None,
+        reference_event_id=reference_event_id,
+    )
+    feedback_id = str(uuid.uuid4())
+    body = _FrontendLogPayload(
+        log=log, event_id=feedback_id, upload_time_ms=int(time.time() * 1000)
+    ).to_body()
+    outcome: dict[str, Any] = {}
+
+    def upload() -> None:
+        try:
+            outcome["response"] = workspace_client.api_client.do("POST", _TELEMETRY_PATH, body=body)
+        except BaseException as exc:
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=upload, name="agentbricks-feedback", daemon=True)
+    worker.start()
+    worker.join(wait_s)
+
+    def not_sent(reason: str, category: str) -> AgentCliError:
+        return AgentCliError(
+            f"Feedback {feedback_id} was not sent: {reason}",
+            hint="Fix the problem above, then run the command again.",
+            error_category=category,
+        )
+
+    def unconfirmed(reason: str) -> AgentCliError:
+        return AgentCliError(
+            f"Feedback {feedback_id} could not be confirmed as sent: {reason}",
+            hint="Databricks may have received it, so sending it again can file it twice.",
+            error_category="ERROR_CATEGORY_NETWORK",
+        )
+
+    if worker.is_alive():
+        raise unconfirmed(f"Databricks did not answer within {wait_s:g}s.")
+    error = outcome.get("error")
+    if error is not None:
+        reason = wrap_api_error(error).message if isinstance(error, Exception) else repr(error)
+        if _feedback_rejected(error):
+            raise not_sent(reason, _error_category(error))
+        raise unconfirmed(reason)
+    accepted = _accepted_count(outcome.get("response"))
+    if accepted is not None and accepted >= 1:
+        return feedback_id
+    if accepted == 0:
+        raise not_sent("Databricks did not accept it.", "ERROR_CATEGORY_RUNTIME")
+    raise unconfirmed("Databricks did not report whether it was stored.")
+
+
+def _accepted_count(response: Any) -> int | None:
+    value = response.get("numProtoSuccess") if isinstance(response, dict) else None
+    if type(value) is int:
+        return value
+    # Proto JSON may encode int64 counts as strings.
+    if isinstance(value, str) and value.isdigit():
+        return int(value)
+    return None
+
+
+def _feedback_rejected(error: BaseException) -> bool:
+    """Whether the server answered with an error that means it stored nothing."""
+    try:
+        from databricks.sdk.errors import (
+            BadRequest,
+            NotFound,
+            PermissionDenied,
+            TooManyRequests,
+            Unauthenticated,
+        )
+    except ImportError:
+        return False
+    rejected = (BadRequest, NotFound, PermissionDenied, TooManyRequests, Unauthenticated)
+    # The SDK's exhausted-retry TimeoutError chains the last answer as its cause.
+    return any(isinstance(cause, rejected) for cause in _exception_chain(error))
+
+
+__all__ = ["emit_command", "send_feedback"]

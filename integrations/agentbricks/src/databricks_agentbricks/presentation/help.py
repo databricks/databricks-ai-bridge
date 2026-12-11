@@ -20,6 +20,7 @@ _COMMAND_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("DEVELOP", ("dev", "tools", "memory", "sessions", "tracing")),
     ("SHIP", ("deploy", "deployments")),
     ("EXPERIMENTAL", ("experimental",)),
+    ("SUPPORT", ("feedback",)),
 )
 
 # Each example is either a bare command, or a (command, comment) pair. The comment is a short gloss
@@ -37,6 +38,16 @@ _EXAMPLES: dict[CommandPath, tuple[Example, ...]] = {
     ),
     ("login",): (("agentbricks login --profile my-workspace", "save a profile as your default"),),
     ("logout",): (("agentbricks logout", "forget the saved default profile"),),
+    ("feedback",): (
+        (
+            'agentbricks feedback --command deploy "deploy waited 10 minutes with no progress"',
+            "report a problem with your last deploy",
+        ),
+        (
+            'agentbricks feedback "init should offer a LlamaIndex template"',
+            "suggest an improvement",
+        ),
+    ),
     ("init",): (
         ("agentbricks init my-agent", "scaffold a new agent project"),
         (
@@ -663,6 +674,7 @@ _SHORT_HELP: dict[CommandPath, str] = {
     ("sessions",): "Manage an agent's conversation sessions",
     ("tools",): "Discover integrations and manage tool bindings",
     ("tracing",): "Set up and inspect agent tracing",
+    ("feedback",): "Send feedback to Databricks",
 }
 
 
@@ -744,7 +756,14 @@ def _root_epilog() -> str:
             "Then `agentbricks login --profile my-workspace` saves it as your default.",
         ]
     )
-    links = "\n".join(["\b", f"Docs:   {_DOCS_URL}", f"Issues: {_ISSUES_URL}"])
+    links = "\n".join(
+        [
+            "\b",
+            f"Docs:     {_DOCS_URL}",
+            f"Issues:   {_ISSUES_URL}",
+            'Feedback: agentbricks feedback "<what happened>"',
+        ]
+    )
     return f"{_getting_started_epilog()}\n\n{auth}\n\n{links}"
 
 
