@@ -297,15 +297,15 @@ def test_provision_falls_back_when_setting_reads_fail():
     assert "could not be read" in result.uc_note
 
 
-def test_provision_falls_back_when_link_fails():
-    # Linking is best-effort: when the re-read confirms the experiment carries no UC tags (e.g.
-    # schema permissions or a gated tracing API blocked the link), the managed experiment is kept
-    # and the reason reported, instead of failing the deploy.
+def test_provision_falls_back_when_link_fails(monkeypatch):
+    # Linking is best-effort: when the re-read keeps confirming the experiment carries no UC
+    # tags (e.g. schema permissions or a gated tracing API blocked the link), the managed
+    # experiment is kept and the reason reported, instead of failing the deploy.
+    monkeypatch.setattr(tracing_client.time, "sleep", lambda _: None)
+    attempts = tracing_client._LINKED_TABLE_READ_ATTEMPTS
     mlflow = mock.Mock()
-    mlflow.get_experiment_by_name.side_effect = [  # absent, then the post-failure re-read
-        None,
-        types.SimpleNamespace(experiment_id="eid-1", tags={}),  # visible, not UC-linked
-    ]
+    managed = types.SimpleNamespace(experiment_id="eid-1", tags={})  # visible, not UC-linked
+    mlflow.get_experiment_by_name.side_effect = [None, *([managed] * attempts)]
     mlflow.create_experiment.return_value = "eid-1"
     mlflow.tracing.set_experiment_trace_location.side_effect = RuntimeError("no USE_SCHEMA")
     result = _provision(mlflow)
@@ -313,6 +313,7 @@ def test_provision_falls_back_when_link_fails():
     assert result.tables == tracing_mod.MLflowTraceTables()
     assert result.uc_note is not None
     assert "uc_catalog.default" in result.uc_note
+    assert mlflow.get_experiment_by_name.call_count == 1 + attempts  # empty reads retried too
 
 
 def test_provision_keeps_grants_when_the_link_lands_but_reports_an_error():
@@ -401,6 +402,71 @@ def test_provision_recovers_when_the_post_link_reread_fails_once(monkeypatch):
     assert sleeps == [tracing_client._LINKED_TABLE_READ_RETRY_S]
 
 
+def test_provision_skips_the_backoff_when_the_first_reread_confirms(monkeypatch):
+    # The common path - the link lands and the very first re-read already sees the tags - pays
+    # none of the retry backoff.
+    sleeps = []
+    monkeypatch.setattr(tracing_client.time, "sleep", sleeps.append)
+    mlflow = mock.Mock()
+    mlflow.get_experiment_by_name.side_effect = [  # absent, then the linked experiment
+        None,
+        _uc_linked_experiment("eid-1"),
+    ]
+    mlflow.create_experiment.return_value = "eid-1"
+    result = _provision(mlflow)
+    assert result.uc_note is None
+    assert result.tables.spans == "uc_catalog.default.mlflow_experiment_trace_otel_spans"
+    assert mlflow.get_experiment_by_name.call_count == 2
+    assert sleeps == []
+
+
+def test_provision_recovers_when_the_first_reread_shows_no_uc_tags(monkeypatch):
+    # A first re-read that still shows pre-link tags is retried within the same budget: once the
+    # tags appear the tables are returned, so the app keeps its MODIFY grants and the deploy is
+    # not disturbed.
+    sleeps = []
+    monkeypatch.setattr(tracing_client.time, "sleep", sleeps.append)
+    mlflow = mock.Mock()
+    mlflow.get_experiment_by_name.side_effect = [  # absent, stale, then the linked experiment
+        None,
+        types.SimpleNamespace(experiment_id="eid-1", tags={}),
+        _uc_linked_experiment("eid-1"),
+    ]
+    mlflow.create_experiment.return_value = "eid-1"
+    result = _provision(mlflow)
+    assert result.experiment_id == "eid-1"
+    assert result.tables == tracing_mod.MLflowTraceTables(
+        spans="uc_catalog.default.mlflow_experiment_trace_otel_spans",
+        logs="uc_catalog.default.mlflow_experiment_trace_otel_logs",
+        annotations="uc_catalog.default.mlflow_experiment_trace_otel_annotations",
+        metrics="uc_catalog.default.mlflow_experiment_trace_otel_metrics",
+    )
+    assert result.uc_note is None
+    assert mlflow.get_experiment_by_name.call_count == 3  # the lookup plus two re-reads
+    assert sleeps == [tracing_client._LINKED_TABLE_READ_RETRY_S]
+
+
+def test_provision_raises_when_the_reread_never_shows_uc_tags(monkeypatch):
+    # A successful link whose tables never appear is inconsistent: the deploy must not accept a
+    # managed-store reading (the app would silently miss its MODIFY grants), so the recoverable
+    # error names what the read showed instead of an exception.
+    monkeypatch.setattr(tracing_client.time, "sleep", lambda _: None)
+    attempts = tracing_client._LINKED_TABLE_READ_ATTEMPTS
+    mlflow = mock.Mock()
+    managed = types.SimpleNamespace(experiment_id="eid-1", tags={})
+    mlflow.get_experiment_by_name.side_effect = [None, *([managed] * attempts)]
+    mlflow.create_experiment.return_value = "eid-1"
+    with pytest.raises(
+        AgentCliError, match="linking the experiment to uc_catalog.default succeeded"
+    ) as raised:
+        _provision(mlflow)
+    message = str(raised.value)
+    assert "could not be confirmed (the read showed no UC trace tables)" in message
+    assert "rerunning `agentbricks deploy` finishes the setup" in message
+    assert mlflow.get_experiment_by_name.call_count == 1 + attempts  # the empty reads retried
+    mlflow.tracing.set_experiment_trace_location.assert_called_once()  # the link did land
+
+
 def test_provision_raises_when_the_post_link_reread_keeps_failing(monkeypatch):
     # The link landed, but its re-read never confirms the UC tables: the result must not claim
     # success (the app would silently miss its MODIFY grants) or a managed-store fallback, so a
@@ -418,7 +484,7 @@ def test_provision_raises_when_the_post_link_reread_keeps_failing(monkeypatch):
     ) as raised:
         _provision(mlflow)
     message = str(raised.value)
-    assert "could not be read back (flaky read)" in message
+    assert "could not be confirmed (flaky read)" in message
     assert "rerunning `agentbricks deploy` finishes the setup" in message
     assert mlflow.get_experiment_by_name.call_count == 1 + attempts  # the retries ran out
     mlflow.tracing.set_experiment_trace_location.assert_called_once()  # the link did land
@@ -443,7 +509,7 @@ def test_provision_raises_when_the_link_fails_and_the_reread_stays_unreadable(mo
         _provision(mlflow)
     message = str(raised.value)
     assert "failed (no USE_SCHEMA)" in message
-    assert "could not be read back (flaky read)" in message
+    assert "could not be confirmed (flaky read)" in message
     assert "rerunning `agentbricks deploy` finishes the setup" in message
     assert mlflow.get_experiment_by_name.call_count == 1 + attempts
 

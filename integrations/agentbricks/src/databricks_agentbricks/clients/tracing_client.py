@@ -283,13 +283,20 @@ _LINKED_TABLE_READ_ATTEMPTS = 3
 _LINKED_TABLE_READ_RETRY_S = 1.0
 
 
+# Why a re-read stayed unconfirmed when the experiment itself reads back fine: its tags show no
+# UC tables. A landed link stamps them, so this says the link is stale or absent - not that the
+# read failed - and the caller treats it differently from a read that kept erroring.
+_NO_UC_TRACE_TABLES_READ = "the read showed no UC trace tables"
+
+
 def _linked_tables(mlflow: Any, name: str) -> tuple[Optional[MLflowTraceTables], Optional[str]]:
-    """Re-read the experiment's UC table tags, plus why the read failed when it stayed unconfirmed.
+    """Re-read the experiment's UC table tags, plus why they stayed unconfirmed.
 
     The link stamps the tags; the re-read turns them into the tables that drive the app's grants.
-    Tables are returned only once the read confirms them (empty = the experiment is managed); an
-    unconfirmed read returns no tables with the last failure, so it can never be mistaken for a
-    confirmed managed experiment - the link outcome is then unknown to the caller.
+    Tables are returned only once a read confirms them: a landed link makes an empty tag set
+    inconsistent, so an empty read is retried like a failed one rather than accepted as a managed
+    experiment. An unconfirmed read returns no tables with the last outcome instead, so the link
+    outcome stays unknown to anything that would mistake it for a confirmed result.
     """
     read_error: Optional[str] = None
     for attempt in range(_LINKED_TABLE_READ_ATTEMPTS):
@@ -299,10 +306,16 @@ def _linked_tables(mlflow: Any, name: str) -> tuple[Optional[MLflowTraceTables],
         except Exception as exc:  # noqa: BLE001 - retried here, then reported by the caller
             linked, read_error = None, str(exc)
         if linked is not None:
-            return uc_trace_tables(linked), None
-        # The experiment was created moments ago, so a read returning nothing is as unconfirmed
-        # as one that errors.
-        read_error = read_error or "the experiment was not visible"
+            tables = uc_trace_tables(linked)
+            if tables:
+                return tables, None
+            # A landed link stamps the UC tags, so an experiment that reads back without them is
+            # an unconfirmed read, not a managed experiment.
+            read_error = _NO_UC_TRACE_TABLES_READ
+        else:
+            # The experiment was created moments ago, so a read returning nothing is as
+            # unconfirmed as one that errors.
+            read_error = read_error or "the experiment was not visible"
         if attempt + 1 < _LINKED_TABLE_READ_ATTEMPTS:
             time.sleep(_LINKED_TABLE_READ_RETRY_S)
     return None, read_error
@@ -311,7 +324,7 @@ def _linked_tables(mlflow: Any, name: str) -> tuple[Optional[MLflowTraceTables],
 def _unresolved_link_error(
     location: str, link_error: Optional[Exception], read_error: str
 ) -> AgentCliError:
-    """The recoverable error for a fresh experiment whose UC tables stayed unreadable.
+    """The recoverable error for a fresh experiment whose UC tables stayed unconfirmed.
 
     What is known differs - the link call succeeded, or it only raised - so the message says
     which. Both end the same way: the experiment already exists, so rerunning the deploy reads
@@ -322,11 +335,11 @@ def _unresolved_link_error(
     if link_error is None:
         return AgentCliError(
             f"linking the experiment to {location} succeeded, but its UC trace tables could "
-            f"not be read back ({read_error}){rerun}"
+            f"not be confirmed ({read_error}){rerun}"
         )
     return AgentCliError(
         f"linking the experiment to {location} failed ({link_error}) and its UC trace tables "
-        f"could not be read back ({read_error}){rerun}"
+        f"could not be confirmed ({read_error}){rerun}"
     )
 
 
@@ -363,26 +376,28 @@ def provision_trace_experiment(
         link_error = exc
     tables, read_error = _linked_tables(mlflow, name)
     if tables is None:
-        assert read_error is not None  # the retry loop records the last failure before giving up
+        assert read_error is not None  # the retry loop records the last outcome before giving up
+        # Reads that kept finding the experiment itself but never its UC tags, after a link call
+        # that raised, consistently say the link never landed: today's managed fallback.
+        if link_error is not None and read_error == _NO_UC_TRACE_TABLES_READ:
+            return ResolvedTraceExperiment(
+                experiment_id=provision.experiment_id,
+                tables=MLflowTraceTables(),
+                uc_note=f"linking the experiment to {defaults.catalog}.{defaults.schema} failed ({link_error})",
+            )
         raise _unresolved_link_error(
             f"{defaults.catalog}.{defaults.schema}", link_error, read_error
         ) from link_error
     if link_error is not None:
-        if tables:
-            # A landed link still needs its table grants, so the tables are returned with a
-            # warning about the link rather than a managed-store fallback.
-            return ResolvedTraceExperiment(
-                experiment_id=provision.experiment_id,
-                tables=tables,
-                uc_note=(
-                    f"linking the experiment to {defaults.catalog}.{defaults.schema} reported "
-                    f"an error ({link_error}); the experiment is UC-linked"
-                ),
-            )
+        # A landed link still needs its table grants, so the tables are returned with a
+        # warning about the link rather than a managed-store fallback.
         return ResolvedTraceExperiment(
             experiment_id=provision.experiment_id,
-            tables=MLflowTraceTables(),
-            uc_note=f"linking the experiment to {defaults.catalog}.{defaults.schema} failed ({link_error})",
+            tables=tables,
+            uc_note=(
+                f"linking the experiment to {defaults.catalog}.{defaults.schema} reported "
+                f"an error ({link_error}); the experiment is UC-linked"
+            ),
         )
     return ResolvedTraceExperiment(
         experiment_id=provision.experiment_id,

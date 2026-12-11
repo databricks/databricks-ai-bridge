@@ -747,7 +747,7 @@ def test_tracing_provisioner_surfaces_an_unresolved_post_link_read(tmp_path: pat
     # rerun finishes the setup.
     error = AgentCliError(
         "linking the experiment to uc_catalog.default succeeded, but its UC trace tables could "
-        "not be read back (flaky read); rerunning `agentbricks deploy` finishes the setup"
+        "not be confirmed (flaky read); rerunning `agentbricks deploy` finishes the setup"
     )
     provisioner, state, reporter, ctx = _reconcile_tracing(tmp_path, error)
 
