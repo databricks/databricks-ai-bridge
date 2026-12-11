@@ -16,6 +16,7 @@ from unittest import mock
 
 import pytest
 from click.testing import CliRunner
+from databricks.sdk.errors import Cancelled, InternalError, NotFound, PermissionDenied
 
 from databricks_agentbricks.cli import tracing as tracing_mod
 from databricks_agentbricks.clients import local_tracing_client, mlflow_trace_client, tracing_client
@@ -159,9 +160,10 @@ def test_create_experiment_idempotent_returns_uc_tables():
 
 # --- provision_trace_experiment: UC-based tracing by default --------------------------
 #
-# The tags MLflow stamps on a fresh experiment linked to the default catalog's schema. Table
-# names come from the link handler (mlflow_experiment_trace + _otel_<kind>, destination = the
-# 2-part catalog.schema); `default` is the schema the default-catalog setting itself assumes.
+# The fixtures below carry the SHARED schema-table tags (mlflow_experiment_trace_* tables, 2-part
+# catalog.schema destination) that the v4 link stamps; they stand in for the existing
+# experiments a workspace already holds. New provisioning links per-experiment table-prefix
+# locations instead (see _prefix_linked_experiment).
 
 
 def _setting_not_found():
@@ -248,7 +250,7 @@ def _defaults_workspace_client(workspace) -> mock.Mock:
 def _provision(mlflow, workspace=None):
     """Run provision_trace_experiment with a mocked mlflow module against ``workspace``'s settings.
 
-    The default workspace carries both UC defaults (the linking cases); tests covering a
+    The default workspace carries a default catalog (the linking cases); tests covering a
     fallback reason pass their own. Returns the provisioned result.
     """
     if workspace is None:
@@ -376,6 +378,95 @@ def test_provision_degrades_to_managed_when_the_locations_api_is_unavailable(mon
     assert result.tables == tracing_mod.MLflowTraceTables()
     assert result.uc_note is not None
     assert "uc_catalog.default" in result.uc_note
+
+
+def test_provision_falls_back_when_the_location_create_fails(monkeypatch):
+    # A create failure of any kind is definitive: the link request never went out, so the
+    # experiment is not UC-linked, and the deploy falls back to managed tracing.
+    monkeypatch.setattr(tracing_client.time, "sleep", lambda _: None)
+    attempts = tracing_client._LINKED_TABLE_READ_ATTEMPTS
+    mlflow = mock.Mock()
+    managed = types.SimpleNamespace(experiment_id="eid-1", tags={})
+    mlflow.get_experiment_by_name.side_effect = [None, *([managed] * attempts)]
+    mlflow.create_experiment.return_value = "eid-1"
+    workspace = _fake_workspace()
+    workspace.api_client.do.side_effect = RuntimeError("no CREATE_TABLE")
+    result = _provision(mlflow, workspace)
+    assert result.tables == tracing_mod.MLflowTraceTables()
+    assert result.uc_note == "linking the experiment to uc_catalog.default failed (no CREATE_TABLE)"
+    # The link call never ran: only the create endpoint was reached.
+    assert [call.args[1] for call in workspace.api_client.do.call_args_list] == [
+        "/api/5.0/mlflow/tracing/locations"
+    ]
+
+
+@pytest.mark.parametrize("rejection", [PermissionDenied("no MODIFY"), NotFound("no experiment")])
+def test_provision_falls_back_when_the_link_call_is_rejected(monkeypatch, rejection):
+    # A 4xx rejection of the link request is definitive (the request cannot have committed),
+    # so with the re-read confirming no UC tags the deploy falls back to managed tracing.
+    monkeypatch.setattr(tracing_client.time, "sleep", lambda _: None)
+    attempts = tracing_client._LINKED_TABLE_READ_ATTEMPTS
+    mlflow = mock.Mock()
+    managed = types.SimpleNamespace(experiment_id="eid-1", tags={})
+    mlflow.get_experiment_by_name.side_effect = [None, *([managed] * attempts)]
+    mlflow.create_experiment.return_value = "eid-1"
+    workspace = _fake_workspace()
+    workspace.api_client.do.side_effect = [None, rejection]  # create ok, link rejected
+    result = _provision(mlflow, workspace)
+    assert result.tables == tracing_mod.MLflowTraceTables()
+    assert result.uc_note == f"linking the experiment to uc_catalog.default failed ({rejection})"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [InternalError("db down"), TimeoutError("timed out"), Cancelled("client closed")],
+)
+def test_provision_raises_when_an_ambiguous_link_failure_leaves_no_tags(monkeypatch, failure):
+    # A 5xx, transport failure, or cancelled request may have committed the link with its tags
+    # not yet visible: the deploy must not claim managed storage (the app would silently miss
+    # its MODIFY grants), so the recoverable error carries the link failure and the rerun
+    # instruction.
+    monkeypatch.setattr(tracing_client.time, "sleep", lambda _: None)
+    attempts = tracing_client._LINKED_TABLE_READ_ATTEMPTS
+    mlflow = mock.Mock()
+    managed = types.SimpleNamespace(experiment_id="eid-1", tags={})
+    mlflow.get_experiment_by_name.side_effect = [None, *([managed] * attempts)]
+    mlflow.create_experiment.return_value = "eid-1"
+    workspace = _fake_workspace()
+    workspace.api_client.do.side_effect = [None, failure]  # create ok, link failed ambiguously
+    with pytest.raises(AgentCliError) as raised:
+        _provision(mlflow, workspace)
+    assert str(raised.value) == (
+        f"linking the experiment to uc_catalog.default failed ({failure}) and its UC trace "
+        "tables could not be confirmed (the read showed no UC trace tables); rerunning "
+        "`agentbricks deploy` finishes the setup"
+    )
+
+
+def test_provision_keeps_grants_when_an_ambiguous_failure_lands_the_link(monkeypatch):
+    # The ambiguous failure did commit: the re-read confirms the UC tags, so the tables are
+    # returned (the app keeps its MODIFY grants) and the note says the experiment is UC-linked.
+    monkeypatch.setattr(tracing_client.time, "sleep", lambda _: None)
+    mlflow = mock.Mock()
+    mlflow.get_experiment_by_name.side_effect = [  # absent, then the post-failure re-read
+        None,
+        _prefix_linked_experiment("eid-1"),
+    ]
+    mlflow.create_experiment.return_value = "eid-1"
+    workspace = _fake_workspace()
+    workspace.api_client.do.side_effect = [None, InternalError("db down")]  # link failed late
+    result = _provision(mlflow, workspace)
+    prefix = "experiment_6051921418418893_eid-1"
+    assert result.tables == tracing_mod.MLflowTraceTables(
+        spans=f"uc_catalog.default.{prefix}_otel_spans",
+        logs=f"uc_catalog.default.{prefix}_otel_logs",
+        annotations=f"uc_catalog.default.{prefix}_otel_annotations",
+        metrics=f"uc_catalog.default.{prefix}_otel_metrics",
+    )
+    assert result.uc_note == (
+        "linking the experiment to uc_catalog.default reported an error (db down); "
+        "the experiment is UC-linked"
+    )
 
 
 def test_provision_falls_back_when_the_workspace_id_is_unresolvable(monkeypatch):

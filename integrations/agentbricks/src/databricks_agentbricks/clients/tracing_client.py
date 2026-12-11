@@ -35,7 +35,8 @@ class TraceTable:
     full_name: str
 
 
-# An experiment linked to a UC schema carries this destination tag. Managed experiments do not.
+# A UC-linked experiment carries this destination tag (2-part for schema links, 3-part for
+# table-prefix ones). Managed experiments do not.
 _UC_TRACE_TAG = "mlflow.experiment.databricksTraceDestinationPath"
 _UC_TRACE_SPAN_TAG = "mlflow.experiment.databricksTraceSpanStorageTable"
 _UC_TRACE_LOG_TAG = "mlflow.experiment.databricksTraceLogStorageTable"
@@ -260,6 +261,53 @@ def resolve_uc_trace_defaults(client: Any) -> tuple[Optional[UcTraceDefaults], O
 _V5_TRACE_LOCATIONS_ENDPOINT = "/api/5.0/mlflow/tracing/locations"
 
 
+class _LinkRejected(Exception):
+    """A link failure that proves the experiment was not linked, with the rejection's text.
+
+    Raised when the location create failed (the link request never went out) or the link
+    endpoint answered a definitive rejection. Ambiguous failures - 5xx, timeouts, transport
+    errors, where the link may have committed with its tags not yet visible - stay plain
+    exceptions so the caller keeps the link's outcome unresolved.
+    """
+
+    def __init__(self, rejection: Exception) -> None:
+        super().__init__(str(rejection))
+        self.rejection = rejection
+
+
+def _link_rejections() -> tuple[type[Exception], ...]:
+    """The databricks-sdk's 4xx error classes: a REST rejection that cannot have committed.
+
+    ``databricks.sdk.errors.platform`` maps the 4xx statuses to BadRequest (400, with
+    InvalidState / InvalidParameterValue), Unauthenticated (401), PermissionDenied (403),
+    NotFound (404, with ResourceDoesNotExist), ResourceConflict (409, with Aborted /
+    AlreadyExists / ResourceAlreadyExists) and TooManyRequests (429, with ResourceExhausted /
+    RequestLimitExceeded). Its 5xx classes (InternalError, NotImplemented,
+    TemporarilyUnavailable, DeadlineExceeded) are deliberately absent, as is plain
+    DatabricksError, so unmapped statuses and non-Databricks errors (timeouts, transport) stay
+    ambiguous - as is Cancelled (499), where the client stopped waiting but the server may have
+    committed the link anyway.
+    """
+    # Lazy import: this module loads at CLI startup and the SDK import costs most of a second.
+    from databricks.sdk.errors import (  # noqa: PLC0415
+        BadRequest,
+        NotFound,
+        PermissionDenied,
+        ResourceConflict,
+        TooManyRequests,
+        Unauthenticated,
+    )
+
+    return (
+        BadRequest,
+        Unauthenticated,
+        PermissionDenied,
+        NotFound,
+        ResourceConflict,
+        TooManyRequests,
+    )
+
+
 def _link_uc_trace_location(client: Any, experiment_id: str, defaults: UcTraceDefaults) -> None:
     """Point a fresh experiment's traces at its own UC tables through MLflow's v5 locations API.
 
@@ -268,27 +316,38 @@ def _link_uc_trace_location(client: Any, experiment_id: str, defaults: UcTraceDe
     stamps the UC table tags that ``uc_trace_tables`` - and the deploy's app grants - read. The
     prefix mirrors MLflow's own per-experiment convention, so no two agents share a table set and
     the workspace id keeps experiment ids from colliding across workspaces sharing a metastore.
+    Definitive failures (the create never succeeded, or the link endpoint rejected the request)
+    surface as :class:`_LinkRejected` so the caller can keep the managed fallback.
     """
     workspace = client.workspace_client
     workspace_id = workspace.config.workspace_id
     if not isinstance(workspace_id, str) or not workspace_id:
-        raise AgentCliError("Could not resolve the workspace id for the experiment's trace tables.")
+        # No call has run, so the experiment is definitively not linked.
+        raise _LinkRejected(
+            AgentCliError("Could not resolve the workspace id for the experiment's trace tables.")
+        )
     location = {
         "catalog_name": defaults.catalog,
         "schema_name": defaults.schema,
         "table_prefix": f"experiment_{workspace_id}_{experiment_id}",
     }
     api = workspace.api_client
-    api.do(
-        "POST",
-        _V5_TRACE_LOCATIONS_ENDPOINT,
-        body={"uc_table_prefix": location},
-    )
-    api.do(
-        "POST",
-        f"/api/5.0/mlflow/experiments/{experiment_id}/trace-location:link",
-        body={"experiment_id": experiment_id, "uc_table_prefix": location},
-    )
+    try:
+        api.do(
+            "POST",
+            _V5_TRACE_LOCATIONS_ENDPOINT,
+            body={"uc_table_prefix": location},
+        )
+    except Exception as exc:  # noqa: BLE001 - the link request below never ran
+        raise _LinkRejected(exc) from exc
+    try:
+        api.do(
+            "POST",
+            f"/api/5.0/mlflow/experiments/{experiment_id}/trace-location:link",
+            body={"experiment_id": experiment_id, "uc_table_prefix": location},
+        )
+    except _link_rejections() as exc:
+        raise _LinkRejected(exc) from exc
 
 
 # Retries for re-reading a just-linked experiment's UC table tags before the link outcome is
@@ -387,15 +446,18 @@ def provision_trace_experiment(
     try:
         _link_uc_trace_location(client, provision.experiment_id, defaults)
     except Exception as exc:  # noqa: BLE001 - whether the link landed is decided by the re-read
-        # The link can raise after it already landed (e.g. while the GenAI views are created), so
-        # the re-read - not the call's outcome - decides what the experiment now is.
+        # The link can raise after it already landed (e.g. while the GenAI views are created), or
+        # after committing with its tags not yet visible - so the re-read, not the call's
+        # outcome, decides what the experiment now is.
         link_error = exc
     tables, read_error = _linked_tables(mlflow, name)
     if tables is None:
         assert read_error is not None  # the retry loop records the last outcome before giving up
         # Reads that kept finding the experiment itself but never its UC tags, after a link call
-        # that raised, consistently say the link never landed: today's managed fallback.
-        if link_error is not None and read_error == _NO_UC_TRACE_TABLES_READ:
+        # that raised: a definitive rejection proves the link never landed (today's managed
+        # fallback), while an ambiguous failure may have committed with its tags not yet
+        # visible - claiming managed storage then would silently drop the app's table grants.
+        if isinstance(link_error, _LinkRejected) and read_error == _NO_UC_TRACE_TABLES_READ:
             return ResolvedTraceExperiment(
                 experiment_id=provision.experiment_id,
                 tables=MLflowTraceTables(),
