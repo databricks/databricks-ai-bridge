@@ -3,7 +3,7 @@
 ## databricks-anthropic 0.1.1 (unreleased)
 
 ### Bug Fixes
-- databricks-anthropic: the dispatcher App deploys with current Databricks CLIs. An App setting left empty (the default `export_volume`, or `--var mcp=` to turn Genie One off) reached Databricks Apps with no value and failed the deploy with "Must specify environment variable source using either `value` or `valueFrom`". Optional App settings now use `none` for off (`export_volume` defaults to `none`, and `--var mcp=none` turns Genie One off), and an empty value still means off (#<PR>)
+- databricks-anthropic: the dispatcher App deploys with current Databricks CLIs. An App setting left empty (the default `export_volume`, or `--var mcp=` to turn Genie One off) reached Databricks Apps with no value and failed the deploy with "Must specify environment variable source using either `value` or `valueFrom`". Optional App settings now use `none` for off (`export_volume` defaults to `none`, and `--var mcp=none` turns Genie One off), and an empty value still means off (#961)
 
 ## databricks-anthropic 0.1.0 (2026-12-04)
 
