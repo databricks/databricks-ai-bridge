@@ -12,7 +12,6 @@ import json
 import math
 import os
 import platform
-import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -27,14 +26,13 @@ from click.core import ParameterSource
 from requests.exceptions import ConnectionError as RequestsConnectionError
 from requests.exceptions import Timeout as RequestsTimeout
 
+from databricks_agentbricks.telemetry import background
 from databricks_agentbricks.telemetry.scrub import MAX_FAILURE_INPUT_CHARS, scrub_failure_text
 
 _DISABLE_TELEMETRY_ENV = "AGENTBRICKS_DISABLE_TELEMETRY"
 _TELEMETRY_PATH = "/telemetry-ext"
 
-# Keep the foreground wait short.  The worker is daemonized so an unavailable endpoint cannot hold
-# the CLI process open after this bound expires.
-_MAX_FOREGROUND_WAIT_S = 2.0
+_MAX_FOREGROUND_WAIT_S = background.MAX_FOREGROUND_WAIT_S
 _CHOICE_VALUE_PREFIX = "AGENTBRICKS_CLI_"
 
 _MAX_PARAMETER_ENTRIES = 64
@@ -210,7 +208,7 @@ def emit_command(
     error_category: str | None = None,
     exception: BaseException | None = None,
 ) -> None:
-    """Emit one command record in a daemon worker, bounded by a short foreground join."""
+    """Emit one command record without holding the command open for more than a short wait."""
 
     if _telemetry_disabled():
         return
@@ -226,11 +224,7 @@ def emit_command(
         event_id=str(uuid.uuid4()),
         upload_time_ms=int(time.time() * 1000),
     ).to_body()
-    worker = threading.Thread(
-        target=_send, args=(ctx, payload), name="agentbricks-telemetry", daemon=True
-    )
-    worker.start()
-    worker.join(_MAX_FOREGROUND_WAIT_S)
+    background.run(lambda: _send(ctx, payload), name="agentbricks-telemetry")
 
 
 def _telemetry_disabled() -> bool:
@@ -546,6 +540,10 @@ def _workspace_client(ctx: Any) -> Any | None:
         return existing
     profile = getattr(obj, "profile", None)
     try:
+        from databricks_agentbricks.clients import sdk_session_cache
+
+        # A new client otherwise forces a token refresh and refetches host metadata.
+        sdk_session_cache.install()
         # The shared AgentKit transport preserves the workspace-id host override used by profiles
         # that resolve through a regional host.  It still constructs the regular SDK
         # WorkspaceClient underneath, but keeps this telemetry path consistent with command auth.
