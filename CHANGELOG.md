@@ -1,6 +1,11 @@
 # CHANGELOG
 
-## databricks-anthropic 0.1.0 (unreleased)
+## databricks-anthropic 0.1.1 (unreleased)
+
+### Bug Fixes
+- databricks-anthropic: the dispatcher App deploys with current Databricks CLIs. An App setting left empty (the default `export_volume`, or `--var mcp=` to turn Genie One off) reached Databricks Apps with no value and failed the deploy with "Must specify environment variable source using either `value` or `valueFrom`". Optional App settings now use `none` for off (`export_volume` defaults to `none`, and `--var mcp=none` turns Genie One off), and an empty value still means off (#961)
+
+## databricks-anthropic 0.1.0 (2026-12-04)
 
 ### New Features
 - databricks-anthropic: new package that runs Claude Managed Agents self-hosted sessions in Databricks Sandbox. Each session's tools run in their own sandbox with a Databricks identity, served by a Databricks App dispatcher (service mode, or user mode with on-behalf-of sign-in) or by the `databricks-anthropic` CLI on a laptop or VM; Genie One tools run inside the sandbox; optional per-identity Databricks managed memory (`run --memory`) (#844)
