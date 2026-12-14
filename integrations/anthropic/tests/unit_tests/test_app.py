@@ -110,15 +110,17 @@ def test_export_volume_is_passed_through():
     )
 
 
-def test_bundle_never_sends_an_empty_app_env_value():
-    """Databricks Apps rejects an env entry with an empty `value`, and newer CLIs send one for a "" variable.
+def test_bundle_optional_app_env_values_are_never_empty():
+    """Every App env entry the bundle fills from a default must be non-empty.
 
-    Every `value` of an App env entry must be non-empty with the default variables.
+    Databricks Apps rejects an env entry with an empty `value`, and newer CLIs send one for a "" variable. This
+    guards the optional settings and the literal values. It deliberately skips the values supplied at deploy time
+    (``supplied_at_deploy``): `environment_id`, which deploy.sh passes on every deploy, and the user-mode inputs,
+    which exist only under the user-mode targets and have no meaningful default.
     """
     text = (Path(__file__).resolve().parents[2] / "app" / "databricks.yml").read_text()
     defaults = dict(re.findall(r"(?m)^  (\w+):\n(?:    .*\n)*?    default: (.*)$", text))
-    # Passed by deploy.sh on every deploy (the environment id) or required by the user-mode targets.
-    required = {
+    supplied_at_deploy = {
         "environment_id",
         "user_environment_id",
         "user_agents",
@@ -131,7 +133,7 @@ def test_bundle_never_sends_an_empty_app_env_value():
     empty = []
     for name, value in entries:
         m = re.fullmatch(r"\$\{var\.(\w+)\}", value.strip())
-        if m and m.group(1) in required:
+        if m and m.group(1) in supplied_at_deploy:
             continue
         resolved = defaults.get(m.group(1), "") if m else value
         if resolved.strip().strip("'\"") == "":
