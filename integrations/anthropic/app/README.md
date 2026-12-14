@@ -131,7 +131,8 @@ ANTHROPIC_ENVIRONMENT_KEY=... app/scripts/deploy.sh dev-service <profile> <servi
 ### Optional settings
 
 Add bundle variables after `--`, for example `--var export_volume=/Volumes/main/agents/outputs` to export each
-session's `outputs/` to a Volume, or `--var mcp=` to turn Genie One off.
+session's `outputs/` to a Volume, or `--var mcp=none` to turn Genie One off. Use `none`, not an empty value: the App
+deploy rejects empty environment values.
 
 Once `databricks-anthropic` is on PyPI, `requirements.txt` can pin `databricks-anthropic[mcp]==<version>` instead of
 the built wheel.
@@ -156,8 +157,8 @@ Genie One also needs `EXECUTE` on the `system.ai.genie_one_mcp` MCP service (sec
 |---|---|---|
 | `environment_id` | (required) | The service environment |
 | `secret_scope` | per target | Holds the App's secrets |
-| `mcp` | `genie-one` | Serve Genie One from the sandbox; empty to turn it off |
-| `export_volume` | empty | UC Volume folder that receives each session's `outputs/` |
+| `mcp` | `genie-one` | Serve Genie One from the sandbox; `none` turns it off |
+| `export_volume` | `none` | UC Volume folder that receives each session's `outputs/`; `none` disables it |
 | `user_environment_id` | empty | User-mode targets: the user environment; must differ from `environment_id` |
 | `user_agents` | empty | User-mode targets: comma-separated agent ids users may run |
 | `lakebase_branch`, `lakebase_database`, `lakebase_endpoint` | empty (dev: the dev project) | User-mode targets: the Lakebase branch, database and its read-write endpoint |
@@ -172,9 +173,9 @@ Genie One also needs `EXECUTE` on the `system.ai.genie_one_mcp` MCP service (sec
 | `ANTHROPIC_ENVIRONMENT_KEY` | secret resource `env-s-key` | Its environment key; stays in the App |
 | `CMA_SANDBOX_ID_KEY` | secret resource `sandbox-id-hmac-key` | HMAC key for sandbox names |
 | `CMA_SANDBOX_PREFIX` | `cmaapp-` | Sandbox id prefix for service-mode sandboxes (user mode uses `cmausr-`) |
-| `CMA_MCP` | `${var.mcp}` | `genie-one` or empty |
+| `CMA_MCP` | `${var.mcp}` | `genie-one` or `none` |
 | `CMA_LIFECYCLE` | `ephemeral` | `ephemeral` or `resumable` (service mode; user sandboxes are always ephemeral) |
-| `CMA_EXPORT_VOLUME` | `${var.export_volume}` | Optional Volume folder for `outputs/` |
+| `CMA_EXPORT_VOLUME` | `${var.export_volume}` | Optional Volume folder for `outputs/`, or `none` |
 | `CMA_MAX_CONCURRENT_LAUNCHES` | 8 (default) | Concurrent sandbox launches |
 | `CMA_MAX_IDLE` | 300 (default) | Seconds a worker waits idle before it finishes the session's sandbox |
 | `ANTHROPIC_BASE_URL_OVERRIDE` | unset | Alternative Anthropic API URL; must be `https` |

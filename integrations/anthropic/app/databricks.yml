@@ -18,11 +18,12 @@ variables:
     description: Secret scope holding env-s-key and sandbox-id-hmac-key
     default: claude-managed-agents
   mcp:
-    description: '"genie-one" to serve Genie One from the sandbox, or empty'
+    description: '"genie-one" to serve Genie One from the sandbox, or "none". Not empty: an empty value fails the App deploy'
     default: genie-one
   export_volume:
-    description: Optional UC Volume folder for outputs/ (empty to disable)
-    default: ""
+    description: >-
+      Optional UC Volume folder for outputs/, or "none" to disable. Not empty: an empty App env value fails the deploy
+    default: none
   user_environment_id:
     description: User ("U") self-hosted environment id, used only in user mode; must differ from environment_id
     default: ""
