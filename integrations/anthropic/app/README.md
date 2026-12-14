@@ -134,8 +134,9 @@ Add bundle variables after `--`, for example `--var export_volume=/Volumes/main/
 session's `outputs/` to a Volume, or `--var mcp=none` to turn Genie One off. Use `none`, not an empty value: the App
 deploy rejects empty environment values.
 
-Once `databricks-anthropic` is on PyPI, `requirements.txt` can pin `databricks-anthropic[mcp]==<version>` instead of
-the built wheel.
+The App installs a wheel built from the package next to `app/` (`scripts/build_wheel.sh`), so App and library changes
+deploy together. To deploy with a published release instead, replace the wheel line in `requirements.txt` with
+`databricks-anthropic[mcp]==<version>`.
 
 ### Grants for the App's service principal
 
