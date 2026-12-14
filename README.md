@@ -8,6 +8,7 @@ If you are using LangChain/LangGraph or the OpenAI SDK, we provide these integra
 
 - [`databricks-langchain`](./integrations/langchain/README.md) - For LangChain/LangGraph users
 - [`databricks-openai`](./integrations/openai/README.md) - For OpenAI SDK users
+- [`databricks-smolagents`](./integrations/smolagents/README.md) - For Hugging Face smolagents users
 
 ## Installation
 
@@ -16,6 +17,7 @@ If you're using LangChain/LangGraph or OpenAI:
 ```sh
 pip install databricks-langchain
 pip install databricks-openai
+pip install databricks-smolagents
 ```
 
 For frameworks without dedicated integration packages:
@@ -33,6 +35,8 @@ With https:
 pip install git+https://git@github.com/databricks/databricks-ai-bridge.git#subdirectory=integrations/langchain
 # For OpenAI users (recommended):
 pip install git+https://git@github.com/databricks/databricks-ai-bridge.git#subdirectory=integrations/openai
+# For Hugging Face smolagents users:
+pip install git+https://git@github.com/databricks/databricks-ai-bridge.git#subdirectory=integrations/smolagents
 # Generic installation (only if needed):
 pip install git+https://git@github.com/databricks/databricks-ai-bridge.git
 ```

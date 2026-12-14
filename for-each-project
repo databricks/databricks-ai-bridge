@@ -32,6 +32,7 @@ PROJECTS=(
   "integrations/llamaindex"
   "integrations/openai"
   "integrations/langchain"
+  "integrations/smolagents"
 )
 
 main() {

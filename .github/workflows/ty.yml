@@ -42,6 +42,7 @@ jobs:
           - dir: "integrations/langchain"
           - dir: "integrations/agentbricks"
           - dir: "integrations/anthropic"
+          - dir: "integrations/smolagents"
     steps:
       - name: Checkout code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
@@ -72,6 +73,7 @@ jobs:
           - dir: "integrations/langchain"
           - dir: "integrations/agentbricks"
           - dir: "integrations/anthropic"
+          - dir: "integrations/smolagents"
 
     steps:
       - name: Checkout code

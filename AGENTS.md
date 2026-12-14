@@ -16,6 +16,7 @@
 src/databricks_ai_bridge/          # Core package
 integrations/langchain/            # databricks-langchain (own pyproject.toml, .venv, tests/)
 integrations/openai/               # databricks-openai (own pyproject.toml, .venv, tests/)
+integrations/smolagents/           # databricks-smolagents (own pyproject.toml, .venv, tests/)
 databricks_mcp/                    # databricks-mcp (own pyproject.toml, .venv, tests/)
 integrations/agentbricks/          # Agent Bricks CLI and AgentKit SDK (databricks-agentbricks distribution)
 tests/                             # Core package tests + integration tests
