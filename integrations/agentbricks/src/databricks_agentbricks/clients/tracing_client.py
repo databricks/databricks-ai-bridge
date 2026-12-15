@@ -363,6 +363,36 @@ def _link_uc_trace_location(client: Any, experiment_id: str, defaults: UcTraceDe
         raise _LinkRejected(exc) from exc
 
 
+def _link_with_retries(client: Any, experiment_id: str, defaults: UcTraceDefaults) -> None:
+    """Link the experiment, retrying only ambiguous failures with linear backoff.
+
+    A definitive rejection (:class:`_LinkRejected`) is raised at once - the request cannot
+    have committed, so a retry would only repeat it. An ambiguous failure may have committed
+    with its tags not yet visible, and relinking the same destination is idempotent
+    server-side (the link refreshes the table tags), so the retries converge a transient
+    failure instead of the deploy paying the unresolvable-outcome error. The last ambiguous
+    error is raised when every attempt fails, leaving the outcome to the re-read.
+    """
+    for attempt in range(_LINK_RETRY_ATTEMPTS):
+        try:
+            _link_uc_trace_location(client, experiment_id, defaults)
+            return
+        except _LinkRejected:
+            raise
+        except Exception:  # noqa: BLE001 - ambiguous; retried below, else re-raised
+            if attempt + 1 == _LINK_RETRY_ATTEMPTS:
+                raise
+            time.sleep(_LINK_RETRY_BACKOFF_S * (attempt + 1))
+
+
+# Retries for the link call itself when it fails ambiguously (5xx, cancelled, timeout): the
+# request may have committed with its tags not yet visible, and relinking the same destination
+# is idempotent server-side, so a bounded, linearly backed-off retry converges a transient
+# failure before the deploy pays the unresolvable-outcome error. The worst case adds a few
+# seconds to a deploy, in line with the tag re-read loop below.
+_LINK_RETRY_ATTEMPTS = 3
+_LINK_RETRY_BACKOFF_S = 1.0
+
 # Retries for re-reading a just-linked experiment's UC table tags before the link outcome is
 # declared unresolvable: the tags drive the app's table grants, so a flaky read gets a bounded
 # converge loop (the same shape as the CLI's other retry paths) instead of silently dropping them.
@@ -439,9 +469,10 @@ def provision_trace_experiment(
     migration. A freshly created one is linked to its own per-experiment UC trace tables under
     the workspace's default catalog when one is available (see
     :func:`resolve_uc_trace_defaults`); otherwise it stays a managed workspace experiment and
-    ``uc_note`` carries the short reason why. When the post-link re-read cannot confirm where the
-    fresh experiment's traces go, a recoverable error is raised instead: the deploy reports it,
-    and a rerun finishes the setup from the settled tags.
+    ``uc_note`` carries the short reason why. A link call that fails ambiguously (5xx,
+    cancelled, timeout) is retried first; when the post-link re-read then still cannot confirm
+    where the fresh experiment's traces go, a recoverable error is raised instead: the deploy
+    reports it, and a rerun finishes the setup from the settled tags.
     """
     mlflow = _mlflow()
     _set_tracking_uri(mlflow, profile)
@@ -457,7 +488,7 @@ def provision_trace_experiment(
         )
     link_error: Optional[Exception] = None
     try:
-        _link_uc_trace_location(client, provision.experiment_id, defaults)
+        _link_with_retries(client, provision.experiment_id, defaults)
     except Exception as exc:  # noqa: BLE001 - whether the link landed is decided by the re-read
         # The link can raise after it already landed (e.g. while the GenAI views are created), or
         # after committing with its tags not yet visible - so the re-read, not the call's
@@ -466,15 +497,21 @@ def provision_trace_experiment(
     tables, read_error = _linked_tables(mlflow, name)
     if tables is None:
         assert read_error is not None  # the retry loop records the last outcome before giving up
-        # Reads that kept finding the experiment itself but never its UC tags, after a link call
-        # that raised: a definitive rejection proves the link never landed (today's managed
-        # fallback), while an ambiguous failure may have committed with its tags not yet
-        # visible - claiming managed storage then would silently drop the app's table grants.
-        if isinstance(link_error, _LinkRejected) and read_error == _NO_UC_TRACE_TABLES_READ:
+        # Reads that kept finding the experiment itself but never its UC tags, after a link
+        # call that raised: a definitive rejection proves the link never landed, and an
+        # ambiguous failure has exhausted its retries - with the read now confirming the tags
+        # were never stamped, the link cannot have landed either way, so the managed
+        # fallback keeps the deploy going (the CreateLocation tables stay unused).
+        if link_error is not None and read_error == _NO_UC_TRACE_TABLES_READ:
+            failed = (
+                f"failed ({link_error})"
+                if isinstance(link_error, _LinkRejected)
+                else f"failed after {_LINK_RETRY_ATTEMPTS} attempts ({link_error})"
+            )
             return ResolvedTraceExperiment(
                 experiment_id=provision.experiment_id,
                 tables=MLflowTraceTables(),
-                uc_note=f"linking the experiment to {defaults.catalog}.{defaults.schema} failed ({link_error})",
+                uc_note=f"linking the experiment to {defaults.catalog}.{defaults.schema} {failed}",
             )
         raise _unresolved_link_error(
             f"{defaults.catalog}.{defaults.schema}", link_error, read_error

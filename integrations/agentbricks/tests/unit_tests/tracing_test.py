@@ -415,17 +415,19 @@ def test_provision_falls_back_when_the_link_call_is_rejected(monkeypatch, reject
     result = _provision(mlflow, workspace)
     assert result.tables == tracing_mod.MLflowTraceTables()
     assert result.uc_note == f"linking the experiment to uc_catalog.default failed ({rejection})"
+    # A definitive rejection is never retried: one create, one link, no backoff.
+    assert len(workspace.api_client.do.call_args_list) == 2
 
 
 @pytest.mark.parametrize(
     "failure",
     [InternalError("db down"), TimeoutError("timed out"), Cancelled("client closed")],
 )
-def test_provision_raises_when_an_ambiguous_link_failure_leaves_no_tags(monkeypatch, failure):
-    # A 5xx, transport failure, or cancelled request may have committed the link with its tags
-    # not yet visible: the deploy must not claim managed storage (the app would silently miss
-    # its MODIFY grants), so the recoverable error carries the link failure and the rerun
-    # instruction.
+def test_provision_falls_back_when_an_ambiguous_link_failure_persists(monkeypatch, failure):
+    # A 5xx, transport failure, or cancelled request is retried (it may have committed, and
+    # relinking the same destination is idempotent); once the retries run out and the re-read
+    # keeps confirming no UC tags, the link cannot have landed, so the deploy keeps the
+    # managed fallback and the note says the link failed after its attempts.
     monkeypatch.setattr(tracing_client.time, "sleep", lambda _: None)
     attempts = tracing_client._LINKED_TABLE_READ_ATTEMPTS
     mlflow = mock.Mock()
@@ -433,14 +435,24 @@ def test_provision_raises_when_an_ambiguous_link_failure_leaves_no_tags(monkeypa
     mlflow.get_experiment_by_name.side_effect = [None, *([managed] * attempts)]
     mlflow.create_experiment.return_value = "eid-1"
     workspace = _fake_workspace()
-    workspace.api_client.do.side_effect = [None, failure]  # create ok, link failed ambiguously
-    with pytest.raises(AgentCliError) as raised:
-        _provision(mlflow, workspace)
-    assert str(raised.value) == (
-        f"linking the experiment to uc_catalog.default failed ({failure}) and its UC trace "
-        "tables could not be confirmed (the read showed no UC trace tables); rerunning "
-        "`agentbricks deploy` finishes the setup"
+
+    def _do(method, path, body=None):
+        if path.endswith(":link"):
+            raise failure  # every link attempt fails ambiguously
+        return None
+
+    workspace.api_client.do.side_effect = _do
+    result = _provision(mlflow, workspace)
+    assert result.tables == tracing_mod.MLflowTraceTables()
+    assert result.uc_note == (
+        f"linking the experiment to uc_catalog.default failed after "
+        f"{tracing_client._LINK_RETRY_ATTEMPTS} attempts ({failure})"
     )
+    # The link was attempted once per retry, never past the budget.
+    links = [
+        call for call in workspace.api_client.do.call_args_list if call.args[1].endswith(":link")
+    ]
+    assert len(links) == tracing_client._LINK_RETRY_ATTEMPTS
 
 
 def test_provision_keeps_grants_when_an_ambiguous_failure_lands_the_link(monkeypatch):
@@ -454,7 +466,13 @@ def test_provision_keeps_grants_when_an_ambiguous_failure_lands_the_link(monkeyp
     ]
     mlflow.create_experiment.return_value = "eid-1"
     workspace = _fake_workspace()
-    workspace.api_client.do.side_effect = [None, InternalError("db down")]  # link failed late
+
+    def _do(method, path, body=None):
+        if path.endswith(":link"):
+            raise InternalError("db down")  # every attempt fails late
+        return None
+
+    workspace.api_client.do.side_effect = _do
     result = _provision(mlflow, workspace)
     prefix = "experiment_6051921418418893_eid-1"
     assert result.tables == tracing_mod.MLflowTraceTables(
@@ -467,6 +485,35 @@ def test_provision_keeps_grants_when_an_ambiguous_failure_lands_the_link(monkeyp
         "linking the experiment to uc_catalog.default reported an error (db down); "
         "the experiment is UC-linked"
     )
+
+
+def test_provision_retries_an_ambiguous_link_failure_until_it_lands(monkeypatch):
+    # A transient ambiguous failure converges: the retry that lands returns the tables with no
+    # note (the same result as a first-try link), with linear backoff between the attempts.
+    sleeps = []
+    monkeypatch.setattr(tracing_client.time, "sleep", sleeps.append)
+    mlflow = mock.Mock()
+    mlflow.get_experiment_by_name.side_effect = [  # absent, then the post-link re-read
+        None,
+        _prefix_linked_experiment("eid-1"),
+    ]
+    mlflow.create_experiment.return_value = "eid-1"
+    workspace = _fake_workspace()
+    link_failures = [InternalError("db down"), InternalError("db down")]
+
+    def _do(method, path, body=None):
+        if path.endswith(":link") and link_failures:
+            raise link_failures.pop(0)
+        return None
+
+    workspace.api_client.do.side_effect = _do
+    result = _provision(mlflow, workspace)
+    assert result.uc_note is None
+    assert result.tables.spans == "uc_catalog.default.experiment_6051921418418893_eid-1_otel_spans"
+    assert sleeps == [
+        tracing_client._LINK_RETRY_BACKOFF_S,
+        tracing_client._LINK_RETRY_BACKOFF_S * 2,
+    ]
 
 
 def test_provision_uses_the_configured_workspace_id_without_a_lookup():
