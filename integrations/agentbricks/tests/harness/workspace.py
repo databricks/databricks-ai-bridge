@@ -15,6 +15,7 @@ import pathlib
 import re
 import subprocess
 import time
+import types
 from collections.abc import Collection
 from typing import Any, cast
 
@@ -282,13 +283,18 @@ class Workspace:
         and any other failure is returned for the sweep to log, never raised.
         """
         try:
-            experiment = self.client.experiments.get_experiment(experiment_id)
+            response = self.client.experiments.get_experiment(experiment_id)
         except NotFound:
             return []
         except Exception as exc:
             return [f"read of experiment {experiment_id}: {exc}"]
+        # The SDK nests the experiment in the response and lists its tags as key/value pairs,
+        # while the CLI's tag parser reads the dict-shaped tags of an MLflow experiment.
+        experiment = getattr(response, "experiment", None)
+        tags = {tag.key: tag.value for tag in (getattr(experiment, "tags", None) or []) if tag.key}
+        owned = types.SimpleNamespace(experiment_id=experiment_id, tags=tags)
         failures: list[str] = []
-        for name in uc_trace_object_names(experiment):
+        for name in uc_trace_object_names(owned):
             try:
                 self.client.tables.delete(name)
             except NotFound:
