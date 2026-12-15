@@ -20,7 +20,7 @@ def mock_workspace_client():
 
 
 @pytest.fixture
-def mock_mcp_tool():
+def mock_mcp_tool() -> Tool:
     return Tool.model_validate(
         {"name": "test_tool", "description": "A test tool", "inputSchema": TOOL_SCHEMA}
     )

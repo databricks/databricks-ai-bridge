@@ -1,4 +1,5 @@
-from typing import Any
+from contextlib import AbstractAsyncContextManager
+from typing import TYPE_CHECKING, Any
 
 import mlflow
 from agents.mcp import MCPServerStreamableHttp, MCPServerStreamableHttpParams
@@ -15,6 +16,9 @@ except ImportError:  # mcp < 2.0.0
     from mcp.client.streamable_http import streamablehttp_client  # ty: ignore[unresolved-import]
 
     _MCP_V2 = False
+
+if TYPE_CHECKING:
+    from agents.mcp.server import MCPStreamTransport
 
 
 class McpServer(MCPServerStreamableHttp):
@@ -289,7 +293,7 @@ class McpServer(MCPServerStreamableHttp):
         # override stays signature-compatible across SDK versions.
         return await super().call_tool(tool_name, arguments, **kwargs)
 
-    def create_streams(self):
+    def create_streams(self) -> "AbstractAsyncContextManager[MCPStreamTransport]":
         auth = DatabricksOAuthClientProvider(self.workspace_client)
         if _MCP_V2:
             # openai-agents >= 0.20 picks the mcp 2 transport and forwards params["auth"]

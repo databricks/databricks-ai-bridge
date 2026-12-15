@@ -6,6 +6,8 @@ from databricks_mcp import DatabricksMCPClient
 from openai.types.chat import ChatCompletionFunctionToolParam, ChatCompletionToolParam
 from pydantic import BaseModel
 
+from databricks_openai.agents.mcp_server import _MCP_V2
+
 
 class ToolInfo(BaseModel):
     name: str
@@ -212,8 +214,7 @@ class McpServerToolkit:
                 "function": {
                     "name": unique_tool_name,
                     "description": tool.description or f"Tool: {tool.name}",
-                    # by_alias reads inputSchema on mcp 1 and input_schema on mcp 2
-                    "parameters": tool.model_dump(by_alias=True)["inputSchema"],
+                    "parameters": tool.input_schema if _MCP_V2 else tool.inputSchema,  # ty: ignore[unresolved-attribute]
                 },
             }
             tool_infos.append(
