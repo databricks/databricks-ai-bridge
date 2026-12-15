@@ -20,7 +20,6 @@ from databricks_agentbricks.services.tracing_service import TraceReadRequest, Tr
 
 def test_list_returns_typed_trace_facts_from_injected_target(tmp_path: pathlib.Path):
     mlflow = mock.create_autospec(MLflowTraceClient, instance=True)
-    mlflow.resolve_warehouse_id.return_value = "warehouse-1"
     mlflow.search_traces.return_value = [
         types.SimpleNamespace(
             info=types.SimpleNamespace(
@@ -31,8 +30,8 @@ def test_list_returns_typed_trace_facts_from_injected_target(tmp_path: pathlib.P
     calls = []
 
     @contextmanager
-    def resolve(source, experiment_name, experiment_id, warehouse_id):
-        calls.append((source, experiment_name, experiment_id, warehouse_id))
+    def resolve(source, experiment_name, experiment_id):
+        calls.append((source, experiment_name, experiment_id))
         yield TraceReadTarget("databricks://DEFAULT", "experiment-1")
 
     targets = mock.create_autospec(TraceTargetResolver, instance=True)
@@ -42,7 +41,9 @@ def test_list_returns_typed_trace_facts_from_injected_target(tmp_path: pathlib.P
         TraceReadRequest(tmp_path, warehouse_id="warehouse-1"), 7
     )
 
-    assert calls == [(tmp_path, None, None, "warehouse-1")]
+    assert calls == [(tmp_path, None, None)]
+    # The explicit flag reaches MLflow's env var through the resolver, not the target.
+    mlflow.resolve_warehouse_id.assert_called_once_with("warehouse-1")
     mlflow.search_traces.assert_called_once_with("experiment-1", 7)
     assert result.experiment_id == "experiment-1"
     assert result.traces[0].trace_id == "trace-1"
@@ -80,7 +81,7 @@ def test_local_target_closes_server_when_mlflow_lookup_fails(tmp_path: pathlib.P
     local.start_read.return_value = LocalTracingStart(server, "http://127.0.0.1:5599")
 
     with pytest.raises(RuntimeError, match="lookup failed"):
-        with TraceTargetResolver(mlflow, local).resolve(tmp_path, None, None, None):
+        with TraceTargetResolver(mlflow, local).resolve(tmp_path, None, None):
             pass
 
     local.stop.assert_called_once_with(server)
@@ -102,7 +103,7 @@ def test_bound_workspace_lookup_failure_reads_local_store(tmp_path: pathlib.Path
     local = mock.create_autospec(LocalTracingClient, instance=True)
     local.start_read.return_value = LocalTracingStart(server, "http://127.0.0.1:5599")
 
-    with TraceTargetResolver(mlflow, local).resolve(tmp_path, None, None, None) as target:
+    with TraceTargetResolver(mlflow, local).resolve(tmp_path, None, None) as target:
         assert target == TraceReadTarget("http://127.0.0.1:5599", "local-1", local=True)
 
     mlflow.experiment_by_name.assert_has_calls(
@@ -116,7 +117,7 @@ def test_no_bound_experiment_or_local_store_does_not_open_workspace(tmp_path: pa
     mlflow = mock.create_autospec(MLflowTraceClient, instance=True)
     local = mock.create_autospec(LocalTracingClient, instance=True)
 
-    with TraceTargetResolver(mlflow, local).resolve(tmp_path, None, None, None) as target:
+    with TraceTargetResolver(mlflow, local).resolve(tmp_path, None, None) as target:
         assert target == TraceReadTarget(None, None)
 
     mlflow.select_workspace.assert_not_called()
