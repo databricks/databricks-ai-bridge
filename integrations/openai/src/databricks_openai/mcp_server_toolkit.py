@@ -212,7 +212,8 @@ class McpServerToolkit:
                 "function": {
                     "name": unique_tool_name,
                     "description": tool.description or f"Tool: {tool.name}",
-                    "parameters": tool.inputSchema,
+                    # by_alias reads inputSchema on mcp 1 and input_schema on mcp 2
+                    "parameters": tool.model_dump(by_alias=True)["inputSchema"],
                 },
             }
             tool_infos.append(

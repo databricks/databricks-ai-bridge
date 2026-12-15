@@ -2,7 +2,13 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from databricks.sdk import WorkspaceClient
+from mcp.types import Tool
 from openai.types.chat import ChatCompletionToolParam
+
+TOOL_SCHEMA = {
+    "type": "object",
+    "properties": {"param1": {"type": "string"}, "param2": {"type": "integer"}},
+}
 
 
 @pytest.fixture
@@ -15,14 +21,9 @@ def mock_workspace_client():
 
 @pytest.fixture
 def mock_mcp_tool():
-    tool = MagicMock()
-    tool.name = "test_tool"
-    tool.description = "A test tool"
-    tool.inputSchema = {
-        "type": "object",
-        "properties": {"param1": {"type": "string"}, "param2": {"type": "integer"}},
-    }
-    return tool
+    return Tool.model_validate(
+        {"name": "test_tool", "description": "A test tool", "inputSchema": TOOL_SCHEMA}
+    )
 
 
 @pytest.fixture
@@ -99,20 +100,18 @@ class TestMcpServerToolkitGetTools:
                 assert tools[0].spec["type"] == "function"
                 assert tools[0].spec["function"]["name"] == "test-server__test_tool"
                 assert tools[0].spec["function"]["description"] == "A test tool"
-                assert tools[0].spec["function"]["parameters"] == mock_mcp_tool.inputSchema
+                assert tools[0].spec["function"]["parameters"] == TOOL_SCHEMA
                 assert callable(tools[0].execute)
 
     def test_get_tools_with_multiple_tools(self, mock_workspace_client):
         tools_data = [("tool_one", "First tool"), ("tool_two", "Second tool")]
         mock_tools = []
         for name, desc in tools_data:
-            tool = MagicMock()
-            tool.name, tool.description, tool.inputSchema = (
-                name,
-                desc,
-                {"type": "object", "properties": {}},
+            mock_tools.append(
+                Tool.model_validate(
+                    {"name": name, "description": desc, "inputSchema": {"type": "object"}}
+                )
             )
-            mock_tools.append(tool)
 
         with patch(
             "databricks_openai.mcp_server_toolkit.WorkspaceClient",
@@ -168,8 +167,7 @@ class TestMcpServerToolkitGetTools:
                 assert tools[0].name == expected_tool_name
 
     def test_get_tools_with_no_description(self, mock_workspace_client):
-        tool = MagicMock()
-        tool.name, tool.description, tool.inputSchema = "test_tool", None, {"type": "object"}
+        tool = Tool.model_validate({"name": "test_tool", "inputSchema": {"type": "object"}})
 
         with patch(
             "databricks_openai.mcp_server_toolkit.WorkspaceClient",
@@ -397,7 +395,7 @@ class TestMcpServerToolkitAsyncGetTools:
                 assert tools[0].spec["type"] == "function"
                 assert tools[0].spec["function"]["name"] == "test-server__test_tool"
                 assert tools[0].spec["function"]["description"] == "A test tool"
-                assert tools[0].spec["function"]["parameters"] == mock_mcp_tool.inputSchema
+                assert tools[0].spec["function"]["parameters"] == TOOL_SCHEMA
                 assert callable(tools[0].execute)
 
     @pytest.mark.asyncio
