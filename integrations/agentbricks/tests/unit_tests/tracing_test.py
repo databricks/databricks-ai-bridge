@@ -1358,7 +1358,7 @@ def test_list_uc_backed_experiment_reads_without_a_warehouse(tmp_path, monkeypat
 
 def test_list_explicit_uc_experiment_reads_without_a_warehouse(tmp_path, monkeypatch):
     # An explicit --experiment-name that resolves UC-backed is read the same way: no pre-gate,
-    # no warehouse, no local fallthrough.
+    # no warehouse when no usable default resolves, and no local fallthrough.
     _project(tmp_path)
     monkeypatch.delenv(_WAREHOUSE_ENV, raising=False)
     mlflow = mock.Mock()
