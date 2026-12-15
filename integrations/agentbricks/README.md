@@ -1375,7 +1375,7 @@ Deploy derives Apps user scopes from explicit `auth = "user"` bindings and union
 | UC function | `mcp.functions` |
 | Sandbox with a Volume downscope | `ai-gateway`, `files` |
 | First-class Genie One or Genie Agent | `genie` |
-| Sandbox with token injection | `ai-gateway`, `workspace.workspace`, `files`, `sql`, `catalog.catalogs:read`, `catalog.schemas:read`, `catalog.tables:read` |
+| Sandbox with token injection | `ai-gateway`, `workspace.workspace`, `files`, `unity-catalog`, `sql`, `catalog.catalogs:read`, `catalog.schemas:read`, `catalog.tables:read` |
 | Sandbox with token injection disabled | `ai-gateway` |
 
 For example, bind Genie tools in a current project with `server = "agentbricks"`:
@@ -1405,7 +1405,8 @@ requesting user's Unity Catalog grants. DBSQL does not use Databricks Connect.
 
 When a user-auth sandbox has `databricks_access_token_included = true`, the injected credential
 carries only the App's user API scopes, so the sandbox requests `workspace.workspace` (workspace
-files), `files` (Volume files through the Files API), `sql` (SQL warehouses through the Statement
+files), `files` (Volume files through the Files API), `unity-catalog` (the sandbox's `/Volumes`
+mount, which the sandbox service grants only for this scope), `sql` (SQL warehouses through the Statement
 Execution API), and `catalog.catalogs:read`, `catalog.schemas:read`, and `catalog.tables:read`
 (Unity Catalog metadata). Apps has no user API scope for Databricks Connect, clusters, jobs, or
 secrets, so sandbox code cannot call those APIs as the request user; use `auth = "app"` for them.

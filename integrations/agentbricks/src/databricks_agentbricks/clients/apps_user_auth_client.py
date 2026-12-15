@@ -17,10 +17,13 @@ from databricks_agentbricks.projects.types import AgentServer
 _IDENTITY_DEFAULT_SCOPES = frozenset({"iam.access-control:read", "iam.current-user:read"})
 # A user-auth sandbox credential carries only the App's user API scopes, so sandbox code can call
 # just the APIs they cover: workspace files, Volume files, SQL warehouses, and UC metadata reads.
+# The sandbox service mounts /Volumes only when the creator's token holds `unity-catalog` exactly;
+# `files` alone leaves the mount without a credential.
 _SANDBOX_TOKEN_SCOPES = frozenset(
     {
         "workspace.workspace",
         "files",
+        "unity-catalog",
         "sql",
         "catalog.catalogs:read",
         "catalog.schemas:read",

@@ -250,6 +250,7 @@ def test_scope_update_plan_uses_exact_required_scopes(monkeypatch):
 SANDBOX_TOKEN_SCOPES = {
     "workspace.workspace",
     "files",
+    "unity-catalog",
     "sql",
     "catalog.catalogs:read",
     "catalog.schemas:read",
