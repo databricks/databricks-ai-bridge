@@ -264,12 +264,19 @@ def _delete_leaked_experiments(workspace: Workspace, run_id: str) -> list[str]:
     """Delete this run's tracing experiments, which deploy creates and nothing deletes.
 
     `agentbricks init` names a project's experiment after its folder, under this shared path.
+    A deploy also links a fresh experiment to its own UC trace tables under the workspace's
+    default catalog; those outlive the experiment, so they are dropped first, from the
+    experiment's own tags (best effort, like the rest of this sweep).
     """
     failures: list[str] = []
     for experiment_id in workspace.experiments_with_prefix(
         f"/Shared/agentbricks_traces/{project_prefix(run_id)}"
     ):
         log(f"deleting leaked experiment {experiment_id}")
+        failures.extend(
+            f"UC trace tables of {experiment_id}: {failure}"
+            for failure in workspace.delete_uc_trace_tables(experiment_id)
+        )
         try:
             workspace.delete_experiment(experiment_id)
         except Exception as exc:

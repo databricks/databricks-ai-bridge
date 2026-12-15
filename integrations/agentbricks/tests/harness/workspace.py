@@ -23,10 +23,38 @@ from databricks.sdk.errors import DatabricksError, NotFound
 from databricks.sdk.service.catalog import VolumeType
 from databricks.sdk.service.sql import ExecuteStatementRequestOnWaitTimeout, State, StatementState
 
+from databricks_agentbricks.clients.tracing_client import (
+    _UC_TRACE_TAG,
+)
+from databricks_agentbricks.clients.tracing_client import (
+    uc_trace_tables as read_uc_trace_tables,
+)
 from harness.logs import log
 from harness.run import E2EError
 
 _BRANCH = re.compile(r"projects/[^/]+/branches/[^/]+")
+
+# The per-prefix GenAI view suffixes the MLflow server creates next to an experiment's
+# `{prefix}_otel_*` trace tables (mirroring its own constants).
+_TRACE_VIEW_SUFFIXES = ("_trace_unified", "_trace_metadata")
+
+
+def uc_trace_object_names(experiment: Any) -> list[str]:
+    """Full names of the UC trace objects one experiment's tags own, tables and views alike.
+
+    The base tables come from the CLI's own tag parsing. A per-experiment location (a 3-part
+    destination) owns them plus its `_trace_*` views; a schema-level location shares its table
+    set with every experiment in the schema, and a managed experiment owns nothing, so both
+    own nothing this cleanup may drop. Only names carrying the experiment's own table prefix
+    are returned, so nothing else in the schema is touched.
+    """
+    names = [table.full_name for table in read_uc_trace_tables(experiment).otel_tables()]
+    destination = ((getattr(experiment, "tags", None) or {}).get(_UC_TRACE_TAG) or "").split(".")
+    if len(destination) != 3 or not names:
+        return []
+    catalog, schema, prefix = destination
+    owned = [name for name in names if name.rsplit(".", 1)[-1].startswith(prefix)]
+    return owned + [f"{catalog}.{schema}.{prefix}{suffix}" for suffix in _TRACE_VIEW_SUFFIXES]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -244,6 +272,32 @@ class Workspace:
             self.client.experiments.delete_experiment(experiment_id)
         except NotFound:
             pass
+
+    def delete_uc_trace_tables(self, experiment_id: str) -> list[str]:
+        """Delete the UC trace tables and views this experiment owns; returns the failures.
+
+        A deploy links a fresh experiment to its own table prefix under the workspace's
+        default catalog; the experiment is deleted right after, but the tables outlive it.
+        Best-effort, like the rest of the leftover sweep: a missing table counts as deleted
+        and any other failure is returned for the sweep to log, never raised.
+        """
+        try:
+            experiment = self.client.experiments.get_experiment(experiment_id)
+        except NotFound:
+            return []
+        except Exception as exc:
+            return [f"read of experiment {experiment_id}: {exc}"]
+        failures: list[str] = []
+        for name in uc_trace_object_names(experiment):
+            try:
+                self.client.tables.delete(name)
+            except NotFound:
+                continue
+            except Exception as exc:
+                failures.append(f"{name}: {exc}")
+                continue
+            log(f"# deleted UC trace table {name}")
+        return failures
 
     def deployment_sources_with_prefix(self, prefix: str) -> list[str]:
         try:
