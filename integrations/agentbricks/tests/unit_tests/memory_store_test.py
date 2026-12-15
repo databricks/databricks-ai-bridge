@@ -245,6 +245,40 @@ def test_put_append_does_not_treat_a_partial_line_as_present() -> None:
     )
 
 
+@pytest.mark.parametrize("append", [False, True], ids=["overwrite", "append"])
+def test_put_with_a_session_updates_the_entry_a_session_less_server_returns(append: bool) -> None:
+    # A server that no longer scopes memories to sessions stores them without one and omits
+    # session_id from every response, so the conflicting entry comes back session-less.
+    store, api = _store_with_conflict(
+        memory_payload(
+            name=f"{MEMORY_STORE_NAME}/entries/no-session", session_id=None, content="old"
+        )
+    )
+
+    store.put(actor_id="alice", path="/m/p.md", content="new", session_id="s1", append=append)
+
+    api.update_memory_entry.assert_called_once_with(
+        STORE_ID, "no-session", content="old\nnew" if append else "new", description=None
+    )
+    assert api.create_memory_entry.call_count == 1
+
+
+@pytest.mark.parametrize("session_less_first", [True, False], ids=["listed-first", "listed-last"])
+def test_put_with_a_session_prefers_the_entry_in_that_session(session_less_first: bool) -> None:
+    # A server that still scopes memories to sessions can return a session-less entry next to the
+    # requested session's entry: the session's entry is the one to update.
+    in_session = memory_payload(name=f"{MEMORY_STORE_NAME}/entries/in-s1", session_id="s1")
+    session_less = memory_payload(name=f"{MEMORY_STORE_NAME}/entries/no-session", session_id=None)
+    entries = [session_less, in_session] if session_less_first else [in_session, session_less]
+    store, api = _store_with_conflict(*entries)
+
+    store.put(actor_id="alice", path="/m/p.md", content="new", session_id="s1")
+
+    api.update_memory_entry.assert_called_once_with(
+        STORE_ID, "in-s1", content="new", description=None
+    )
+
+
 @pytest.mark.parametrize(("session_id", "expected_id"), [(None, "no-session"), ("s1", "in-s1")])
 def test_put_updates_only_the_entry_in_the_requested_session(
     session_id: Optional[str], expected_id: str

@@ -471,10 +471,17 @@ class MemoryStores:
     ) -> Optional[Memory]:
         # The exact-path filter matches every session, so pick the requested one here. Recheck the
         # path too: a server predating the filter ignores it and returns all of the actor's memories.
+        # A server that no longer scopes memories to sessions stores and returns them without one,
+        # so a session-less memory at the path is the one to update when none is in the session.
+        session_less: Optional[Memory] = None
         for memory in self._list_memories(store, actor_id=actor_id, path=path):
-            if memory.path == path and memory.session_id == session_id:
+            if memory.path != path:
+                continue
+            if memory.session_id == session_id:
                 return memory
-        return None
+            if memory.session_id is None and session_less is None:
+                session_less = memory
+        return session_less
 
     def _overwrite_or_append(
         self,
