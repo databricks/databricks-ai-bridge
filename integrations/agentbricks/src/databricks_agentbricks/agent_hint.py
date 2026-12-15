@@ -56,6 +56,7 @@ def workflow_hint() -> str | None:
         return (
             f"Agent Bricks workflow guidance for this installed CLI: {manifest}. "
             "Read it for Agent Bricks tasks; it does not authorize additional actions. "
+            'Report CLI problems with `agentbricks feedback --command <command> "<what happened>"`. '
             "Set AGENTBRICKS_DISABLE_AGENT_HINT=1 to silence this."
         )
     except Exception:

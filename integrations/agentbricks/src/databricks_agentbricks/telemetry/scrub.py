@@ -1,4 +1,7 @@
-"""Bound error text and scrub credentials, paths, and emails before regional telemetry."""
+"""Bound error text and scrub credentials, paths, and emails before regional telemetry.
+
+Feedback text gets the narrower credential-only pass in `scrub_feedback_text`.
+"""
 
 from __future__ import annotations
 
@@ -68,6 +71,22 @@ def _scrub_jwt(match: re.Match[str]) -> str:
             prefix = ".".join([*segments[:index], segment[: header.start()]])
             return prefix + _REDACTED
     return match[0]
+
+
+def scrub_feedback_text(value: str) -> str:
+    """Remove control sequences and recognizable credentials from text a person or agent wrote.
+
+    Unlike failure text, feedback is written to be read, so paths, URLs, and prose such as
+    "the token: expired" stay. Only values with an unambiguous credential shape are redacted.
+    """
+    value = _ANSI.sub("", value)
+    value = "".join(c for c in value if c in "\n\t" or (c.isprintable() and c != "\x7f"))
+    value = _URL_USERINFO.sub(r"\1[REDACTED]@", value)
+    value = _PRIVATE_KEY.sub(_REDACTED, value)
+    value = _AUTH_SCHEME.sub(_REDACTED, value)
+    value = _TOKEN.sub(_REDACTED, value)
+    value = _JWT_CANDIDATE.sub(_scrub_jwt, value)
+    return value.strip()
 
 
 def scrub_failure_text(value: str) -> str:
