@@ -254,6 +254,40 @@ def resolve_uc_trace_defaults(client: Any) -> tuple[Optional[UcTraceDefaults], O
     return (UcTraceDefaults(catalog=catalog, schema=_DEFAULT_CATALOG_TRACE_SCHEMA), None)
 
 
+# Warehouse lifecycle states that cannot serve a read (the raw API values, stable across the
+# pinned databricks-sdk range). The default-warehouse setting can outlive its warehouse, so a
+# gone or going one must read as no default.
+_DELETED_WAREHOUSE_STATES = frozenset({"DELETED", "DELETING"})
+
+
+def read_default_warehouse_id(workspace: Any) -> Optional[str]:
+    """Read the workspace's default SQL warehouse, when one is set and still usable.
+
+    This backs the read path's last automatic warehouse (with no default either, the read is
+    sent with no warehouse and MLflow's managed compute serves it). The setting's value is
+    confirmed against the warehouses API because it can outlive its warehouse: a warehouse
+    that is gone, being deleted, or unreadable - including one the caller cannot even see -
+    is no default, never a failed read.
+    """
+    try:
+        setting = workspace.settings.default_warehouse_id.get()
+    except Exception:  # noqa: BLE001 - unset or unreadable: no default
+        return None
+    warehouse_id = getattr(getattr(setting, "string_val", None), "value", None)
+    if not isinstance(warehouse_id, str) or not warehouse_id:
+        return None
+    try:
+        warehouse = workspace.warehouses.get(warehouse_id)
+    except Exception:  # noqa: BLE001 - gone or not visible to the caller: a stale setting
+        return None
+    # The SDK models state as an enum; the raw value also covers a plain-string response.
+    state = getattr(warehouse, "state", None)
+    state = getattr(state, "value", state)
+    if state in _DELETED_WAREHOUSE_STATES:
+        return None
+    return warehouse_id
+
+
 # MLflow's v5 locations APIs, reached over REST with the payloads mlflow itself sends: the only
 # public link API takes a UC SCHEMA location - one shared table set per schema, and its creation
 # is being disabled in production - while the per-experiment TABLE-PREFIX locations are exposed

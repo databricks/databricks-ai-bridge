@@ -7,7 +7,11 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any, Optional
 
-from databricks_agentbricks.clients.tracing_client import _mlflow, _workspace_uri
+from databricks_agentbricks.clients.tracing_client import (
+    _UC_TRACE_TAG,
+    _mlflow,
+    _workspace_uri,
+)
 from databricks_agentbricks.errors import AgentCliError
 
 _SQL_WAREHOUSE_ENV = "MLFLOW_TRACING_SQL_WAREHOUSE_ID"
@@ -42,10 +46,10 @@ def _missing_warehouse_error(exc: Exception) -> Optional[AgentCliError]:
 def _no_managed_compute_error(exc: Exception) -> Optional[AgentCliError]:
     """A clean error for a UC read the backend rejected for having no warehouse, else None.
 
-    With neither `--warehouse` nor the env var the read is sent with no warehouse, so the
-    workspace's MLflow-managed compute serves it; a workspace without one rejects the read.
-    MLflow surfaces that (or pre-maps it) as an MlflowException whose message names the SQL
-    warehouse requirement, which is how it is told apart from unrelated errors.
+    With no `--warehouse`, env var, or workspace default the read is sent with no warehouse,
+    so the workspace's MLflow-managed compute serves it; a workspace without one rejects the
+    read. MLflow surfaces that (or pre-maps it) as an MlflowException whose message names the
+    SQL warehouse requirement, which is how it is told apart from unrelated errors.
     """
     text = str(exc)
     if not (
@@ -55,7 +59,7 @@ def _no_managed_compute_error(exc: Exception) -> Optional[AgentCliError]:
     ):
         return None
     return AgentCliError(
-        "This workspace has no MLflow-managed compute for trace reads.",
+        "This workspace has no default SQL warehouse or MLflow-managed compute for trace reads.",
         hint=f"Pass `--warehouse <id>` or set {_SQL_WAREHOUSE_ENV} to read UC-backed traces.",
     )
 
@@ -90,10 +94,22 @@ class MLflowTraceClient:
     """Keep MLflow's profile, tracking URI, and warehouse effects behind one adapter."""
 
     def __init__(
-        self, profile: Optional[str], *, mlflow_loader: Callable[[], Any] = _mlflow
+        self,
+        profile: Optional[str],
+        *,
+        mlflow_loader: Callable[[], Any] = _mlflow,
+        default_warehouse_loader: Callable[[], Optional[str]] | None = None,
     ) -> None:
+        """``default_warehouse_loader`` reads the workspace's default SQL warehouse, lazily.
+
+        Only a UC-backed read with neither `--warehouse` nor the env var reaches it, so
+        managed experiments and local reads never pay the lookup. A default that is missing,
+        deleted, or unreadable is no default: the read keeps no warehouse and MLflow's
+        managed compute serves it.
+        """
         self._profile = profile
         self._mlflow_loader = mlflow_loader
+        self._default_warehouse_loader = default_warehouse_loader
         self._module: Any | None = None
 
     @property
@@ -137,7 +153,9 @@ class MLflowTraceClient:
     def resolve_warehouse_id(self, warehouse_id: Optional[str]) -> Optional[str]:
         """The read warehouse, mirroring MLflow's own resolution: the flag, else the env var.
 
-        With neither, the read is sent with no warehouse and the workspace's MLflow-managed
+        With neither, a UC-backed read falls back to the workspace's default SQL warehouse
+        (:meth:`apply_default_warehouse`, once the experiment's UC-ness is known) and a read
+        with no default either is sent with no warehouse, so the workspace's MLflow-managed
         compute serves it (or the backend rejects it, which the read boundary converts). An
         explicit flag is written back to the env var because that is the only channel MLflow's
         read APIs read.
@@ -146,6 +164,29 @@ class MLflowTraceClient:
             return os.environ.get(_SQL_WAREHOUSE_ENV)
         os.environ[_SQL_WAREHOUSE_ENV] = warehouse_id
         return warehouse_id
+
+    def apply_default_warehouse(self, experiment: Any) -> None:
+        """Fall back to the workspace's default SQL warehouse for one UC-backed read.
+
+        Reached after ``resolve_warehouse_id``, so only when neither the flag nor the env var
+        set a warehouse, and only for a UC-backed experiment - the one read a warehouse can
+        serve; a managed experiment never consults compute at all. The default is written to
+        the same env var the flag uses, for this process only. A missing, deleted, or
+        unreadable default is no default: the read keeps no warehouse and MLflow's managed
+        compute serves it, with the read boundary reporting the backend's rejection when the
+        workspace has none.
+        """
+        if os.environ.get(_SQL_WAREHOUSE_ENV) or self._default_warehouse_loader is None:
+            return
+        tags = getattr(experiment, "tags", None) or {}
+        if _UC_TRACE_TAG not in tags:
+            return
+        try:
+            warehouse_id = self._default_warehouse_loader()
+        except Exception:  # noqa: BLE001 - best-effort: a failing lookup means no default
+            return
+        if warehouse_id:
+            os.environ[_SQL_WAREHOUSE_ENV] = warehouse_id
 
     def select_fallback_workspace(self) -> None:
         self.select_workspace()

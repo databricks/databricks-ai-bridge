@@ -890,6 +890,73 @@ def test_resolve_uc_trace_defaults_reports_when_both_catalog_reads_fail():
     assert why_not is not None and "could not be read" in why_not
 
 
+# --- read_default_warehouse_id -------------------------------------------------
+
+
+def _warehouse_workspace(
+    *,
+    warehouse_id="wh-default",
+    setting_error=None,
+    warehouse_error=None,
+    state="RUNNING",
+):
+    """A fake workspace client for the default-warehouse reader: the setting, then the lookup.
+
+    A ``*_error`` is raised by that read instead of a value; ``warehouse_id`` of None shapes
+    an empty setting value, and ``state`` is the warehouse's lifecycle state.
+    """
+    workspace = mock.Mock()
+    get = workspace.settings.default_warehouse_id.get
+    if setting_error is not None:
+        get.side_effect = setting_error
+    else:
+        get.return_value = types.SimpleNamespace(
+            string_val=types.SimpleNamespace(value=warehouse_id)
+        )
+    if warehouse_error is not None:
+        workspace.warehouses.get.side_effect = warehouse_error
+    else:
+        workspace.warehouses.get.return_value = types.SimpleNamespace(state=state)
+    return workspace
+
+
+def test_read_default_warehouse_id_returns_the_setting_when_the_warehouse_is_usable():
+    workspace = _warehouse_workspace()
+    assert tracing_client.read_default_warehouse_id(workspace) == "wh-default"
+    workspace.warehouses.get.assert_called_once_with("wh-default")
+
+
+@pytest.mark.parametrize("state", ["DELETED", "DELETING"])
+def test_read_default_warehouse_id_treats_a_deleted_warehouse_as_no_default(state):
+    # The setting can outlive its warehouse: a gone or going one cannot serve a read, so it
+    # reads as no default (MLflow's managed compute) instead of crashing the read later.
+    workspace = _warehouse_workspace(state=state)
+    assert tracing_client.read_default_warehouse_id(workspace) is None
+
+
+@pytest.mark.parametrize("error", [NotFound("gone"), PermissionDenied("caller cannot see it")])
+def test_read_default_warehouse_id_treats_an_unreadable_warehouse_as_no_default(error):
+    # Including a warehouse the caller cannot even see: the stale setting is unusable.
+    workspace = _warehouse_workspace(warehouse_error=error)
+    assert tracing_client.read_default_warehouse_id(workspace) is None
+
+
+@pytest.mark.parametrize(
+    "workspace",
+    [
+        _warehouse_workspace(setting_error=_setting_not_found()),
+        _warehouse_workspace(setting_error=PermissionError("settings api disabled")),
+        _warehouse_workspace(warehouse_id=None),  # the setting's unset representation
+    ],
+)
+def test_read_default_warehouse_id_treats_an_unset_or_failed_setting_as_no_default(
+    workspace,
+):
+    # Unset, unreadable, or empty: no default, and the warehouses API is never reached.
+    assert tracing_client.read_default_warehouse_id(workspace) is None
+    workspace.warehouses.get.assert_not_called()
+
+
 # --- uc_trace_tables --------------------------------------------------------
 
 
@@ -1347,11 +1414,13 @@ def _uc_read_project(tmp_path, workspace):
     return mlflow, _Ctx(output="json", client=_defaults_workspace_client(workspace))
 
 
-def test_list_uc_backed_read_carries_no_warehouse_without_flag_or_env(tmp_path, monkeypatch):
-    # Mirroring MLflow: with neither --warehouse nor the env var the read is sent with no
-    # warehouse, so the workspace's MLflow-managed compute serves it. Nothing is looked up and
-    # no pre-gate blocks the read.
-    workspace = _fake_workspace()
+def test_list_uc_backed_read_carries_no_warehouse_when_the_workspace_has_no_default(
+    tmp_path, monkeypatch
+):
+    # With neither --warehouse nor the env var, the read falls back to the workspace's default
+    # SQL warehouse; a workspace with no usable default sends the read with no warehouse at
+    # all, so the workspace's MLflow-managed compute serves it. No pre-gate blocks the read.
+    workspace = _warehouse_workspace(setting_error=_setting_not_found())
     mlflow, ctx = _uc_read_project(tmp_path, workspace)
     monkeypatch.delenv(_WAREHOUSE_ENV, raising=False)
     seen = {}
@@ -1366,7 +1435,73 @@ def test_list_uc_backed_read_carries_no_warehouse_without_flag_or_env(tmp_path, 
     assert result.exit_code == 0, result.output
     assert seen["warehouse"] is None  # MLflow itself resolves compute when no warehouse is set
     assert json.loads(result.output)[0]["trace_id"] == "tr-uc"
-    workspace.settings.default_warehouse_id.get.assert_not_called()
+    workspace.settings.default_warehouse_id.get.assert_called_once()  # the default was tried
+
+
+def test_list_falls_back_to_the_workspace_default_warehouse(tmp_path, monkeypatch):
+    # A UC-backed read with neither --warehouse nor the env var uses the workspace's default
+    # SQL warehouse; it reaches MLflow through the same env var the flag uses.
+    workspace = _warehouse_workspace()
+    mlflow, ctx = _uc_read_project(tmp_path, workspace)
+    monkeypatch.delenv(_WAREHOUSE_ENV, raising=False)
+    seen = {}
+
+    def _search(**kwargs):
+        seen["warehouse"] = os.environ.get(_WAREHOUSE_ENV)  # captured at search time
+        return [_trace("tr-uc")]
+
+    mlflow.search_traces.side_effect = _search
+    with mock.patch.object(tracing_mod, "_mlflow", return_value=mlflow):
+        result = CliRunner().invoke(tracing_mod.tracing_list, ["--source", str(tmp_path)], obj=ctx)
+    assert result.exit_code == 0, result.output
+    assert seen["warehouse"] == "wh-default"
+    workspace.warehouses.get.assert_called_once_with("wh-default")  # the setting was confirmed
+
+
+def test_list_skips_the_default_warehouse_for_a_deleted_default(tmp_path, monkeypatch):
+    # A default that no longer exists (the setting outlived its warehouse) is no default: the
+    # read carries no warehouse and MLflow's managed compute serves it, never an error here.
+    workspace = _warehouse_workspace(state="DELETED")
+    mlflow, ctx = _uc_read_project(tmp_path, workspace)
+    monkeypatch.delenv(_WAREHOUSE_ENV, raising=False)
+    seen = {}
+
+    def _search(**kwargs):
+        seen["warehouse"] = os.environ.get(_WAREHOUSE_ENV)
+        return [_trace("tr-uc")]
+
+    mlflow.search_traces.side_effect = _search
+    with mock.patch.object(tracing_mod, "_mlflow", return_value=mlflow):
+        result = CliRunner().invoke(tracing_mod.tracing_list, ["--source", str(tmp_path)], obj=ctx)
+    assert result.exit_code == 0, result.output
+    assert seen["warehouse"] is None
+
+
+def test_list_explicit_uc_read_falls_back_to_the_default_warehouse(tmp_path, monkeypatch):
+    # An explicit --experiment-name that resolves UC-backed resolves the warehouse the same
+    # way: flag, env var, then the workspace's default SQL warehouse.
+    workspace = _warehouse_workspace()
+    _project(tmp_path)
+    monkeypatch.delenv(_WAREHOUSE_ENV, raising=False)
+    mlflow = mock.Mock()
+    mlflow.get_experiment_by_name.return_value = types.SimpleNamespace(
+        experiment_id="eid-uc", tags={_DEST_TAG: "cat.schema"}
+    )
+    seen = {}
+
+    def _search(**kwargs):
+        seen["warehouse"] = os.environ.get(_WAREHOUSE_ENV)
+        return [_trace("tr-uc")]
+
+    mlflow.search_traces.side_effect = _search
+    with mock.patch.object(tracing_mod, "_mlflow", return_value=mlflow):
+        result = CliRunner().invoke(
+            tracing_mod.tracing_list,
+            ["--experiment-name", "/Shared/uc", "--source", str(tmp_path)],
+            obj=_Ctx(output="json", client=_defaults_workspace_client(workspace)),
+        )
+    assert result.exit_code == 0, result.output
+    assert seen["warehouse"] == "wh-default"
 
 
 def test_list_explicit_warehouse_reaches_the_read(tmp_path, monkeypatch):
@@ -1416,12 +1551,13 @@ def test_list_env_var_warehouse_reaches_the_read(tmp_path, monkeypatch):
     ],
 )
 def test_list_reports_no_managed_compute_for_trace_reads_cleanly(tmp_path, monkeypatch, rejection):
-    # With no warehouse and no MLflow-managed compute in the workspace, the backend rejects the
-    # read and MLflow surfaces that as an MlflowException; this CLI converts it into a clean
-    # error (whitespace-normalized full text) instead of a traceback, for both message shapes.
+    # With no warehouse, no usable default, and no MLflow-managed compute in the workspace, the
+    # backend rejects the read and MLflow surfaces that as an MlflowException; this CLI converts
+    # it into a clean error (whitespace-normalized full text) instead of a traceback, for both
+    # message shapes.
     from mlflow.exceptions import MlflowException
 
-    workspace = _fake_workspace()
+    workspace = _warehouse_workspace(setting_error=_setting_not_found())
     mlflow, ctx = _uc_read_project(tmp_path, workspace)
     monkeypatch.delenv(_WAREHOUSE_ENV, raising=False)
     mlflow.search_traces.side_effect = MlflowException(rejection)
@@ -1429,11 +1565,70 @@ def test_list_reports_no_managed_compute_for_trace_reads_cleanly(tmp_path, monke
         result = CliRunner().invoke(tracing_mod.tracing_list, ["--source", str(tmp_path)], obj=ctx)
     assert result.exit_code != 0
     assert " ".join(result.output.split()) == (
-        "error: This workspace has no MLflow-managed compute for trace reads."
+        "error: This workspace has no default SQL warehouse or MLflow-managed compute for"
+        " trace reads."
         " help: Pass `--warehouse <id>` or set MLFLOW_TRACING_SQL_WAREHOUSE_ID to"
         " read UC-backed traces."
     )
     mlflow.search_traces.assert_called_once()
+
+
+# --- MLflowTraceClient.apply_default_warehouse ----------------------------------
+
+
+def _uc_read_experiment():
+    return types.SimpleNamespace(experiment_id="eid-uc", tags={_DEST_TAG: "cat.schema.pfx"})
+
+
+def test_apply_default_warehouse_writes_the_env_var_for_a_uc_read(monkeypatch):
+    monkeypatch.delenv(_WAREHOUSE_ENV, raising=False)
+    client = mlflow_trace_client.MLflowTraceClient(
+        None, default_warehouse_loader=lambda: "wh-default"
+    )
+    client.apply_default_warehouse(_uc_read_experiment())
+    assert os.environ[_WAREHOUSE_ENV] == "wh-default"
+
+
+def test_apply_default_warehouse_skips_managed_experiments(monkeypatch):
+    # A managed experiment never consults compute, so the workspace is not read at all.
+    monkeypatch.delenv(_WAREHOUSE_ENV, raising=False)
+    loader = mock.Mock(return_value="wh-default")
+    client = mlflow_trace_client.MLflowTraceClient(None, default_warehouse_loader=loader)
+    client.apply_default_warehouse(types.SimpleNamespace(experiment_id="eid-1", tags={}))
+    loader.assert_not_called()
+    assert os.environ.get(_WAREHOUSE_ENV) is None
+
+
+def test_apply_default_warehouse_keeps_an_explicit_warehouse(monkeypatch):
+    # The flag (already written by resolve_warehouse_id) or a preset env var wins over the
+    # default; the lookup never runs.
+    monkeypatch.setenv(_WAREHOUSE_ENV, "wh-env")
+    loader = mock.Mock(return_value="wh-default")
+    client = mlflow_trace_client.MLflowTraceClient(None, default_warehouse_loader=loader)
+    client.apply_default_warehouse(_uc_read_experiment())
+    loader.assert_not_called()
+    assert os.environ[_WAREHOUSE_ENV] == "wh-env"
+
+
+def test_apply_default_warehouse_reads_no_default_as_no_warehouse(monkeypatch):
+    # A missing, deleted, or unreadable default falls through with no warehouse at all:
+    # MLflow's managed compute serves the read.
+    monkeypatch.delenv(_WAREHOUSE_ENV, raising=False)
+    client = mlflow_trace_client.MLflowTraceClient(None, default_warehouse_loader=lambda: None)
+    client.apply_default_warehouse(_uc_read_experiment())
+    assert os.environ.get(_WAREHOUSE_ENV) is None
+
+
+def test_apply_default_warehouse_swallows_lookup_failures(monkeypatch):
+    # The lookup is best-effort: a workspace read failure means no default, not a failed
+    # trace read.
+    monkeypatch.delenv(_WAREHOUSE_ENV, raising=False)
+    client = mlflow_trace_client.MLflowTraceClient(
+        None,
+        default_warehouse_loader=mock.Mock(side_effect=RuntimeError("settings down")),
+    )
+    client.apply_default_warehouse(_uc_read_experiment())
+    assert os.environ.get(_WAREHOUSE_ENV) is None
 
 
 def test_list_reports_a_nonexistent_explicit_warehouse_cleanly(tmp_path, monkeypatch):

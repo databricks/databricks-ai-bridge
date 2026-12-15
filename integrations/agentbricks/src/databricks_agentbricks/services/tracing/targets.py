@@ -56,6 +56,9 @@ class TraceTargetResolver:
                         hint="Check the name, or omit it to use this project's experiment.",
                     )
                 resolved_id = experiment.experiment_id
+            # A UC-backed read can fall back to the workspace's default SQL warehouse; the
+            # experiment is in hand here, and the read runs inside this context.
+            self._mlflow.apply_default_warehouse(experiment)
             yield TraceReadTarget(self._mlflow.workspace_uri, resolved_id)
             return
 
@@ -71,6 +74,7 @@ class TraceTargetResolver:
             except Exception:
                 experiment = None
             if experiment is not None:
+                self._mlflow.apply_default_warehouse(experiment)
                 yield TraceReadTarget(self._mlflow.workspace_uri, experiment.experiment_id)
                 return
 

@@ -272,9 +272,9 @@ experiment's traces in Unity Catalog under `<default catalog>.default`, in that 
 experiment id stays the identifier); when the workspace has no default catalog, when detection fails, or when
 linking fails, traces stay in the workspace MLflow store; a link whose outcome cannot be confirmed is reported as a
 recoverable error instead, and rerunning `agentbricks deploy` finishes the setup. UC-backed traces are read through
-MLflow's managed compute when the workspace has it, and otherwise through `agentbricks tracing list --warehouse
-<id>` or the `MLFLOW_TRACING_SQL_WAREHOUSE_ID` env var. An experiment that already exists is never relinked: it
-keeps its current storage configuration, UC-backed or managed.
+`agentbricks tracing list --warehouse <id>`, the `MLFLOW_TRACING_SQL_WAREHOUSE_ID` env var, or the workspace's
+default SQL warehouse, and otherwise through MLflow's managed compute when the workspace has it. An experiment that
+already exists is never relinked: it keeps its current storage configuration, UC-backed or managed.
 
 ## Coding-agent workflow skills
 

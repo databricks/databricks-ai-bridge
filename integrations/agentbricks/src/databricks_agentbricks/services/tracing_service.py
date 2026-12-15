@@ -89,7 +89,9 @@ class TracingService:
 
     def list(self, request: TraceReadRequest, limit: int) -> TraceListResult:
         # Resolving also writes an explicit --warehouse into the env var MLflow reads; with
-        # neither, the read carries no warehouse and MLflow's managed compute serves it.
+        # neither it nor the env var, the target applies the workspace's default SQL warehouse
+        # once the experiment's UC-ness is known, and with no default either the read carries
+        # no warehouse and MLflow's managed compute serves it.
         self._mlflow.resolve_warehouse_id(request.warehouse_id)
         with self._targets.resolve(
             request.source, request.experiment_name, request.experiment_id
