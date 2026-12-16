@@ -14,6 +14,7 @@ import sys
 from typing import Any
 
 import click
+from rich.text import Text
 
 from databricks_agentbricks.clients import sdk_session_cache
 from databricks_agentbricks.clients.mlflow_eval_client import MLflowEvalClient
@@ -72,6 +73,16 @@ def _client(context: EvalContext) -> MLflowEvalClient:
 
 def _service(context: EvalContext) -> EvalService:
     return EvalService(_client(context), context.source)
+
+
+def _count(number: int, noun: str) -> str:
+    return f"{number} {noun}" if number == 1 else f"{number} {noun}s"
+
+
+def _announce(context: EvalContext, message: str) -> None:
+    """Say what a slow command is doing before it first contacts MLflow, on stderr for JSON."""
+    console = render.stderr_console() if context.output == "json" else render.console()
+    console.print(Text(f"{message}...", style=render.SECONDARY), soft_wrap=True)
 
 
 def _result_metrics(result: Any) -> dict[str, Any]:
@@ -776,6 +787,12 @@ def evaluation(
     threshold_specs = parse_thresholds(threshold_values)
     if results_csv is not None:
         validate_results_path(results_csv)
+    records = load_eval_records(data, limit=limit)
+    _announce(
+        context,
+        f"Evaluating {_count(len(records), 'record')} from {data} with {predict_ref} and "
+        f"{_count(len(scorer_refs), 'scorer')}: {', '.join(scorer_refs)}",
+    )
     service = _service(context)
     output_context = (
         contextlib.redirect_stdout(sys.stderr)
@@ -789,6 +806,7 @@ def evaluation(
             scorer_refs,
             limit=limit,
             experiment_name=experiment_name,
+            records=records,
         )
     checks = check_thresholds(threshold_specs, _result_metrics(result), scorer_error_counts(result))
     if results_csv is not None:
@@ -895,6 +913,11 @@ def score_traces(
     run replaces its metric, such as `correctness/mean`, with the new value. Judge scorers call a
     hosted model and may incur cost.
     """
+    source = f"the traces in run {run_id}" if run_id else _count(len(set(trace_ids)), "trace")
+    _announce(
+        context,
+        f"Scoring {source} with {_count(len(scorer_refs), 'scorer')}: {', '.join(scorer_refs)}",
+    )
     output_context = (
         contextlib.redirect_stdout(sys.stderr)
         if context.output == "json"

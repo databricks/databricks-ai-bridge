@@ -1253,3 +1253,32 @@ def test_traces_get_help_lists_the_assessment_field_paths():
     assert result.exit_code == 0, result.output
     assert "`info.assessments`" in result.output
     assert "`expectation.serialized_value.value`" in result.output
+
+
+def test_dataset_eval_says_what_it_is_evaluating_before_it_starts(tmp_path: pathlib.Path):
+    module_name, data = _project(tmp_path)
+    arguments = [
+        "--data",
+        str(data),
+        "--predict",
+        f"{module_name}:predict",
+        "--scorer",
+        f"{module_name}:date_matches",
+        "--source",
+        str(tmp_path),
+        "--experiment",
+        "announce",
+        "--tracking-uri",
+        _tracking_uri(tmp_path),
+    ]
+    announcement = f"Evaluating 2 records from {data} with {module_name}:predict and 1 scorer"
+
+    as_text = CliRunner().invoke(eval_cli.evaluation, arguments, obj=_Context("text"))
+    as_json = CliRunner().invoke(eval_cli.evaluation, arguments, obj=_Context("json"))
+
+    assert as_text.exit_code == 0, as_text.output
+    assert as_text.stdout.lstrip().startswith(announcement)
+    # JSON output stays parseable; the line goes to stderr.
+    assert as_json.exit_code == 0, as_json.output
+    assert announcement in as_json.stderr
+    assert json.loads(as_json.stdout)["record_count"] == 2

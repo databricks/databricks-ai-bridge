@@ -53,9 +53,14 @@ class EvalService:
         *,
         limit: int | None = None,
         experiment_name: str | None = None,
+        records: list[dict[str, Any]] | None = None,
     ) -> tuple[Any, int, str | None]:
-        """Return the MLflow result, the record count, and the ID of the experiment written to."""
-        records = load_eval_records(data_path, limit=limit)
+        """Return the MLflow result, the record count, and the ID of the experiment written to.
+
+        `records` are the already-loaded contents of `data_path`, if the caller has them.
+        """
+        if records is None:
+            records = load_eval_records(data_path, limit=limit)
         predict_fn = load_python_reference(predict_ref, self._source)
         # Registered judges resolve in the experiment this run writes to, so select it first.
         experiment_id = self._client.set_experiment(name=experiment_name)
