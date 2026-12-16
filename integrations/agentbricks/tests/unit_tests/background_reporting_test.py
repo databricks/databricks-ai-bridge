@@ -47,18 +47,36 @@ def test_wait_at_exit_is_bounded_for_unreachable_endpoints(monkeypatch: pytest.M
     assert time.monotonic() - started < 1
 
 
-def test_deferred_work_runs_only_on_flush_and_failures_are_swallowed():
+def test_deferred_run_work_waits_for_flush_and_started_work_starts_at_once():
     ran = []
     background.defer()
-    background.start(lambda: ran.append("start"), name="a")
+    started = threading.Event()
+    background.start(lambda: (ran.append("start"), started.set()), name="a")
     background.run(lambda: 1 / 0, name="b")
     background.run(lambda: ran.append("run"), name="c")
-    assert ran == []
+    # Started work can need state the command holds while it runs, so it does not wait for flush.
+    assert started.wait(timeout=5)
+    assert ran == ["start"]
 
     background.flush()
 
     assert ran == ["start", "run"]
     assert background._deferred is None
+
+
+def test_flush_never_waits_longer_than_the_bound(monkeypatch: pytest.MonkeyPatch):
+    # A warm-mode process flushes after the caller has its result; a hung send must not keep it.
+    monkeypatch.setattr(background, "MAX_FOREGROUND_WAIT_S", 0.2)
+    release = threading.Event()
+    background.defer()
+    background.run(lambda: release.wait(timeout=5), name="hung-run")
+    background.start(lambda: release.wait(timeout=5), name="hung-start")
+
+    started = time.monotonic()
+    background.flush()
+    release.set()
+
+    assert time.monotonic() - started < 1
 
 
 def test_mlflow_eval_usage_event_keeps_its_session_and_does_not_block_evaluate(

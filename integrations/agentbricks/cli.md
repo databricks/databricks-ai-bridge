@@ -239,21 +239,27 @@ experiments get a link to each run's page instead (`baseline_mlflow_url`, `candi
 
 Each `agentbricks eval` command normally starts a new process that spends about 2.5 s importing the
 CLI, MLflow and the Databricks SDK before it does any work. With `AGENTBRICKS_WARM=1`, the first eval
-command starts a per-user server in the background that imports them once; later eval commands run in
-a fresh forked copy of it, with the caller's terminal, arguments, working directory and environment,
-and start in milliseconds. Each command gets its own copy, so commands share no state, and the
-project code being evaluated is imported fresh every time. `agentbricks --help` and `--version` use
-the server too. The result is returned before CLI and evaluation usage telemetry is uploaded.
+command starts a per-user server in the background, and later eval commands run in a process that
+has already imported them, with the caller's terminal, arguments, working directory and environment,
+and start in milliseconds. On Linux that process is a fresh forked copy of the server. macOS does not
+support forking a process that has used system frameworks, so there the server keeps two freshly
+started, preloaded processes ready and hands each command to one; a command that arrives before one
+is ready waits for it, up to the normal startup time. Each command gets its own process, so commands
+share no state, and the project code being evaluated is imported fresh every time. `agentbricks
+--help` and `--version` use the server too. The result is returned before CLI and evaluation usage
+telemetry finishes uploading, which then gets at most 2 s.
 
 ```sh
 export AGENTBRICKS_WARM=1
 ```
 
-The server listens on a socket in a private `0700` directory under `~/.agentbricks/run`, accepts
-only the same user, and exits after 15 minutes without a command or 2 hours in total. A server is
-used only by the same Python environment with the same installed code; after an upgrade, the next
-command starts a new one. If the server cannot be reached, the command runs the normal way. Warm
-mode is POSIX only. Set `AGENTBRICKS_WARM_LOG=<file>` to keep the server's error output.
+The server listens on a socket in a private `0700` directory under `~/.agentbricks/run`, accepts only
+the same user, and exits after 15 minutes without a command or 2 hours in total. A server is used
+only by the same Python environment with the same installed code; after an upgrade, the next command
+starts a new one. If the server cannot be reached, the command runs the normal way. If the process
+running a command exits before it finishes, the command prints an error naming that process instead
+of exiting silently. Warm mode is POSIX only. Set `AGENTBRICKS_WARM_LOG=<file>` to keep the server's
+error output.
 
 ### `agentbricks login`
 

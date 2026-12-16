@@ -1,10 +1,12 @@
-"""Tests for warm mode, which runs `agentbricks eval` commands in a forked, preloaded server."""
+"""Tests for warm mode, which runs `agentbricks eval` commands in an already-loaded process."""
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import pathlib
+import socket
 import subprocess
 import sys
 import time
@@ -13,7 +15,7 @@ import pytest
 
 from databricks_agentbricks.cli import warm
 
-pytestmark = pytest.mark.skipif(os.name != "posix", reason="warm mode needs fork and Unix sockets")
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="warm mode needs Unix sockets")
 
 
 @pytest.mark.parametrize(
@@ -61,13 +63,15 @@ def _client(env: dict[str, str], cwd: pathlib.Path, *args: str) -> subprocess.Co
     )
 
 
-@pytest.fixture
-def warm_env(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
+# Forked copies are the Linux default; spare processes are the macOS default.
+@pytest.fixture(params=["0", "1"], ids=["forked-copies", "spare-processes"])
+def warm_env(request, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("AGENTBRICKS_CONFIG_HOME", str(tmp_path / "config"))
     env = {
         **os.environ,
         "AGENTBRICKS_CONFIG_HOME": str(tmp_path / "config"),
         warm.ENABLE_ENV: "1",
+        warm._SPARE_PROCESSES_ENV: request.param,
         "AGENTBRICKS_DISABLE_TELEMETRY": "1",
         "AGENTBRICKS_DISABLE_AGENT_HINT": "1",
         warm._LOG_ENV: str(tmp_path / "warm.log"),
@@ -119,3 +123,28 @@ def test_server_socket_is_keyed_on_the_interpreter(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(sys, "executable", sys.executable + "-other")
 
     assert warm._code_key() != key
+
+
+def test_macos_uses_spare_processes_and_linux_forks(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv(warm._SPARE_PROCESSES_ENV, raising=False)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert warm._uses_spare_processes()
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert not warm._uses_spare_processes()
+    monkeypatch.setenv(warm._SPARE_PROCESSES_ENV, "1")
+    assert warm._uses_spare_processes()
+
+
+def test_a_command_process_that_dies_is_reported_not_silent(monkeypatch: pytest.MonkeyPatch):
+    client, server = socket.socketpair()
+    errors = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", errors)
+    # The process sends its pid, then dies before it sends an exit code.
+    server.sendall(b'{"pid": 4321}\n')
+    server.close()
+    monkeypatch.setattr(socket, "send_fds", lambda *args, **kwargs: None)
+
+    assert warm._run_remote(client, ["eval", "validate"]) == 1
+    assert "pid 4321" in errors.getvalue()
+    assert f"{warm.ENABLE_ENV}=0" in errors.getvalue()
+    client.close()

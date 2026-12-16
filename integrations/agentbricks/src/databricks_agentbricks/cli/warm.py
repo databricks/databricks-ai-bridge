@@ -1,12 +1,16 @@
-"""Warm mode: run `agentbricks eval` commands in a forked copy of an already-loaded process.
+"""Warm mode: run `agentbricks eval` commands in a process that has already loaded the CLI.
 
 A cold `agentbricks eval` command spends about 2.5 s importing the CLI, MLflow and the Databricks
 SDK before doing any work, and most eval commands do well under a second of work. With
-`AGENTBRICKS_WARM=1`, the first eval command starts a per-user server in the background that
-imports all of that once. Later eval commands connect to it over a private Unix socket. The
-server forks a fresh copy of itself per command, so commands never share state, and the copy runs
-the command with the caller's terminal, arguments, working directory and environment. The project
-code being evaluated is imported fresh in each copy, never by the server.
+`AGENTBRICKS_WARM=1`, the first eval command starts a per-user server in the background, and later
+eval commands connect to it over a private Unix socket. Each command runs in its own process, so
+commands never share state, with the caller's terminal, arguments, working directory and
+environment. The project code being evaluated is imported fresh for each command.
+
+On Linux the server imports everything once and forks a copy per command. macOS does not support
+forking a process that has used system frameworks, such as the proxy lookup every HTTPS request
+makes, and the copy can crash on its first request. There the server instead keeps `_SPARES`
+freshly started processes that have imported everything, and hands each command to one of them.
 
 The exit code goes back to the caller as soon as the command finishes, before telemetry is uploaded.
 
@@ -27,11 +31,20 @@ import socket
 import struct
 import sys
 import time
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from subprocess import Popen
 
 ENABLE_ENV = "AGENTBRICKS_WARM"
 _CHILD_ENV = "AGENTBRICKS_WARM_CHILD"
 # Optional file for the server's stderr, to debug a server that does not start.
 _LOG_ENV = "AGENTBRICKS_WARM_LOG"
+# "1" runs commands in spare processes and "0" in forked copies; the default depends on the OS.
+_SPARE_PROCESSES_ENV = "AGENTBRICKS_WARM_SPARE_PROCESSES"
+_SPARES = 2
+# How long a command waits for a spare process to finish loading before it runs the normal way.
+_SPARE_WAIT_S = 30
 _IDLE_TIMEOUT_S = 15 * 60
 _MAX_LIFETIME_S = 2 * 60 * 60
 _STARTING_GRACE_S = 30
@@ -180,7 +193,13 @@ def _run_remote(connection: socket.socket, argv: list[str]) -> int | None:
         for signum, handler in previous.items():
             signal.signal(signum, handler)
     if not finished:
-        # The copy died before reporting, for example from a signal. Report a failure.
+        # The process running the command died before reporting, for example from a signal.
+        sys.stderr.write(
+            f"error: The warm-mode process running this command (pid {child}) exited before it "
+            "finished.\n"
+            f"Run the command again with {ENABLE_ENV}=0 to run it directly, and set "
+            f"{_LOG_ENV}=<file> to keep warm-mode errors.\n"
+        )
         return 1
     return int(json.loads(finished).get("exit", 1))
 
@@ -239,9 +258,15 @@ def _start_server(path: str) -> None:
             pass
 
 
-def serve() -> None:
-    """Server entry point: preload, listen, and fork one copy per command."""
-    path = sys.argv[1]
+def _uses_spare_processes() -> bool:
+    value = os.environ.get(_SPARE_PROCESSES_ENV)
+    if value in {"0", "1"}:
+        return value == "1"
+    return sys.platform == "darwin"
+
+
+def _prepare_process() -> None:
+    """Load what every eval command needs, as a server or spare process."""
     # `python -c` puts the working directory first on sys.path; a console script puts its own
     # directory there. Match the console script so commands never import from the server's cwd.
     sys.path[0] = os.path.dirname(sys.executable)
@@ -263,6 +288,17 @@ def serve() -> None:
         sdk_session_cache.install()
     except Exception:
         pass
+
+
+def serve() -> None:
+    """Server entry point: listen, and run each command in a forked copy or a spare process."""
+    path = sys.argv[1]
+    spares = _Spares() if _uses_spare_processes() else None
+    if spares is None:
+        _prepare_process()
+    else:
+        sys.path[0] = os.path.dirname(sys.executable)
+        spares.fill()
 
     if not _private_dir(os.path.dirname(path)):
         return
@@ -287,7 +323,10 @@ def serve() -> None:
     started = time.monotonic()
     try:
         while time.monotonic() - started < _MAX_LIFETIME_S:
-            _reap_children()
+            if spares is None:
+                _reap_children()
+            else:
+                spares.fill()
             try:
                 connection, _address = listener.accept()
             except socket.timeout:
@@ -299,18 +338,137 @@ def serve() -> None:
             if not _same_user(connection):
                 connection.close()
                 continue
+            if spares is not None:
+                # With no spare ready in time, closing the connection makes the caller run the
+                # command itself.
+                spares.hand_off(connection)
+                connection.close()
+                continue
             child = os.fork()
             if child == 0:
                 listener.close()
                 _run_child(connection)
             connection.close()
     finally:
+        if spares is not None:
+            spares.close()
         try:
             if os.stat(path).st_ino == identity:
                 os.unlink(path)
                 os.unlink(path + ".pid")
         except OSError:
             pass
+
+
+class _Spares:
+    """Freshly started processes that have loaded the CLI and each wait to run one command."""
+
+    def __init__(self) -> None:
+        self._loading: list[tuple[Popen, socket.socket]] = []
+        self._ready: list[tuple[Popen, socket.socket]] = []
+        self._running: list[Popen] = []
+
+    def fill(self) -> None:
+        self._running = [process for process in self._running if process.poll() is None]
+        self._collect(timeout=0)
+        while len(self._loading) + len(self._ready) < _SPARES:
+            self._loading.append(self._start())
+
+    def hand_off(self, connection: socket.socket) -> bool:
+        deadline = time.monotonic() + _SPARE_WAIT_S
+        while True:
+            self._collect(timeout=0)
+            while self._ready:
+                process, control = self._ready.pop(0)
+                try:
+                    socket.send_fds(control, [b"C"], [connection.fileno()])
+                except OSError:
+                    _discard(process, control)
+                    continue
+                control.close()
+                self._running.append(process)
+                self.fill()
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if not self._loading:
+                self.fill()
+            self._collect(timeout=min(remaining, 1.0))
+
+    def close(self) -> None:
+        for process, control in self._loading + self._ready:
+            _discard(process, control)
+        self._loading, self._ready = [], []
+
+    def _start(self) -> tuple[Popen, socket.socket]:
+        import subprocess
+
+        parent, child = socket.socketpair()
+        try:
+            process = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    "from databricks_agentbricks.cli.warm import spare; spare()",
+                    str(child.fileno()),
+                ],
+                pass_fds=[child.fileno()],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+            )
+        finally:
+            child.close()
+        return process, parent
+
+    def _collect(self, timeout: float) -> None:
+        """Move spares that finished loading to ready, and drop any that exited."""
+        import select
+
+        waiting = self._loading + self._ready
+        if not waiting:
+            return
+        readable, _, _ = select.select([control for _process, control in waiting], [], [], timeout)
+        for entry in waiting:
+            process, control = entry
+            if control not in readable:
+                continue
+            try:
+                signal_byte = control.recv(1)
+            except OSError:
+                signal_byte = b""
+            if entry in self._loading:
+                self._loading.remove(entry)
+            else:
+                self._ready.remove(entry)
+            if signal_byte == b"R":
+                self._ready.append(entry)
+            else:
+                _discard(process, control)
+
+
+def _discard(process: Popen, control: socket.socket) -> None:
+    control.close()
+    try:
+        process.terminate()
+        process.wait(timeout=5)
+    except Exception:
+        pass
+
+
+def spare() -> None:
+    """Spare process entry point: load the CLI, say so, then run the one command handed over."""
+    control = socket.socket(fileno=int(sys.argv[1]))
+    _prepare_process()
+    try:
+        control.sendall(b"R")
+        _message, fds, _flags, _address = socket.recv_fds(control, 1, 1)
+    except OSError:
+        os._exit(0)
+    control.close()
+    if not fds:
+        os._exit(0)
+    _run_child(socket.socket(fileno=fds[0]))
 
 
 class _StopServing(Exception):

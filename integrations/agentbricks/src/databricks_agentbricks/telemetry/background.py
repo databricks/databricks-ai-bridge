@@ -2,8 +2,9 @@
 
 Work runs in a daemon thread that the process waits on for at most `MAX_FOREGROUND_WAIT_S`, so an
 unavailable endpoint cannot hold it open: `run` waits right away, `start` waits at exit so the work
-overlaps the rest of the command. Warm mode calls `defer()` instead: the work is queued and runs
-after the caller already has its exit code.
+overlaps the rest of the command. Warm mode calls `defer()`: `run` work is queued, and `flush()` runs
+it after the caller already has its exit code. `start` work still starts at once, because it can
+depend on state the command holds while it runs, such as free connections in an HTTP pool.
 """
 
 from __future__ import annotations
@@ -32,13 +33,10 @@ def run(work: Callable[[], Any], *, name: str) -> None:
 
 
 def start(work: Callable[[], Any], *, name: str) -> None:
-    """Start `work` now and wait for it, bounded, at exit; or queue it if `defer()` was called."""
-    if _deferred is not None:
-        _deferred.append(work)
-        return
+    """Start `work` now, and wait for it, bounded, at exit or in `flush()` after `defer()`."""
     worker = threading.Thread(target=_quietly, args=(work,), name=name, daemon=True)
     with _lock:
-        if not _started:
+        if not _started and _deferred is None:
             atexit.register(_wait_for_started)
         _started.append(worker)
     worker.start()
@@ -59,11 +57,19 @@ def defer() -> None:
 
 
 def flush() -> None:
-    """Run the queued work now, in the foreground."""
+    """Run the queued work and finish started work, waiting at most `MAX_FOREGROUND_WAIT_S` in all."""
     global _deferred
     queued, _deferred = _deferred or [], None
-    for work in queued:
-        _quietly(work)
+
+    def run_queued() -> None:
+        for work in queued:
+            _quietly(work)
+
+    worker = threading.Thread(target=run_queued, name="deferred-reporting", daemon=True)
+    with _lock:
+        _started.append(worker)
+    worker.start()
+    _wait_for_started()
 
 
 def _quietly(work: Callable[[], Any]) -> None:
