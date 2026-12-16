@@ -25,7 +25,6 @@ from databricks_agentkit._permissions import (
     validate_permission,
 )
 from databricks_agentkit.runtime import model_services, prompt_registry
-from databricks_agentkit.runtime.workspace import post_once
 
 if TYPE_CHECKING:
     from databricks.sdk import WorkspaceClient
@@ -1001,6 +1000,9 @@ class _AgentBricksApiClient:
         self, store: str, session_id: str, items: list[dict]
     ) -> models.SessionItemList:
         # A lost append response must not be replayed by the SDK: the first attempt may have added the items.
+        # Imported here: runtime.workspace loads databricks.sdk, which importing the client must not.
+        from databricks_agentkit.runtime.workspace import post_once
+
         try:
             response = post_once(
                 self._w.api_client,
@@ -1013,6 +1015,8 @@ class _AgentBricksApiClient:
 
     def pop_session_item(self, store: str, session_id: str) -> models.PoppedSessionItem:
         # A lost pop response must not be replayed by the SDK: the first attempt may have removed an item.
+        from databricks_agentkit.runtime.workspace import post_once
+
         try:
             response = post_once(
                 self._w.api_client,

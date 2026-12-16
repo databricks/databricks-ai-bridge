@@ -9,6 +9,8 @@ import inspect
 import json
 import logging
 import socket
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -445,3 +447,20 @@ def test_an_sdk_without_the_private_transport_sends_through_do_once(
     assert first == second == expected
     assert api_client.calls == [("POST", f"{_ITEMS}:pop", {})] * 2
     assert len(_fallback_warnings(caplog)) == 1
+
+
+def test_importing_the_agentkit_client_does_not_load_the_sdk() -> None:
+    # post_once lives next to the SDK transport it drives; the client imports it only when a session-item
+    # POST is sent, so importing the client stays as light as before.
+    loaded = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, databricks_agentkit._api_client; print('databricks.sdk' in sys.modules)",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    assert loaded.stdout.strip() == "False"
