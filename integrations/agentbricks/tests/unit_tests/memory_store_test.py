@@ -260,7 +260,7 @@ def test_put_with_a_session_updates_the_entry_a_session_less_server_returns(appe
     api.update_memory_entry.assert_called_once_with(
         STORE_ID, "no-session", content="old\nnew" if append else "new", description=None
     )
-    assert api.create_memory_entry.call_count == 1
+    assert api.create_memory_entry.call_count == 2
 
 
 @pytest.mark.parametrize("session_less_first", [True, False], ids=["listed-first", "listed-last"])
@@ -356,6 +356,27 @@ def test_put_retries_create_once_when_the_conflicting_entry_disappears() -> None
 
     assert memory.content == "new"
     assert api.create_memory_entry.call_count == 2
+    api.update_memory_entry.assert_not_called()
+
+
+def test_put_with_a_session_recreates_it_when_its_entry_disappears_next_to_a_session_less_one() -> (
+    None
+):
+    # A server that scopes memories to sessions holds a session-less entry and one in s1. Another
+    # writer deletes the s1 entry between the conflicting create and the lookup: the write goes to
+    # s1 again, not to the session-less entry.
+    session_less = memory_payload(name=f"{MEMORY_STORE_NAME}/entries/no-session", session_id=None)
+    store, api = _store_with_conflict(
+        session_less,
+        create_side_effect=[_already_exists(), memory_payload(content="new", session_id="s1")],
+    )
+
+    memory = store.put(actor_id="alice", path="/m/p.md", content="new", session_id="s1")
+
+    assert memory.content == "new"
+    assert memory.session_id == "s1"
+    assert api.create_memory_entry.call_count == 2
+    assert api.create_memory_entry.call_args_list[1].kwargs["session_id"] == "s1"
     api.update_memory_entry.assert_not_called()
 
 

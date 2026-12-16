@@ -434,8 +434,9 @@ class MemoryStores:
         source_type: Optional[str] = None,
     ) -> Memory:
         # A conflicting entry can disappear before the lookup sees it, so create once more before
-        # giving up.
-        for _ in range(2):
+        # giving up. A server that no longer scopes memories to sessions conflicts on the path every
+        # time, so the second lookup also takes a session-less memory at the path.
+        for attempt in range(2):
             try:
                 return self._create_memory(
                     store,
@@ -449,7 +450,13 @@ class MemoryStores:
             except AgentCliError as exc:
                 if exc.error_code != "ALREADY_EXISTS":
                     raise
-            existing = self._find_memory(store, actor_id=actor_id, path=path, session_id=session_id)
+            existing = self._find_memory(
+                store,
+                actor_id=actor_id,
+                path=path,
+                session_id=session_id,
+                allow_session_less=attempt > 0,
+            )
             if existing is not None:
                 return self._overwrite_or_append(
                     store, existing, content=content, description=description, append=append
@@ -468,18 +475,20 @@ class MemoryStores:
         actor_id: str,
         path: str,
         session_id: Optional[str],
+        allow_session_less: bool = False,
     ) -> Optional[Memory]:
         # The exact-path filter matches every session, so pick the requested one here. Recheck the
         # path too: a server predating the filter ignores it and returns all of the actor's memories.
         # A server that no longer scopes memories to sessions stores and returns them without one,
-        # so a session-less memory at the path is the one to update when none is in the session.
+        # so with allow_session_less a session-less memory at the path is the one to update when
+        # none is in the session.
         session_less: Optional[Memory] = None
         for memory in self._list_memories(store, actor_id=actor_id, path=path):
             if memory.path != path:
                 continue
             if memory.session_id == session_id:
                 return memory
-            if memory.session_id is None and session_less is None:
+            if allow_session_less and memory.session_id is None and session_less is None:
                 session_less = memory
         return session_less
 
