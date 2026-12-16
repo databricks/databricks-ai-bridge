@@ -1,7 +1,8 @@
 """DatabricksSessionStoreSaver.delete_thread removes a thread from every namespace, like InMemorySaver."""
 
 import asyncio
-import json
+import logging
+import re
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -11,7 +12,7 @@ import pytest
 # framework job installs.
 pytest.importorskip("langgraph", reason="Requires databricks-agentbricks[langgraph]")
 
-from databricks.sdk.errors import NotFound, PermissionDenied
+from databricks.sdk.errors import InvalidParameterValue, NotFound, PermissionDenied
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver, empty_checkpoint
 from langgraph.checkpoint.memory import InMemorySaver
@@ -20,6 +21,9 @@ from databricks_agentkit.langgraph.session_store import DatabricksSessionStoreSa
 from databricks_agentkit.runtime.session_store_client import SessionStoreClient
 
 _SESSIONS = "/api/2.0/agents/session-stores/store-a/sessions"
+
+# The store's ListSessions filter grammar: the quoted value is taken verbatim, with no escapes.
+_ACTOR_FILTER = re.compile(r"""^actor_id\s*=\s*("([^"]*)"|'([^']*)')$""")
 
 
 class _SessionStoreApi:
@@ -38,7 +42,10 @@ class _SessionStoreApi:
             self.sessions[session["session_id"]] = session
             return session
         if path == _SESSIONS and method == "GET":
-            actor = json.loads(query["filter"].removeprefix("actor_id = "))
+            match = _ACTOR_FILTER.match(query["filter"].strip())
+            if match is None:
+                raise InvalidParameterValue(f"invalid filter: {query['filter']}")
+            actor = match.group(2) if match.group(2) is not None else match.group(3)
             assert query["order_by"] == "create_time asc"
             matching = [s for s in self.sessions.values() if s["actor_id"] == actor]
             start = int(query.get("page_token") or 0)
@@ -134,6 +141,43 @@ def test_delete_thread_lists_the_passed_actor() -> None:
     _saver(api).delete_thread("thread-1", "user-2")
 
     assert not _saved(saver, child)
+
+
+@pytest.mark.parametrize(
+    "actor_id",
+    ["user-é", "domain\\user", 'user "quoted"', "user's"],
+    ids=["non-ascii", "backslash", "double-quote", "single-quote"],
+)
+def test_delete_thread_lists_an_actor_id_the_store_reads_verbatim(actor_id: str) -> None:
+    api = _SessionStoreApi()
+    writer = _saver(api)
+    deleted = [_put(writer, "thread-1", ns, actor_id=actor_id) for ns in ["", "child:task-1"]]
+    kept = _put(writer, "thread-2", "child:task-1", actor_id=actor_id)
+
+    _saver(api).delete_thread("thread-1")
+
+    assert [_saved(writer, config) for config in deleted] == [False, False]
+    assert _saved(writer, kept)
+
+
+def test_delete_thread_of_an_actor_the_store_cannot_list_clears_the_default_and_warns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    api = _SessionStoreApi()
+    writer = _saver(api)
+    default, child = [
+        _put(writer, "thread-1", ns, actor_id='it\'s "me"') for ns in ["", "child:task-1"]
+    ]
+
+    with caplog.at_level(logging.WARNING):
+        _saver(api).delete_thread("thread-1")
+
+    assert not _saved(writer, default)
+    assert _saved(writer, child)
+    assert [
+        query for method, path, query in api.calls if method == "GET" and path == _SESSIONS
+    ] == []
+    assert "other namespaces are kept" in caplog.text
 
 
 def test_delete_of_an_unknown_thread_creates_nothing() -> None:

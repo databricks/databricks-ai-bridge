@@ -23,6 +23,7 @@ from __future__ import annotations
 import base64
 import builtins
 import hashlib
+import logging
 import random
 from collections import defaultdict
 from typing import Any, Iterator, Mapping, Optional, Sequence
@@ -42,6 +43,8 @@ from langgraph.checkpoint.base import (
 from langgraph.checkpoint.memory import InMemorySaver
 
 from databricks_agentkit.runtime.session_store_client import Session, SessionStoreClient
+
+logger = logging.getLogger(__name__)
 
 # Discriminators stored inside each session item's `data` JSON.
 _EVENT_CHECKPOINT = "checkpoint"
@@ -254,7 +257,13 @@ class DatabricksSessionStoreSaver(BaseCheckpointSaver[str]):
             except tuple(_not_found_errors()) as _:  # type: ignore[misc]
                 default = None
         actor = actor_id or (default.actor_id if default is not None else "")
-        if actor:
+        if actor and not self._client.can_list_sessions_of(actor):
+            logger.warning(
+                "delete_thread(%r) cleared only the default namespace: the session store cannot list "
+                "sessions of an actor_id that contains both quote kinds, so other namespaces are kept",
+                thread_id,
+            )
+        elif actor:
             for session in self._client.list_sessions(actor_id=actor):
                 checkpoint_ns = session.metadata.get("checkpoint_ns", "")
                 if (
