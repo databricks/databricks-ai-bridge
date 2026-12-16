@@ -231,8 +231,8 @@ record each scorer's failures as a `<scorer>/error_count` run metric. `compare` 
 run has errors for the compared scorer, and warns when a run has no error count, as for runs from
 before this metric or from other tools.
 
-On a Databricks workspace, `compare` ends with a link to the MLflow comparison view: the candidate
-run's evaluation page compared against the baseline (`mlflow_url` in JSON). Runs in different
+On a Databricks workspace, `compare` ends with a link to the MLflow comparison view of the two runs,
+with the baseline first (`mlflow_url` in JSON). Runs in different
 experiments get a link to each run's page instead (`baseline_mlflow_url`, `candidate_mlflow_url`).
 
 #### Warm mode for faster eval commands

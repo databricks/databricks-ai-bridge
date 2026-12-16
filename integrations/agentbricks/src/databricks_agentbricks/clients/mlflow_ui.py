@@ -1,9 +1,10 @@
 """Links to MLflow pages in a Databricks workspace UI.
 
 Paths match the workspace's MLflow routes: an evaluation run's page is
-`/ml/experiments/<id>/evaluation-runs/<run>/details`, the traces table is
-`/ml/experiments/<id>/traces`, and `selectedEvaluationId` opens one trace in it. `o` selects the
-workspace on hosts that serve more than one.
+`/ml/experiments/<id>/evaluation-runs/<run>/details`, and `compare=true&compareRuns=<runs>` opens it
+in comparison mode with that run as the baseline. The traces table is `/ml/experiments/<id>/traces`,
+and `selectedEvaluationId` opens one trace in it. `o` selects the workspace on hosts that serve
+more than one.
 """
 
 from __future__ import annotations
@@ -24,12 +25,13 @@ class MlflowUi:
     org_id: str | None = None
 
     def evaluation_run(
-        self, experiment_id: str, run_id: str, *, compare_to_run_id: str | None = None
+        self, experiment_id: str, run_id: str, *, compared_with: tuple[str, ...] = ()
     ) -> str:
-        """The run's evaluation page; with `compare_to_run_id`, compared against that run."""
+        """The run's evaluation page; with `compared_with`, those runs compared against this one."""
         return self._url(
             f"{_segment(experiment_id)}/evaluation-runs/{_segment(run_id)}/details",
-            compareToRunUuid=compare_to_run_id,
+            compare="true" if compared_with else None,
+            compareRuns=",".join(compared_with) or None,
         )
 
     def traces(self, experiment_id: str, trace_id: str | None = None) -> str:

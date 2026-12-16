@@ -26,8 +26,8 @@ def test_links_open_the_run_page_the_traces_table_and_the_comparison():
     assert _UI.evaluation_run("7", "run1") == (
         f"{_HOST}/ml/experiments/7/evaluation-runs/run1/details?o=42"
     )
-    assert _UI.evaluation_run("7", "run2", compare_to_run_id="run1") == (
-        f"{_HOST}/ml/experiments/7/evaluation-runs/run2/details?o=42&compareToRunUuid=run1"
+    assert _UI.evaluation_run("7", "run1", compared_with=("run2",)) == (
+        f"{_HOST}/ml/experiments/7/evaluation-runs/run1/details?o=42&compare=true&compareRuns=run2"
     )
     assert _UI.traces("7") == f"{_HOST}/ml/experiments/7/traces?o=42"
     assert (
@@ -219,10 +219,12 @@ def _compare(monkeypatch, experiments: dict[str, str]):
     return json.loads(result.stdout)
 
 
-def test_compare_links_the_candidate_page_compared_against_the_baseline(monkeypatch):
+def test_compare_links_the_comparison_view_with_the_baseline_first(monkeypatch):
     payload = _compare(monkeypatch, {"base": "7", "cand": "7"})
 
-    assert payload["mlflow_url"] == _UI.evaluation_run("7", "cand", compare_to_run_id="base")
+    assert payload["mlflow_url"] == (
+        f"{_HOST}/ml/experiments/7/evaluation-runs/base/details?o=42&compare=true&compareRuns=cand"
+    )
 
 
 def test_compare_links_each_run_when_they_are_in_different_experiments(monkeypatch):

@@ -1246,12 +1246,8 @@ def _comparison_links(
     if ui is None:
         return {}
     if baseline[0] == candidate[0]:
-        # The candidate's page, compared against the baseline: baseline values show beside it.
-        return {
-            "mlflow_url": ui.evaluation_run(
-                candidate[0], candidate[1], compare_to_run_id=baseline[1]
-            )
-        }
+        # The comparison view lists runs from the baseline's experiment only.
+        return {"mlflow_url": ui.evaluation_run(*baseline, compared_with=(candidate[1],))}
     return {
         "baseline_mlflow_url": ui.evaluation_run(*baseline),
         "candidate_mlflow_url": ui.evaluation_run(*candidate),
