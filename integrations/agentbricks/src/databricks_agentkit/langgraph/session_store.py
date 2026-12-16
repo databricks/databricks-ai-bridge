@@ -248,6 +248,10 @@ class DatabricksSessionStoreSaver(BaseCheckpointSaver[str]):
         Each namespace is its own session, and the store can list sessions only by actor, so this
         lists the actor's sessions (``actor_id``, else the default namespace session's actor) and
         clears those that belong to the thread. A thread that was never written is left as is.
+
+        A thread with no default namespace session, such as one whose subgraph checkpoints were
+        saved before its root under ``durability="exit"``, has no actor to list by, so pass
+        ``actor_id`` to clear its other namespaces; without it they are kept.
         """
         default_id = _session_id(thread_id, "")
         default = self._sessions.get(default_id)

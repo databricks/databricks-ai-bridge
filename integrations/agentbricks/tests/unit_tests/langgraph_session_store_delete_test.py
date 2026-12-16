@@ -180,6 +180,24 @@ def test_delete_thread_of_an_actor_the_store_cannot_list_clears_the_default_and_
     assert "other namespaces are kept" in caplog.text
 
 
+def test_delete_thread_of_a_namespace_only_thread_needs_the_actor() -> None:
+    api = _SessionStoreApi()
+    writer = _saver(api)
+    child = _put(writer, "thread-1", "child:task-1")
+    sessions = dict(api.sessions)
+
+    _saver(api).delete_thread("thread-1")
+
+    assert _saved(writer, child)
+    assert api.sessions == sessions
+    assert [path for _, path, _ in api.calls if path.endswith(":clear")] == []
+
+    _saver(api).delete_thread("thread-1", "user-1")
+
+    assert not _saved(writer, child)
+    assert api.sessions == sessions
+
+
 def test_delete_of_an_unknown_thread_creates_nothing() -> None:
     api = _SessionStoreApi()
 
