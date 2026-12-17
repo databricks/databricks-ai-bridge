@@ -138,8 +138,14 @@ def test_add_without_write_mode_does_not_warn() -> None:
         store.add(actor_id="alice", path="/m/p.md", content="c")
 
 
-def _already_exists() -> AgentCliError:
-    return AgentCliError("already exists", error_code="ALREADY_EXISTS")
+def _already_exists(entry_id: Optional[str] = None) -> AgentCliError:
+    """The server's create conflict, naming the existing entry when it still finds one."""
+    named = f" (existing entry id: {entry_id})" if entry_id else ""
+    return AgentCliError(
+        f"A managed memory entry already exists for this actor and path{named}; update the "
+        "existing entry instead.",
+        error_code="ALREADY_EXISTS",
+    )
 
 
 def _store_with_conflict(*existing: dict, create_side_effect=None):
@@ -252,7 +258,8 @@ def test_put_with_a_session_updates_the_entry_a_session_less_server_returns(appe
     store, api = _store_with_conflict(
         memory_payload(
             name=f"{MEMORY_STORE_NAME}/entries/no-session", session_id=None, content="old"
-        )
+        ),
+        create_side_effect=_already_exists("no-session"),
     )
 
     store.put(actor_id="alice", path="/m/p.md", content="new", session_id="s1", append=append)
@@ -260,7 +267,19 @@ def test_put_with_a_session_updates_the_entry_a_session_less_server_returns(appe
     api.update_memory_entry.assert_called_once_with(
         STORE_ID, "no-session", content="old\nnew" if append else "new", description=None
     )
-    assert api.create_memory_entry.call_count == 2
+    assert api.create_memory_entry.call_count == 1
+
+
+def test_put_with_a_session_does_not_take_a_session_less_entry_the_conflict_does_not_name() -> None:
+    # Without an entry id in the conflict, only an entry in the requested session is updated.
+    session_less = memory_payload(name=f"{MEMORY_STORE_NAME}/entries/no-session", session_id=None)
+    store, api = _store_with_conflict(session_less)
+
+    with pytest.raises(AgentCliError, match="/m/p.md") as raised:
+        store.put(actor_id="alice", path="/m/p.md", content="new", session_id="s1")
+
+    assert raised.value.error_code == "ABORTED"
+    api.update_memory_entry.assert_not_called()
 
 
 @pytest.mark.parametrize("session_less_first", [True, False], ids=["listed-first", "listed-last"])
@@ -359,16 +378,20 @@ def test_put_retries_create_once_when_the_conflicting_entry_disappears() -> None
     api.update_memory_entry.assert_not_called()
 
 
-def test_put_with_a_session_recreates_it_when_its_entry_disappears_next_to_a_session_less_one() -> (
-    None
-):
+@pytest.mark.parametrize("conflict_id", [None, "in-s1"], ids=["unnamed", "named"])
+def test_put_with_a_session_recreates_it_when_its_entry_disappears_next_to_a_session_less_one(
+    conflict_id: Optional[str],
+) -> None:
     # A server that scopes memories to sessions holds a session-less entry and one in s1. Another
     # writer deletes the s1 entry between the conflicting create and the lookup: the write goes to
     # s1 again, not to the session-less entry.
     session_less = memory_payload(name=f"{MEMORY_STORE_NAME}/entries/no-session", session_id=None)
     store, api = _store_with_conflict(
         session_less,
-        create_side_effect=[_already_exists(), memory_payload(content="new", session_id="s1")],
+        create_side_effect=[
+            _already_exists(conflict_id),
+            memory_payload(content="new", session_id="s1"),
+        ],
     )
 
     memory = store.put(actor_id="alice", path="/m/p.md", content="new", session_id="s1")
@@ -377,6 +400,25 @@ def test_put_with_a_session_recreates_it_when_its_entry_disappears_next_to_a_ses
     assert memory.session_id == "s1"
     assert api.create_memory_entry.call_count == 2
     assert api.create_memory_entry.call_args_list[1].kwargs["session_id"] == "s1"
+    api.update_memory_entry.assert_not_called()
+
+
+def test_put_with_a_session_never_takes_a_session_less_entry_while_its_entry_is_recreated() -> None:
+    # A server that scopes memories to sessions names the s1 entry in each conflict, but another
+    # writer deletes it before each lookup and recreates it before the second create.
+    session_less = memory_payload(
+        name=f"{MEMORY_STORE_NAME}/entries/no-session", session_id=None, content="old"
+    )
+    store, api = _store_with_conflict(
+        session_less,
+        create_side_effect=[_already_exists("in-s1-a"), _already_exists("in-s1-b")],
+    )
+
+    with pytest.raises(AgentCliError, match="/m/p.md") as raised:
+        store.put(actor_id="alice", path="/m/p.md", content="new", session_id="s1")
+
+    assert raised.value.error_code == "ABORTED"
+    assert api.create_memory_entry.call_count == 2
     api.update_memory_entry.assert_not_called()
 
 
