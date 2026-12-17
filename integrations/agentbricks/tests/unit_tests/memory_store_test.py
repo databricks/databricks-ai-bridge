@@ -270,6 +270,22 @@ def test_put_with_a_session_updates_the_entry_a_session_less_server_returns(appe
     assert api.create_memory_entry.call_count == 1
 
 
+def test_put_without_a_session_updates_the_listed_entry_when_the_named_one_is_not_listed() -> None:
+    # A session-less server can still hold an older session-less entry and a newer session one at
+    # the path. Its conflict names the older entry, but it lists only the newest, without a session.
+    store, api = _store_with_conflict(
+        memory_payload(name=f"{MEMORY_STORE_NAME}/entries/newest", session_id=None, content="old"),
+        create_side_effect=_already_exists("older"),
+    )
+
+    store.put(actor_id="alice", path="/m/p.md", content="new")
+
+    api.update_memory_entry.assert_called_once_with(
+        STORE_ID, "newest", content="new", description=None
+    )
+    assert api.create_memory_entry.call_count == 1
+
+
 def test_put_with_a_session_does_not_take_a_session_less_entry_the_conflict_does_not_name() -> None:
     # Without an entry id in the conflict, only an entry in the requested session is updated.
     session_less = memory_payload(name=f"{MEMORY_STORE_NAME}/entries/no-session", session_id=None)
