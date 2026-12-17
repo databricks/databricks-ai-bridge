@@ -12,7 +12,7 @@ from typing import Any, Callable
 import requests
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.errors.platform import TooManyRequests
-from urllib3.exceptions import ConnectTimeoutError, MaxRetryError
+from urllib3.exceptions import ConnectTimeoutError, MaxRetryError, ProxyError
 
 logger = logging.getLogger(__name__)
 
@@ -44,10 +44,11 @@ def post_once(api_client: Any, path: str, *, body: dict[str, Any]) -> dict[str, 
     before 0.172). A call that committed before its response was lost would then run twice, so this
     sends the request through the transport beneath that loop. Only failures where the server did no
     work are retried, within the client's configured retry budget as the SDK would: a 429 after its
-    Retry-After delay, and a request that was never sent (connection refused, DNS, connect timeout,
-    credentials timing out). Errors still surface as the SDK's own exceptions, except that an error
-    the SDK would have retried raises the built-in ``TimeoutError`` (chaining it), as the SDK does
-    once its retries run out, so callers catching that still do.
+    Retry-After delay, and a request that was never sent (connection refused, DNS or connect
+    timeout, to the host or its proxy, credentials timing out). Errors still surface as the SDK's
+    own exceptions, except that an error the SDK would have retried raises the built-in
+    ``TimeoutError`` (chaining it), as the SDK does once its retries run out, so callers catching
+    that still do.
 
     The transport is private SDK API. An SDK version without it sends through ``ApiClient.do``
     instead, with its retries, and logs a warning once.
@@ -155,4 +156,11 @@ def _never_sent(err: BaseException) -> bool:
     # requests wraps a failed connect as MaxRetryError(reason=ConnectTimeoutError, which
     # NewConnectionError and NameResolutionError subclass); a reset after sending is a ProtocolError.
     cause = err.args[0]
-    return isinstance(cause, MaxRetryError) and isinstance(cause.reason, ConnectTimeoutError)
+    if not isinstance(cause, MaxRetryError):
+        return False
+    reason = cause.reason
+    # Through a proxy the reason is a ProxyError. urllib3 1.26 also gives one for a reset after
+    # sending, so only a failed connect inside it counts.
+    if isinstance(reason, ProxyError):
+        reason = reason.original_error
+    return isinstance(reason, ConnectTimeoutError)

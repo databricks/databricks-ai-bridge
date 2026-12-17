@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from typing import Any
@@ -48,7 +49,8 @@ class _Store(http.server.BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(length) or b"null")
-        type(self).posts.append((self.path, body))
+        # A request forwarded by a proxy names the absolute URL.
+        type(self).posts.append((urllib.parse.urlsplit(self.path).path, body))
         fault = type(self).faults.pop(0) if type(self).faults else "none"
         if fault.startswith("throttle"):
             # Rejected before any work, so nothing is committed.
@@ -333,6 +335,56 @@ def test_a_refused_connection_is_retried_and_applied_once(clock: _Clock, name: s
     assert len(clock.sleeps) == 1  # refused once, then sent
     assert len(_Store.posts) == 1
     assert _data() == _effect(name)
+
+
+def _through_proxy(monkeypatch: pytest.MonkeyPatch, port: int) -> None:
+    # The store also serves as the proxy: it answers the forwarded request itself.
+    monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{port}")
+    monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{port}")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+
+
+@pytest.mark.parametrize("name", list(_CALLS))
+def test_a_refused_connection_to_the_proxy_is_retried_and_applied_once(
+    clock: _Clock, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    workspace, reserved, port = _refusing_port(clock)
+    _through_proxy(monkeypatch, port)
+    servers: list[http.server.ThreadingHTTPServer] = []
+
+    def start_serving() -> None:
+        if not servers:
+            reserved.close()
+            servers.append(_serve(port))
+
+    clock.on_sleep = start_serving
+    try:
+        _CALLS[name](workspace)
+    finally:
+        reserved.close()
+        for httpd in servers:
+            _stop(httpd)
+
+    assert len(clock.sleeps) == 1  # refused once, then sent
+    assert len(_Store.posts) == 1
+    assert _data() == _effect(name)
+
+
+@pytest.mark.parametrize("call", [_CALLS["runtime-append"], _runtime_pop], ids=["append", "pop"])
+def test_a_reset_after_sending_through_the_proxy_is_not_resent(
+    workspace: WorkspaceClient,
+    monkeypatch: pytest.MonkeyPatch,
+    call: Callable[[WorkspaceClient], Any],
+) -> None:
+    _through_proxy(monkeypatch, int(urllib.parse.urlsplit(workspace.config.host).port or 0))
+    _Store.faults = ["reset"]
+
+    with pytest.raises(TimeoutError) as raised:
+        call(workspace)
+
+    assert isinstance(raised.value.__cause__, requests.ConnectionError)
+    assert len(_Store.posts) == 1
 
 
 @pytest.mark.parametrize("call", [_CALLS["runtime-append"], _runtime_pop], ids=["append", "pop"])
