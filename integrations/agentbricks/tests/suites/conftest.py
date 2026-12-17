@@ -99,6 +99,12 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "package index).",
     )
     group.addoption(
+        "--langchain-wheel",
+        type=pathlib.Path,
+        help="databricks-langchain wheel generated projects install (default: the release on the "
+        "package index).",
+    )
+    group.addoption(
         "--warehouse-id",
         help="SQL warehouse for UC setup (default: first running).",
     )
@@ -168,6 +174,7 @@ def _base_run_config(config: pytest.Config) -> RunConfig:
         model=option("model"),
         wheel=option("wheel"),
         bridge_wheel=option("bridge_wheel"),
+        langchain_wheel=option("langchain_wheel"),
     )
     config.stash[_RUN_KEY] = run
     return run

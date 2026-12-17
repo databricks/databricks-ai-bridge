@@ -1,6 +1,6 @@
 [project]
 name = "databricks-ai-bridge"
-version = "0.22.0"
+version = "0.23.0"
 description = "Official Python library for Databricks AI support"
 authors = [
     { name="Databricks", email="agent-feedback@databricks.com" },
@@ -22,9 +22,12 @@ dependencies = [
 file = "LICENSE.txt"
 
 [project.optional-dependencies]
-memory = [
-  "psycopg[binary,pool]>=3.2.10",
+asyncpg = [
+  "asyncpg>=0.30.0",
   "sqlalchemy[asyncio]>=2.0.0",
+]
+memory = [
+  "databricks-ai-bridge[asyncpg]",
 ]
 agent-server = [
   "databricks-ai-bridge[memory]",

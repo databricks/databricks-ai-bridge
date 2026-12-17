@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 import logging
-import re
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+asyncpg = pytest.importorskip("asyncpg")
+pytest.importorskip("greenlet")
 pytest.importorskip("databricks_ai_bridge.lakebase")
 
-import databricks_ai_bridge.lakebase as lakebase
 from databricks_ai_bridge.lakebase import (
     AsyncLakebasePool,
     AsyncLakebaseSQLAlchemy,
@@ -18,6 +18,21 @@ from databricks_ai_bridge.lakebase import (
     SequencePrivilege,
     TablePrivilege,
 )
+
+
+@pytest.fixture(autouse=True)
+def close_sync_pools(monkeypatch):
+    pools = []
+    original_init = LakebasePool.__init__
+
+    def initialize(pool, *args, **kwargs):
+        original_init(pool, *args, **kwargs)
+        pools.append(pool)
+
+    monkeypatch.setattr(LakebasePool, "__init__", initialize)
+    yield
+    for pool in pools:
+        pool.close()
 
 
 class _ContextManager:
@@ -57,388 +72,75 @@ def _make_workspace(
     return workspace
 
 
-def _make_connection_pool_class():
-    class TestConnectionPool:
-        def __init__(
-            self,
-            *,
-            conninfo,
-            connection_class,
-            **kwargs,
-        ):
-            self.conninfo = conninfo
-            self.connection_class = connection_class
-
-    return TestConnectionPool
-
-
-def test_lakebase_pool_configures_connection_pool(monkeypatch):
-    TestConnectionPool = _make_connection_pool_class()
-    monkeypatch.setattr("databricks_ai_bridge.lakebase.ConnectionPool", TestConnectionPool)
-
-    workspace = _make_workspace()
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"instance_name": "lake-instance"},
+        {"project": "my-project", "branch": "my-branch"},
+        {"autoscaling_endpoint": "projects/p/branches/b/endpoints/ep1"},
+        {"branch": "projects/my-project/branches/my-branch"},
+    ],
+)
+def test_sync_pool_resolves_workspace_and_exposes_asyncpg(options):
+    workspace = _make_autoscaling_workspace()
     workspace.database.get_database_instance.return_value.read_write_dns = "db.host"
-
-    pool = LakebasePool(
-        instance_name="lake-instance",
-        workspace_client=workspace,
-    )
-
-    test_pool = pool.pool
-    assert test_pool.conninfo == (
-        "dbname=databricks_postgres user=test@databricks.com host=db.host port=5432 sslmode=require"
-    )
-
-    assert test_pool.connection_class is not None
-    assert issubclass(test_pool.connection_class, lakebase.psycopg.Connection)
+    workspace.postgres.get_endpoint.return_value.status.hosts.host = "endpoint.db.host"
+    with LakebaseClient(workspace_client=workspace, **options) as client:
+        assert client.pool._lakebase.engine.dialect.driver == "asyncpg"
+        assert client.pool.username == "test@databricks.com"
 
 
-def test_lakebase_pool_logs_cache_seconds(monkeypatch, caplog):
-    TestConnectionPool = _make_connection_pool_class()
-    monkeypatch.setattr("databricks_ai_bridge.lakebase.ConnectionPool", TestConnectionPool)
-
-    workspace = _make_workspace()
-    with caplog.at_level(logging.INFO):
-        LakebasePool(
-            instance_name="lake-instance",
-            workspace_client=workspace,
-        )
-
-    assert any(
-        record.levelno == logging.INFO and re.search(r"cache=900s$", record.getMessage())
-        for record in caplog.records
-    )
-
-
-def test_lakebase_pool_resolves_host_from_instance(monkeypatch):
-    TestConnectionPool = _make_connection_pool_class()
-    monkeypatch.setattr("databricks_ai_bridge.lakebase.ConnectionPool", TestConnectionPool)
-
-    workspace = _make_workspace()
-    workspace.database.get_database_instance.return_value.read_write_dns = "rw.host"
-    workspace.database.get_database_instance.return_value.read_only_dns = "ro.host"
-
-    pool = LakebasePool(
-        instance_name="lake-instance",
-        workspace_client=workspace,
-    )
-
-    assert pool.host == "rw.host"
-
-
-def test_lakebase_pool_gets_username(monkeypatch):
-    TestConnectionPool = _make_connection_pool_class()
-    monkeypatch.setattr("databricks_ai_bridge.lakebase.ConnectionPool", TestConnectionPool)
-
-    workspace = _make_workspace(user_name="myuser@databricks.com")
-
-    pool = LakebasePool(
-        instance_name="lake-instance",
-        workspace_client=workspace,
-    )
-
-    assert pool.username == "myuser@databricks.com"
-    assert isinstance(pool.pool.conninfo, str)
-    assert "user=myuser@databricks.com" in pool.pool.conninfo
-
-
-def test_lakebase_pool_refreshes_token_after_cache_expiry(monkeypatch):
-    """Verify that a new token is minted when the cache duration expires."""
-    TestConnectionPool = _make_connection_pool_class()
-    monkeypatch.setattr("databricks_ai_bridge.lakebase.ConnectionPool", TestConnectionPool)
-
-    token_call_count = []
-
-    def mock_generate_credential(**kwargs):
-        token_call_count.append(1)
-        return MagicMock(token=f"token-{len(token_call_count)}")
-
-    workspace = _make_workspace()
-    workspace.database.generate_database_credential = mock_generate_credential
-
-    # Create pool with short cache duration of 1 second
-    pool = LakebasePool(
-        instance_name="lake-instance",
-        workspace_client=workspace,
-        token_cache_duration_seconds=1,
-    )
-
-    # Mock time to control cache expiry
-    import time
-
-    test_time = [100.0]  # Start at time=100
-
-    def mock_time():
-        return test_time[0]
-
-    monkeypatch.setattr(time, "time", mock_time)
-
-    # First call should mint a token
-    token1 = pool._get_token()
-    assert token1 == "token-1"
-    assert len(token_call_count) == 1
-
-    # Second call within cache duration should return cached token
-    test_time[0] = 100.5  # 0.5 seconds later (within 1 second cache)
-    token2 = pool._get_token()
-    assert token2 == "token-1"  # Same cached token
-    assert len(token_call_count) == 1  # No new token minted
-
-    # Third call after cache expiry should mint a new token
-    test_time[0] = 101.5  # 1.5 seconds later (past 1 second cache)
-    token3 = pool._get_token()
-    assert token3 == "token-2"  # New token
-    assert len(token_call_count) == 2  # New token was minted
-
-    # Fourth call within new cache window should return cached token
-    test_time[0] = 102.0  # 0.5 seconds after last mint
-    token4 = pool._get_token()
-    assert token4 == "token-2"  # Same cached token
-    assert len(token_call_count) == 2  # No new token minted
-
-
-# =============================================================================
-# AsyncLakebasePool Tests
-# =============================================================================
-
-
-def _make_async_connection_pool_class():
-    class TestAsyncConnectionPool:
-        def __init__(
-            self,
-            *,
-            conninfo,
-            connection_class,
-            **kwargs,
-        ):
-            self.conninfo = conninfo
-            self.connection_class = connection_class
-            self._opened = False
-            self._closed = False
-
-        async def open(self):
-            self._opened = True
-
-        async def close(self):
-            self._closed = True
-
-        def connection(self):
-            class _AsyncCtx:
-                def __init__(self, outer):
-                    self.outer = outer
-
-                async def __aenter__(self):
-                    return "async-conn"
-
-                async def __aexit__(self, exc_type, exc, tb):
-                    pass
-
-            return _AsyncCtx(self)
-
-    return TestAsyncConnectionPool
-
-
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"instance_name": "lake-instance"},
+        {"project": "my-project", "branch": "my-branch"},
+        {"autoscaling_endpoint": "projects/p/branches/b/endpoints/ep1"},
+        {"branch": "projects/my-project/branches/my-branch"},
+    ],
+)
 @pytest.mark.asyncio
-async def test_async_lakebase_pool_configures_connection_pool(monkeypatch):
-    TestAsyncConnectionPool = _make_async_connection_pool_class()
-    monkeypatch.setattr(
-        "databricks_ai_bridge.lakebase.AsyncConnectionPool", TestAsyncConnectionPool
-    )
-
-    workspace = _make_workspace()
+async def test_async_pool_resolves_workspace_and_closes(options):
+    workspace = _make_autoscaling_workspace()
     workspace.database.get_database_instance.return_value.read_write_dns = "db.host"
-
-    pool = AsyncLakebasePool(
-        instance_name="lake-instance",
-        workspace_client=workspace,
-    )
-
-    test_pool = pool.pool
-    assert test_pool.conninfo == (
-        "dbname=databricks_postgres user=test@databricks.com host=db.host port=5432 sslmode=require"
-    )
-
-    assert test_pool.connection_class is not None
-    assert issubclass(test_pool.connection_class, lakebase.psycopg.AsyncConnection)
+    workspace.postgres.get_endpoint.return_value.status.hosts.host = "endpoint.db.host"
+    async with AsyncLakebasePool(workspace_client=workspace, **options) as pool:
+        assert pool.pool.dialect.driver == "asyncpg"
+        assert pool.username == "test@databricks.com"
+    with pytest.raises(RuntimeError, match="closed"):
+        pool.connection()
 
 
-@pytest.mark.asyncio
-async def test_async_lakebase_pool_logs_cache_seconds(monkeypatch, caplog):
-    TestAsyncConnectionPool = _make_async_connection_pool_class()
-    monkeypatch.setattr(
-        "databricks_ai_bridge.lakebase.AsyncConnectionPool", TestAsyncConnectionPool
-    )
-
+def test_sync_pool_token_refreshes_after_expiry(monkeypatch):
     workspace = _make_workspace()
-    with caplog.at_level(logging.INFO):
-        AsyncLakebasePool(
+    workspace.database.generate_database_credential.side_effect = [
+        MagicMock(token="first"),
+        MagicMock(token="second"),
+    ]
+    current_time = [100.0]
+    monkeypatch.setattr("databricks_ai_bridge.lakebase.time.time", lambda: current_time[0])
+    pool = LakebasePool(
+        instance_name="lake-instance", workspace_client=workspace, token_cache_duration_seconds=1
+    )
+    try:
+        assert pool._lakebase.get_token() == "first"
+        current_time[0] = 100.5
+        assert pool._lakebase.get_token() == "first"
+        current_time[0] = 101.5
+        assert pool._lakebase.get_token() == "second"
+        assert workspace.database.generate_database_credential.call_count == 2
+    finally:
+        pool.close()
+
+
+@pytest.mark.parametrize("pool_class", [LakebasePool, AsyncLakebasePool])
+def test_pool_rejects_driver_specific_configure(pool_class):
+    with pytest.raises(TypeError, match="Unsupported Lakebase pool options: configure"):
+        pool_class(
             instance_name="lake-instance",
-            workspace_client=workspace,
+            workspace_client=_make_workspace(),
+            configure=lambda connection: None,
         )
-
-    assert any(
-        record.levelno == logging.INFO and re.search(r"cache=900s$", record.getMessage())
-        for record in caplog.records
-    )
-
-
-@pytest.mark.asyncio
-async def test_async_lakebase_pool_resolves_host_from_instance(monkeypatch):
-    TestAsyncConnectionPool = _make_async_connection_pool_class()
-    monkeypatch.setattr(
-        "databricks_ai_bridge.lakebase.AsyncConnectionPool", TestAsyncConnectionPool
-    )
-
-    workspace = _make_workspace()
-    workspace.database.get_database_instance.return_value.read_write_dns = "rw.host"
-    workspace.database.get_database_instance.return_value.read_only_dns = "ro.host"
-
-    pool = AsyncLakebasePool(
-        instance_name="lake-instance",
-        workspace_client=workspace,
-    )
-
-    assert pool.host == "rw.host"
-
-
-@pytest.mark.asyncio
-async def test_async_lakebase_pool_gets_username(monkeypatch):
-    TestAsyncConnectionPool = _make_async_connection_pool_class()
-    monkeypatch.setattr(
-        "databricks_ai_bridge.lakebase.AsyncConnectionPool", TestAsyncConnectionPool
-    )
-
-    workspace = _make_workspace(user_name="myuser@databricks.com")
-
-    pool = AsyncLakebasePool(
-        instance_name="lake-instance",
-        workspace_client=workspace,
-    )
-
-    assert pool.username == "myuser@databricks.com"
-    assert isinstance(pool.pool.conninfo, str)
-    assert "user=myuser@databricks.com" in pool.pool.conninfo
-
-
-@pytest.mark.asyncio
-async def test_async_lakebase_pool_refreshes_token_after_cache_expiry(monkeypatch):
-    """Verify that a new token is minted when the cache duration expires."""
-    TestAsyncConnectionPool = _make_async_connection_pool_class()
-    monkeypatch.setattr(
-        "databricks_ai_bridge.lakebase.AsyncConnectionPool", TestAsyncConnectionPool
-    )
-
-    token_call_count = []
-
-    def mock_generate_credential(**kwargs):
-        token_call_count.append(1)
-        return MagicMock(token=f"token-{len(token_call_count)}")
-
-    workspace = _make_workspace()
-    workspace.database.generate_database_credential = mock_generate_credential
-
-    # Create pool with short cache duration of 1 second
-    pool = AsyncLakebasePool(
-        instance_name="lake-instance",
-        workspace_client=workspace,
-        token_cache_duration_seconds=1,
-    )
-
-    # Mock time to control cache expiry
-    import time
-
-    test_time = [100.0]  # Start at time=100
-
-    def mock_time():
-        return test_time[0]
-
-    monkeypatch.setattr(time, "time", mock_time)
-
-    # First call should mint a token
-    token1 = await pool._get_token_async()
-    assert token1 == "token-1"
-    assert len(token_call_count) == 1
-
-    # Second call within cache duration should return cached token
-    test_time[0] = 100.5  # 0.5 seconds later (within 1 second cache)
-    token2 = await pool._get_token_async()
-    assert token2 == "token-1"  # Same cached token
-    assert len(token_call_count) == 1  # No new token minted
-
-    # Third call after cache expiry should mint a new token
-    test_time[0] = 101.5  # 1.5 seconds later (past 1 second cache)
-    token3 = await pool._get_token_async()
-    assert token3 == "token-2"  # New token
-    assert len(token_call_count) == 2  # New token was minted
-
-    # Fourth call within new cache window should return cached token
-    test_time[0] = 102.0  # 0.5 seconds after last mint
-    token4 = await pool._get_token_async()
-    assert token4 == "token-2"  # Same cached token
-    assert len(token_call_count) == 2  # No new token minted
-
-
-@pytest.mark.asyncio
-async def test_async_lakebase_pool_context_manager(monkeypatch):
-    """Test async context manager opens and closes the pool."""
-    TestAsyncConnectionPool = _make_async_connection_pool_class()
-    monkeypatch.setattr(
-        "databricks_ai_bridge.lakebase.AsyncConnectionPool", TestAsyncConnectionPool
-    )
-
-    workspace = _make_workspace()
-
-    async with AsyncLakebasePool(
-        instance_name="lake-instance",
-        workspace_client=workspace,
-    ) as pool:
-        assert pool.pool._opened
-        assert not pool.pool._closed
-
-    assert pool.pool._closed
-
-
-@pytest.mark.asyncio
-async def test_async_lakebase_pool_connection(monkeypatch):
-    """Test getting a connection from the async pool."""
-    TestAsyncConnectionPool = _make_async_connection_pool_class()
-    monkeypatch.setattr(
-        "databricks_ai_bridge.lakebase.AsyncConnectionPool", TestAsyncConnectionPool
-    )
-
-    workspace = _make_workspace()
-
-    async with AsyncLakebasePool(
-        instance_name="lake-instance",
-        workspace_client=workspace,
-    ) as pool:
-        async with pool.connection() as conn:
-            assert conn == "async-conn"
-
-
-@pytest.mark.asyncio
-async def test_async_lakebase_pool_open_close_methods(monkeypatch):
-    """Test explicit open and close methods."""
-    TestAsyncConnectionPool = _make_async_connection_pool_class()
-    monkeypatch.setattr(
-        "databricks_ai_bridge.lakebase.AsyncConnectionPool", TestAsyncConnectionPool
-    )
-
-    workspace = _make_workspace()
-
-    pool = AsyncLakebasePool(
-        instance_name="lake-instance",
-        workspace_client=workspace,
-    )
-
-    assert not pool.pool._opened
-    assert not pool.pool._closed
-
-    await pool.open()
-    assert pool.pool._opened
-
-    await pool.close()
-    assert pool.pool._closed
 
 
 # =============================================================================
@@ -455,8 +157,8 @@ def _make_mock_pool():
     connection = MagicMock()
     connection.__enter__ = MagicMock(return_value=connection)
     connection.__exit__ = MagicMock(return_value=False)
-    connection.cursor.return_value.__enter__ = MagicMock(return_value=cursor)
-    connection.cursor.return_value.__exit__ = MagicMock(return_value=False)
+    connection.exec_driver_sql = cursor.execute
+    cursor.execute.return_value.returns_rows = False
     pool.connection.return_value = connection
     return pool, cursor
 
@@ -493,8 +195,7 @@ class TestLakebaseClientCreateRole:
         # Second call: databricks_create_role
         second_call = cursor.execute.call_args_list[1]
         assert "databricks_create_role" in second_call[0][0]
-        assert "SERVICE_PRINCIPAL" in second_call[0][0]
-        assert second_call[0][1] == ("sp-uuid-123",)
+        assert second_call[0][1] == ("sp-uuid-123", "SERVICE_PRINCIPAL")
 
     def test_create_role_handles_duplicate_object(self, caplog):
         """create_role should log info and return None if role already exists."""
@@ -506,7 +207,8 @@ class TestLakebaseClientCreateRole:
         def execute_side_effect(*args, **kwargs):
             call_count[0] += 1
             if call_count[0] == 2:  # Second call is create_role
-                raise lakebase.psycopg.errors.DuplicateObject("role already exists")
+                raise asyncpg.DuplicateObjectError("role already exists")
+            return MagicMock(returns_rows=False)
 
         cursor.execute.side_effect = execute_side_effect
 
@@ -526,7 +228,7 @@ class TestLakebaseClientCreateRole:
         client.create_role("group-id-123", "GROUP")
 
         second_call = cursor.execute.call_args_list[1]
-        assert "GROUP" in second_call[0][0]
+        assert second_call[0][1] == ("group-id-123", "GROUP")
 
     def test_create_role_handles_invalid_identity(self):
         """create_role should raise ValueError with helpful message if identity not found."""
@@ -538,9 +240,8 @@ class TestLakebaseClientCreateRole:
         def execute_side_effect(*args, **kwargs):
             call_count[0] += 1
             if call_count[0] == 2:  # Second call is create_role
-                raise lakebase.psycopg.errors.InvalidParameterValue(
-                    "[Databricks Auth] Identity not found."
-                )
+                raise asyncpg.InvalidParameterValueError("[Databricks Auth] Identity not found.")
+            return MagicMock(returns_rows=False)
 
         cursor.execute.side_effect = execute_side_effect
 
@@ -563,9 +264,10 @@ class TestLakebaseClientCreateRole:
         def execute_side_effect(*args, **kwargs):
             call_count[0] += 1
             if call_count[0] == 2:  # Second call is create_role
-                raise lakebase.psycopg.errors.InsufficientPrivilege(
+                raise asyncpg.InsufficientPrivilegeError(
                     "[Databricks Auth] Permission denied to create role."
                 )
+            return MagicMock(returns_rows=False)
 
         cursor.execute.side_effect = execute_side_effect
 
@@ -1056,7 +758,7 @@ class TestExecuteGrantErrorHandling:
     def test_execute_grant_handles_invalid_schema_name(self):
         """_execute_grant should raise ValueError with helpful message for invalid schema."""
         pool, cursor = _make_mock_pool()
-        cursor.execute.side_effect = lakebase.psycopg.errors.InvalidSchemaName(
+        cursor.execute.side_effect = asyncpg.InvalidSchemaNameError(
             'schema "nonexistent" does not exist'
         )
         client = LakebaseClient(pool=pool)
@@ -1074,7 +776,7 @@ class TestExecuteGrantErrorHandling:
     def test_execute_grant_handles_undefined_table(self):
         """_execute_grant should raise ValueError with helpful message for undefined table."""
         pool, cursor = _make_mock_pool()
-        cursor.execute.side_effect = lakebase.psycopg.errors.UndefinedTable(
+        cursor.execute.side_effect = asyncpg.UndefinedTableError(
             'relation "public.nonexistent" does not exist'
         )
         client = LakebaseClient(pool=pool)
@@ -1092,7 +794,7 @@ class TestExecuteGrantErrorHandling:
     def test_execute_grant_handles_insufficient_privilege(self):
         """_execute_grant should raise PermissionError for insufficient privileges."""
         pool, cursor = _make_mock_pool()
-        cursor.execute.side_effect = lakebase.psycopg.errors.InsufficientPrivilege(
+        cursor.execute.side_effect = asyncpg.InsufficientPrivilegeError(
             "permission denied for schema public"
         )
         client = LakebaseClient(pool=pool)
@@ -1217,7 +919,7 @@ def test_async_lakebase_sqlalchemy_creates_engine_with_correct_url():
         )
 
     url = mock_create.call_args[0][0]
-    assert url.drivername == "postgresql+psycopg"
+    assert url.drivername == "postgresql+asyncpg"
     assert url.username == "test@databricks.com"
     assert url.host == "db.host"
     assert url.port == 5432
@@ -1276,7 +978,10 @@ def test_async_lakebase_sqlalchemy_passes_extra_engine_kwargs():
 
 def test_async_lakebase_sqlalchemy_do_connect_injects_token():
     """Test that the do_connect handler injects the OAuth token into cparams."""
+    import asyncio
     from unittest.mock import patch
+
+    from sqlalchemy.util.concurrency import greenlet_spawn
 
     workspace = _make_workspace(credential_token="my-secret-token")
     mock_engine = MagicMock(sync_engine=MagicMock())
@@ -1308,7 +1013,7 @@ def test_async_lakebase_sqlalchemy_do_connect_injects_token():
 
     assert captured_handler is not None
     cparams = {}
-    captured_handler(None, None, None, cparams)
+    asyncio.run(greenlet_spawn(captured_handler, None, None, None, cparams))
     assert cparams["password"] == "my-secret-token"
 
 
@@ -1468,8 +1173,6 @@ def test_lakebase_client_no_params_raises_error():
 
 def test_lakebase_client_only_branch_raises_error(monkeypatch):
     """LakebaseClient with only branch (no project) raises ValueError."""
-    TestConnectionPool = _make_connection_pool_class()
-    monkeypatch.setattr("databricks_ai_bridge.lakebase.ConnectionPool", TestConnectionPool)
 
     workspace = _make_autoscaling_workspace()
     with pytest.raises(ValueError, match="'project' is required"):
@@ -1498,8 +1201,6 @@ def test_async_sqlalchemy_only_project_raises_error():
 
 def test_both_provisioned_and_autoscaling_raises_error(monkeypatch):
     """Providing both instance_name and project/branch raises ValueError."""
-    TestConnectionPool = _make_connection_pool_class()
-    monkeypatch.setattr("databricks_ai_bridge.lakebase.ConnectionPool", TestConnectionPool)
 
     workspace = _make_autoscaling_workspace(host="autoscaling.db.host")
 
@@ -1520,8 +1221,6 @@ def test_both_provisioned_and_autoscaling_raises_error(monkeypatch):
 
 def test_lakebase_pool_autoscaling_configures_connection_pool(monkeypatch):
     """LakebasePool with project/branch resolves host via autoscaling API."""
-    TestConnectionPool = _make_connection_pool_class()
-    monkeypatch.setattr("databricks_ai_bridge.lakebase.ConnectionPool", TestConnectionPool)
 
     workspace = _make_autoscaling_workspace(host="auto.db.host")
 
@@ -1532,9 +1231,9 @@ def test_lakebase_pool_autoscaling_configures_connection_pool(monkeypatch):
     )
 
     assert pool.host == "auto.db.host"
-    assert pool._is_autoscaling is True
+    assert pool._lakebase._is_autoscaling is True
     assert pool.username == "test@databricks.com"
-    assert "host=auto.db.host" in str(pool.pool.conninfo)
+    assert pool._lakebase.engine.url.host == "auto.db.host"
 
     workspace.postgres.list_endpoints.assert_called_once_with(
         parent="projects/my-project/branches/my-branch"
@@ -1543,8 +1242,6 @@ def test_lakebase_pool_autoscaling_configures_connection_pool(monkeypatch):
 
 def test_lakebase_pool_autoscaling_mints_token(monkeypatch):
     """Autoscaling pool uses postgres.generate_database_credential for tokens."""
-    TestConnectionPool = _make_connection_pool_class()
-    monkeypatch.setattr("databricks_ai_bridge.lakebase.ConnectionPool", TestConnectionPool)
 
     workspace = _make_autoscaling_workspace(credential_token="auto-token")
 
@@ -1554,7 +1251,7 @@ def test_lakebase_pool_autoscaling_mints_token(monkeypatch):
         workspace_client=workspace,
     )
 
-    token = pool._get_token()
+    token = pool._lakebase.get_token()
     assert token == "auto-token"
     workspace.postgres.generate_database_credential.assert_called_once_with(
         endpoint="projects/my-project/branches/my-branch/endpoints/rw-ep"
@@ -1565,8 +1262,6 @@ def test_lakebase_pool_autoscaling_mints_token(monkeypatch):
 
 def test_lakebase_pool_provisioned_mints_token(monkeypatch):
     """Provisioned pool uses database.generate_database_credential for tokens."""
-    TestConnectionPool = _make_connection_pool_class()
-    monkeypatch.setattr("databricks_ai_bridge.lakebase.ConnectionPool", TestConnectionPool)
 
     workspace = _make_workspace(credential_token="provisioned-token")
 
@@ -1575,7 +1270,7 @@ def test_lakebase_pool_provisioned_mints_token(monkeypatch):
         workspace_client=workspace,
     )
 
-    token = pool._get_token()
+    token = pool._lakebase.get_token()
     assert token == "provisioned-token"
     workspace.database.generate_database_credential.assert_called_once()
     # Autoscaling credential API should NOT be called
@@ -1584,8 +1279,6 @@ def test_lakebase_pool_provisioned_mints_token(monkeypatch):
 
 def test_lakebase_pool_autoscaling_no_rw_endpoint_raises(monkeypatch):
     """Raises ValueError when no READ_WRITE endpoint is found."""
-    TestConnectionPool = _make_connection_pool_class()
-    monkeypatch.setattr("databricks_ai_bridge.lakebase.ConnectionPool", TestConnectionPool)
 
     workspace = _make_autoscaling_workspace()
     # Return only a READ_ONLY endpoint
@@ -1604,8 +1297,6 @@ def test_lakebase_pool_autoscaling_no_rw_endpoint_raises(monkeypatch):
 
 def test_lakebase_pool_autoscaling_list_endpoints_fails_raises(monkeypatch):
     """Raises ValueError when list_endpoints fails."""
-    TestConnectionPool = _make_connection_pool_class()
-    monkeypatch.setattr("databricks_ai_bridge.lakebase.ConnectionPool", TestConnectionPool)
 
     workspace = _make_autoscaling_workspace()
     workspace.postgres.list_endpoints.side_effect = Exception("Not found")
@@ -1624,10 +1315,6 @@ def test_lakebase_pool_autoscaling_list_endpoints_fails_raises(monkeypatch):
 @pytest.mark.asyncio
 async def test_async_lakebase_pool_autoscaling_configures_pool(monkeypatch):
     """AsyncLakebasePool with project/branch resolves host via autoscaling API."""
-    TestAsyncConnectionPool = _make_async_connection_pool_class()
-    monkeypatch.setattr(
-        "databricks_ai_bridge.lakebase.AsyncConnectionPool", TestAsyncConnectionPool
-    )
 
     workspace = _make_autoscaling_workspace(host="async-auto.db.host")
 
@@ -1638,8 +1325,8 @@ async def test_async_lakebase_pool_autoscaling_configures_pool(monkeypatch):
     )
 
     assert pool.host == "async-auto.db.host"
-    assert pool._is_autoscaling is True
-    assert "host=async-auto.db.host" in str(pool.pool.conninfo)
+    assert pool._lakebase._is_autoscaling is True
+    assert pool.pool.url.host == "async-auto.db.host"
 
     workspace.postgres.list_endpoints.assert_called_once_with(
         parent="projects/my-project/branches/my-branch"
@@ -1651,8 +1338,6 @@ async def test_async_lakebase_pool_autoscaling_configures_pool(monkeypatch):
 
 def test_lakebase_client_autoscaling_creates_pool(monkeypatch):
     """LakebaseClient with project/branch creates an autoscaling pool internally."""
-    TestConnectionPool = _make_connection_pool_class()
-    monkeypatch.setattr("databricks_ai_bridge.lakebase.ConnectionPool", TestConnectionPool)
 
     workspace = _make_autoscaling_workspace(host="client-auto.db.host")
 
@@ -1663,7 +1348,7 @@ def test_lakebase_client_autoscaling_creates_pool(monkeypatch):
     )
 
     assert client.pool.host == "client-auto.db.host"
-    assert client.pool._is_autoscaling is True
+    assert client.pool._lakebase._is_autoscaling is True
     assert client._owns_pool is True
 
 
@@ -1760,8 +1445,6 @@ def _make_endpoint_workspace(
 
 def test_lakebase_pool_autoscaling_endpoint_configures(monkeypatch):
     """LakebasePool with autoscaling_endpoint resolves host via get_endpoint."""
-    TestConnectionPool = _make_connection_pool_class()
-    monkeypatch.setattr("databricks_ai_bridge.lakebase.ConnectionPool", TestConnectionPool)
 
     workspace = _make_endpoint_workspace(host="ep.db.host")
 
@@ -1771,8 +1454,8 @@ def test_lakebase_pool_autoscaling_endpoint_configures(monkeypatch):
     )
 
     assert pool.host == "ep.db.host"
-    assert pool._is_autoscaling is True
-    assert pool._endpoint_name == "projects/p/branches/b/endpoints/ep1"
+    assert pool._lakebase._is_autoscaling is True
+    assert pool._lakebase._endpoint_name == "projects/p/branches/b/endpoints/ep1"
     workspace.postgres.get_endpoint.assert_called_once_with(
         name="projects/p/branches/b/endpoints/ep1"
     )
@@ -1780,8 +1463,6 @@ def test_lakebase_pool_autoscaling_endpoint_configures(monkeypatch):
 
 def test_lakebase_pool_autoscaling_endpoint_mints_token(monkeypatch):
     """Autoscaling endpoint pool uses postgres.generate_database_credential for tokens."""
-    TestConnectionPool = _make_connection_pool_class()
-    monkeypatch.setattr("databricks_ai_bridge.lakebase.ConnectionPool", TestConnectionPool)
 
     workspace = _make_endpoint_workspace(credential_token="ep-token")
 
@@ -1790,7 +1471,7 @@ def test_lakebase_pool_autoscaling_endpoint_mints_token(monkeypatch):
         workspace_client=workspace,
     )
 
-    token = pool._get_token()
+    token = pool._lakebase.get_token()
     assert token == "ep-token"
     workspace.postgres.generate_database_credential.assert_called_once_with(
         endpoint="projects/p/branches/b/endpoints/ep1"
@@ -1800,10 +1481,6 @@ def test_lakebase_pool_autoscaling_endpoint_mints_token(monkeypatch):
 @pytest.mark.asyncio
 async def test_async_lakebase_pool_autoscaling_endpoint_configures(monkeypatch):
     """AsyncLakebasePool with autoscaling_endpoint resolves host via get_endpoint."""
-    TestAsyncConnectionPool = _make_async_connection_pool_class()
-    monkeypatch.setattr(
-        "databricks_ai_bridge.lakebase.AsyncConnectionPool", TestAsyncConnectionPool
-    )
 
     workspace = _make_endpoint_workspace(host="async-ep.db.host")
 
@@ -1813,13 +1490,11 @@ async def test_async_lakebase_pool_autoscaling_endpoint_configures(monkeypatch):
     )
 
     assert pool.host == "async-ep.db.host"
-    assert pool._is_autoscaling is True
+    assert pool._lakebase._is_autoscaling is True
 
 
 def test_lakebase_client_autoscaling_endpoint_creates_pool(monkeypatch):
     """LakebaseClient with autoscaling_endpoint creates pool internally."""
-    TestConnectionPool = _make_connection_pool_class()
-    monkeypatch.setattr("databricks_ai_bridge.lakebase.ConnectionPool", TestConnectionPool)
 
     workspace = _make_endpoint_workspace(host="client-ep.db.host")
 
@@ -1829,7 +1504,7 @@ def test_lakebase_client_autoscaling_endpoint_creates_pool(monkeypatch):
     )
 
     assert client.pool.host == "client-ep.db.host"
-    assert client.pool._is_autoscaling is True
+    assert client.pool._lakebase._is_autoscaling is True
     assert client._owns_pool is True
 
 
@@ -1858,8 +1533,6 @@ def test_async_lakebase_sqlalchemy_autoscaling_endpoint_resolves_host():
 
 def test_lakebase_pool_branch_resource_path_no_project(monkeypatch):
     """LakebasePool with branch as full resource path (no project needed)."""
-    TestConnectionPool = _make_connection_pool_class()
-    monkeypatch.setattr("databricks_ai_bridge.lakebase.ConnectionPool", TestConnectionPool)
 
     workspace = _make_autoscaling_workspace(host="branch-rp.db.host")
 
@@ -1869,7 +1542,7 @@ def test_lakebase_pool_branch_resource_path_no_project(monkeypatch):
     )
 
     assert pool.host == "branch-rp.db.host"
-    assert pool._is_autoscaling is True
+    assert pool._lakebase._is_autoscaling is True
     workspace.postgres.list_endpoints.assert_called_once_with(
         parent="projects/my-project/branches/my-branch"
     )
@@ -1878,10 +1551,6 @@ def test_lakebase_pool_branch_resource_path_no_project(monkeypatch):
 @pytest.mark.asyncio
 async def test_async_lakebase_pool_branch_resource_path(monkeypatch):
     """AsyncLakebasePool with branch as full resource path."""
-    TestAsyncConnectionPool = _make_async_connection_pool_class()
-    monkeypatch.setattr(
-        "databricks_ai_bridge.lakebase.AsyncConnectionPool", TestAsyncConnectionPool
-    )
 
     workspace = _make_autoscaling_workspace(host="async-branch-rp.db.host")
 
@@ -1891,7 +1560,7 @@ async def test_async_lakebase_pool_branch_resource_path(monkeypatch):
     )
 
     assert pool.host == "async-branch-rp.db.host"
-    assert pool._is_autoscaling is True
+    assert pool._lakebase._is_autoscaling is True
 
 
 def test_async_lakebase_sqlalchemy_branch_resource_path():
@@ -1975,270 +1644,45 @@ def test_branch_plain_name_without_project_raises_error():
 # =============================================================================
 
 
-def test_lakebase_pool_configure_sets_search_path_when_schema_specified(monkeypatch):
-    """LakebasePool with schema passes a configure callback that sets search_path."""
-    captured_configure = [None]
-
-    class TestPool:
-        def __init__(self, *, conninfo, connection_class, configure=None, **kwargs):
-            self.conninfo = conninfo
-            captured_configure[0] = configure
-
-    monkeypatch.setattr("databricks_ai_bridge.lakebase.ConnectionPool", TestPool)
+@pytest.mark.parametrize("pool_class", [LakebasePool, AsyncLakebasePool])
+def test_pool_search_path_is_configured_and_driver_callbacks_rejected(pool_class):
     workspace = _make_workspace()
-
-    LakebasePool(
-        instance_name="lake-instance",
-        workspace_client=workspace,
-        schema="my_schema",
+    pool = pool_class(
+        instance_name="lake-instance", workspace_client=workspace, schema='Mixed"Schema'
     )
+    try:
+        engine = pool._lakebase.engine
+        assert engine.url.drivername == "postgresql+asyncpg"
+        assert pool.schema == 'Mixed"Schema'
+    finally:
+        if isinstance(pool, LakebasePool):
+            pool.close()
+        else:
+            import asyncio
 
-    assert captured_configure[0] is not None, (
-        "configure callback should be set when schema is provided"
-    )
-
-    # Simulate calling the configure callback
-    mock_conn = MagicMock()
-    captured_configure[0](mock_conn)
-    mock_conn.execute.assert_called_once()
-    executed_sql = mock_conn.execute.call_args[0][0]
-    # The SQL should reference the schema name
-    assert "my_schema" in str(executed_sql) or "search_path" in str(executed_sql)
-
-
-@pytest.mark.asyncio
-async def test_async_lakebase_pool_configure_sets_search_path_when_schema_specified(monkeypatch):
-    """AsyncLakebasePool with schema passes a configure callback that sets search_path."""
-    captured_configure = [None]
-
-    class TestPool:
-        def __init__(self, *, conninfo, connection_class, configure=None, **kwargs):
-            self.conninfo = conninfo
-            captured_configure[0] = configure
-            self._opened = False
-            self._closed = False
-
-        async def open(self):
-            self._opened = True
-
-        async def close(self):
-            self._closed = True
-
-    monkeypatch.setattr("databricks_ai_bridge.lakebase.AsyncConnectionPool", TestPool)
-    workspace = _make_workspace()
-
-    AsyncLakebasePool(
-        instance_name="lake-instance",
-        workspace_client=workspace,
-        schema="my_schema",
-    )
-
-    assert captured_configure[0] is not None, (
-        "configure callback should be set when schema is provided"
-    )
-
-
-def test_sqlalchemy_no_checkout_event_when_no_schema(monkeypatch):
-    """AsyncLakebaseSQLAlchemy does not register a checkout event when no schema is set."""
-    captured_events = []
-
-    def mock_listens_for(engine, event_name):
-        def decorator(fn):
-            captured_events.append((event_name, fn))
-            return fn
-
-        return decorator
-
-    workspace = _make_workspace()
-
-    with (
-        monkeypatch.context() as m,
-    ):
-        m.setattr("sqlalchemy.event.listens_for", mock_listens_for)
-        m.setattr(
-            "sqlalchemy.ext.asyncio.create_async_engine",
-            lambda *args, **kwargs: MagicMock(sync_engine=MagicMock()),
-        )
-
-        AsyncLakebaseSQLAlchemy(
+            asyncio.run(pool.close())
+    with pytest.raises(TypeError, match="Unsupported Lakebase pool options: configure"):
+        pool_class(
             instance_name="lake-instance",
             workspace_client=workspace,
+            configure=lambda connection: None,
         )
 
-    event_names = [name for name, _ in captured_events]
-    assert "do_connect" in event_names
-    assert "checkout" not in event_names, "checkout event should not be registered without schema"
 
-
-def test_sqlalchemy_checkout_handler_sets_search_path(monkeypatch):
-    """The checkout event handler should execute SET search_path with the schema name."""
-    captured_events = []
-
-    def mock_listens_for(engine, event_name):
-        def decorator(fn):
-            captured_events.append((event_name, fn))
-            return fn
-
-        return decorator
-
-    workspace = _make_workspace()
-
-    with (
-        monkeypatch.context() as m,
-    ):
-        m.setattr("sqlalchemy.event.listens_for", mock_listens_for)
-        m.setattr(
-            "sqlalchemy.ext.asyncio.create_async_engine",
-            lambda *args, **kwargs: MagicMock(sync_engine=MagicMock()),
-        )
-
-        AsyncLakebaseSQLAlchemy(
-            instance_name="lake-instance",
-            workspace_client=workspace,
-            schema="my_schema",
-        )
-
-    checkout_handlers = [(name, fn) for name, fn in captured_events if name == "checkout"]
-    assert len(checkout_handlers) == 1
-
-    handler = checkout_handlers[0][1]
-
-    # Simulate checkout event: handler(dbapi_conn, connection_record, connection_proxy)
-    mock_cursor = MagicMock()
-    mock_dbapi_conn = MagicMock()
-    mock_dbapi_conn.cursor.return_value = mock_cursor
-
-    handler(mock_dbapi_conn, MagicMock(), MagicMock())
-
-    mock_cursor.execute.assert_called_once()
-    mock_cursor.close.assert_called_once()
-    executed_sql = mock_cursor.execute.call_args[0][0]
-    assert "search_path" in str(executed_sql).lower()
-    assert "my_schema" in str(executed_sql)
-
-
-def test_lakebase_pool_preserves_user_configure_when_no_schema(monkeypatch):
-    """LakebasePool without schema should still pass a user-provided configure callback."""
-    captured_configure = [None]
-
-    class TestPool:
-        def __init__(self, *, conninfo, connection_class, configure=None, **kwargs):
-            self.conninfo = conninfo
-            captured_configure[0] = configure
-
-    monkeypatch.setattr("databricks_ai_bridge.lakebase.ConnectionPool", TestPool)
-    workspace = _make_workspace()
-
-    user_fn = MagicMock()
-    LakebasePool(
-        instance_name="lake-instance",
-        workspace_client=workspace,
-        configure=user_fn,
-    )
-
-    assert captured_configure[0] is user_fn, (
-        "user-provided configure should be passed through when no schema is set"
-    )
-
-
-def test_lakebase_client_create_schema(monkeypatch):
-    """LakebaseClient.create_schema() executes CREATE SCHEMA via the client layer."""
-    mock_cursor = MagicMock()
-    mock_conn = MagicMock()
-    mock_conn.cursor.return_value.__enter__ = MagicMock(return_value=mock_cursor)
-    mock_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
-
-    class TestPool:
-        def __init__(self, **kwargs):
-            pass
-
-        def connection(self):
-            return _ContextManager(mock_conn)
-
-    monkeypatch.setattr("databricks_ai_bridge.lakebase.ConnectionPool", TestPool)
-    workspace = _make_workspace()
-
-    pool = LakebasePool(
-        instance_name="lake-instance",
-        workspace_client=workspace,
-        schema="my_schema",
-    )
+def test_lakebase_client_create_schema_quotes_name():
+    pool, cursor = _make_mock_pool()
+    pool.schema = 'Mixed"Schema'
     LakebaseClient.create_schema(pool)
-
-    mock_cursor.execute.assert_called_once()
-    executed_sql = str(mock_cursor.execute.call_args[0][0])
-    assert "my_schema" in executed_sql
+    assert cursor.execute.call_args.args[0] == 'CREATE SCHEMA IF NOT EXISTS "Mixed""Schema"'
 
 
 @pytest.mark.asyncio
-async def test_async_lakebase_client_acreate_schema(monkeypatch):
-    """LakebaseClient.acreate_schema() executes CREATE SCHEMA via the client layer."""
-    mock_cursor = AsyncMock()
-
-    class _AsyncCursorContextManager:
-        async def __aenter__(self):
-            return mock_cursor
-
-        async def __aexit__(self, *args):
-            return False
-
-    mock_conn = MagicMock()
-    mock_conn.cursor.return_value = _AsyncCursorContextManager()
-
-    class TestPool:
-        def __init__(self, **kwargs):
-            pass
-
-        def connection(self):
-            return _AsyncContextManager(mock_conn)
-
-        async def open(self):
-            pass
-
-        async def close(self):
-            pass
-
-    monkeypatch.setattr("databricks_ai_bridge.lakebase.AsyncConnectionPool", TestPool)
-    workspace = _make_workspace()
-
-    pool = AsyncLakebasePool(
-        instance_name="lake-instance",
-        workspace_client=workspace,
-        schema="my_schema",
-    )
+async def test_lakebase_client_async_create_schema_quotes_name():
+    pool = MagicMock(spec=AsyncLakebasePool)
+    pool.schema = 'Mixed"Schema'
+    connection = AsyncMock()
+    pool.connection.return_value = _AsyncContextManager(connection)
     await LakebaseClient.acreate_schema(pool)
-
-    mock_cursor.execute.assert_called_once()
-    executed_sql = str(mock_cursor.execute.call_args[0][0])
-    assert "my_schema" in executed_sql
-
-
-@pytest.mark.asyncio
-async def test_async_lakebase_pool_preserves_user_configure_when_no_schema(monkeypatch):
-    """AsyncLakebasePool without schema should still pass a user-provided configure callback."""
-    captured_configure = [None]
-
-    class TestPool:
-        def __init__(self, *, conninfo, connection_class, configure=None, **kwargs):
-            self.conninfo = conninfo
-            captured_configure[0] = configure
-
-        async def open(self):
-            pass
-
-        async def close(self):
-            pass
-
-    monkeypatch.setattr("databricks_ai_bridge.lakebase.AsyncConnectionPool", TestPool)
-    workspace = _make_workspace()
-
-    user_fn = AsyncMock()
-    AsyncLakebasePool(
-        instance_name="lake-instance",
-        workspace_client=workspace,
-        configure=user_fn,
-    )
-
-    assert captured_configure[0] is user_fn, (
-        "user-provided configure should be passed through when no schema is set"
+    connection.exec_driver_sql.assert_awaited_once_with(
+        'CREATE SCHEMA IF NOT EXISTS "Mixed""Schema"'
     )

@@ -30,6 +30,7 @@ Usage::
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from threading import Lock
@@ -88,10 +89,7 @@ class AsyncDatabricksSession(SQLAlchemySession):
         ```
     """
 
-    # Class-level cache for AsyncLakebaseSQLAlchemy instances keyed by
-    # (instance_name, engine_kwargs).  This allows multiple sessions to share
-    # a single engine/connection pool when the configuration is identical.
-    _lakebase_sql_alchemy_cache: dict[str, AsyncLakebaseSQLAlchemy] = {}
+    _cache_attribute = "_databricks_openai_lakebase_engines"
     _lakebase_sql_alchemy_cache_lock = Lock()
 
     def __init__(
@@ -132,8 +130,9 @@ class AsyncDatabricksSession(SQLAlchemySession):
             messages_table: Name of the messages table.
                 Defaults to "agent_messages".
             use_cached_engine: Whether to reuse a cached engine for the same
-                connection parameters and engine_kwargs combination. Set to False
-                to always create a new engine. Defaults to True.
+                connection parameters and engine_kwargs on the current event loop.
+                Construction outside a running loop creates an uncached engine.
+                Set to False to always create a new engine. Defaults to True.
             schema: Optional PostgreSQL schema name. When provided, all tables
                 are created in and queried from this schema instead of ``public``.
             **engine_kwargs: Additional keyword arguments passed to
@@ -226,29 +225,61 @@ class AsyncDatabricksSession(SQLAlchemySession):
             branch=branch,
             schema=schema,
             pool_recycle=pool_recycle,
-            **engine_kwargs,
-        )
-
-        if use_cached_engine:
-            with cls._lakebase_sql_alchemy_cache_lock:
-                if cache_key in cls._lakebase_sql_alchemy_cache:
-                    logger.debug("Reusing cached engine for key=%s", cache_key)
-                    return cls._lakebase_sql_alchemy_cache[cache_key]
-
-        lakebase = AsyncLakebaseSQLAlchemy(
-            instance_name=instance_name,
-            autoscaling_endpoint=autoscaling_endpoint,
-            project=project,
-            branch=branch,
-            workspace_client=workspace_client,
             token_cache_duration_seconds=token_cache_duration_seconds,
-            pool_recycle=pool_recycle,
-            schema=schema,
+            workspace_client_identity=id(workspace_client)
+            if workspace_client is not None
+            else None,
             **engine_kwargs,
         )
 
-        if use_cached_engine:
-            with cls._lakebase_sql_alchemy_cache_lock:
-                cls._lakebase_sql_alchemy_cache[cache_key] = lakebase
+        def create_lakebase() -> AsyncLakebaseSQLAlchemy:
+            return AsyncLakebaseSQLAlchemy(
+                instance_name=instance_name,
+                autoscaling_endpoint=autoscaling_endpoint,
+                project=project,
+                branch=branch,
+                workspace_client=workspace_client,
+                token_cache_duration_seconds=token_cache_duration_seconds,
+                pool_recycle=pool_recycle,
+                schema=schema,
+                **engine_kwargs,
+            )
 
-        return lakebase
+        if not use_cached_engine:
+            return create_lakebase()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return create_lakebase()
+        with cls._lakebase_sql_alchemy_cache_lock:
+            engines = getattr(loop, cls._cache_attribute, None)
+            if engines is None:
+                engines = {}
+                setattr(loop, cls._cache_attribute, engines)
+            lakebase = engines.get(cache_key)
+            if lakebase is None:
+                lakebase = create_lakebase()
+                engines[cache_key] = lakebase
+            else:
+                logger.debug("Reusing cached engine for key=%s", cache_key)
+            return lakebase
+
+    @classmethod
+    async def dispose_cached_engines(cls) -> None:
+        """Dispose engines cached for the current event loop before it shuts down."""
+        loop = asyncio.get_running_loop()
+        with cls._lakebase_sql_alchemy_cache_lock:
+            engines = getattr(loop, cls._cache_attribute, None)
+            cached = list(engines.items()) if engines is not None else []
+        for cache_key, lakebase in cached:
+            await lakebase.engine.dispose()
+            with cls._lakebase_sql_alchemy_cache_lock:
+                if engines is not None and engines.get(cache_key) is lakebase:
+                    del engines[cache_key]
+        with cls._lakebase_sql_alchemy_cache_lock:
+            if (
+                engines is not None
+                and not engines
+                and getattr(loop, cls._cache_attribute, None) is engines
+            ):
+                delattr(loop, cls._cache_attribute)
