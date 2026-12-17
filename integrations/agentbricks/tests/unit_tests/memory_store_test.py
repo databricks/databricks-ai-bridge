@@ -382,6 +382,26 @@ def test_put_lookup_follows_pages() -> None:
     )
 
 
+def test_put_lookup_stops_at_the_session_match_when_the_conflict_names_no_entry() -> None:
+    store, api = _store_with_conflict()
+    api.list_memory_entries.side_effect = [
+        {
+            "managed_memory_entries": [
+                memory_payload(name=f"{MEMORY_STORE_NAME}/entries/match", session_id="s1")
+            ],
+            "next_page_token": "p2",
+        },
+        {"managed_memory_entries": [memory_payload(session_id="other")]},
+    ]
+
+    store.put(actor_id="alice", path="/m/p.md", content="new", session_id="s1")
+
+    assert api.list_memory_entries.call_count == 1
+    api.update_memory_entry.assert_called_once_with(
+        STORE_ID, "match", content="new", description=None
+    )
+
+
 def test_put_retries_create_once_when_the_conflicting_entry_disappears() -> None:
     store, api = _store_with_conflict(
         create_side_effect=[_already_exists(), memory_payload(content="new")]

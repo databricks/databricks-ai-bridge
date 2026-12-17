@@ -490,8 +490,11 @@ class MemoryStores:
                 continue
             if memory_id is not None and memory.id == memory_id:
                 return memory
-            if in_session is None and memory.session_id == session_id:
-                in_session = memory
+            if memory.session_id == session_id:
+                if memory_id is None:
+                    return memory
+                if in_session is None:
+                    in_session = memory
         return in_session
 
     def _overwrite_or_append(
