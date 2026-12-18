@@ -162,3 +162,36 @@ async def test_initialization_upgrades_legacy_schema_without_reassigning_rows(
     assert claimed is not None
     assert claimed.worker_id == default.worker_id
     assert claimed.attempt == 1
+
+
+async def test_executor_stop_returns_when_cancelled_mid_query(postgres_runtime_store):
+    """stop() relies on cancelling the scan loops; a driver that drops the cancel hangs shutdown."""
+    from typing import Any, cast
+
+    from databricks_agentkit.runtime.durability.execution import DurableInvocationExecutor
+
+    store = await postgres_runtime_store.create()
+    for _ in range(50):
+        executor = DurableInvocationExecutor(
+            cast(Any, None),  # No queued or stale rows, so nothing is ever executed.
+            runtime_store=store,
+            recovery_enabled=lambda: True,
+            heartbeat_seconds=1.0,
+            stale_seconds=30.0,
+            # Rescan almost at once so most cancels land inside a store query, not the sleep.
+            scan_seconds=0.0001,
+        )
+        await executor.start()
+        await asyncio.sleep(0.005)
+        stop = asyncio.create_task(executor.stop())
+        # Not wait_for: before Python 3.12 it can itself drop a cancel and wait forever.
+        done, _ = await asyncio.wait({stop}, timeout=5)
+        if stop not in done:
+            # Each later cancel may land outside the driver; free the loop so the test can fail.
+            for _ in range(100):
+                for task in asyncio.all_tasks() - {asyncio.current_task()}:
+                    task.cancel()
+                await asyncio.sleep(0.01)
+            pytest.fail(
+                "DurableInvocationExecutor.stop() did not return after cancelling its scans"
+            )

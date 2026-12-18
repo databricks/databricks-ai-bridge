@@ -5,7 +5,7 @@
 ### Bug Fixes
 - databricks-openai: send `X-Databricks-Workspace-Id` on OpenAI-compatible requests when `workspace_id` is set, so unified-host profiles no longer redirect to `/login` (#926)
 
-## databricks-anthropic 0.1.0 (unreleased)
+## databricks-anthropic 0.1.0 (2026-12-04)
 
 ### New Features
 - databricks-anthropic: new package that runs Claude Managed Agents self-hosted sessions in Databricks Sandbox. Each session's tools run in their own sandbox with a Databricks identity, served by a Databricks App dispatcher (service mode, or user mode with on-behalf-of sign-in) or by the `databricks-anthropic` CLI on a laptop or VM; Genie One tools run inside the sandbox; optional per-identity Databricks managed memory (`run --memory`) (#844)

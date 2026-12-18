@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -94,6 +95,50 @@ def test_genie_one_server_is_configured(monkeypatch):
 
     monkeypatch.setattr(mcp, "genie_one_mcp_url", lambda w: "https://h/api/2.0/mcp/genie")
     assert [s.name for s in launcher(CMA_MCP="genie-one").mcp_servers] == ["genie-one"]
+
+
+@pytest.mark.parametrize("off", ["none", "None", " none ", ""])
+def test_none_or_empty_turns_optional_settings_off(off):
+    built = launcher(CMA_MCP=off, CMA_EXPORT_VOLUME=off)
+    assert built.mcp_servers == []
+    assert built.export_volume_path is None
+
+
+def test_export_volume_is_passed_through():
+    assert (
+        launcher(CMA_EXPORT_VOLUME="/Volumes/c/s/v/out").export_volume_path == "/Volumes/c/s/v/out"
+    )
+
+
+def test_bundle_optional_app_env_values_are_never_empty():
+    """Every App env entry the bundle fills from a default must be non-empty.
+
+    Databricks Apps rejects an env entry with an empty `value`, and newer CLIs send one for a "" variable. This
+    guards the optional settings and the literal values. It deliberately skips the values supplied at deploy time
+    (``supplied_at_deploy``): `environment_id`, which deploy.sh passes on every deploy, and the user-mode inputs,
+    which exist only under the user-mode targets and have no meaningful default.
+    """
+    text = (Path(__file__).resolve().parents[2] / "app" / "databricks.yml").read_text()
+    defaults = dict(re.findall(r"(?m)^  (\w+):\n(?:    .*\n)*?    default: (.*)$", text))
+    supplied_at_deploy = {
+        "environment_id",
+        "user_environment_id",
+        "user_agents",
+        "lakebase_branch",
+        "lakebase_database",
+        "lakebase_endpoint",
+    }
+    entries = re.findall(r"(?m)^\s*- name: ([A-Z][A-Z0-9_]*)\n\s*value: (.*)$", text)
+    assert len(entries) > 10, "the App's env entries weren't found"
+    empty = []
+    for name, value in entries:
+        m = re.fullmatch(r"\$\{var\.(\w+)\}", value.strip())
+        if m and m.group(1) in supplied_at_deploy:
+            continue
+        resolved = defaults.get(m.group(1), "") if m else value
+        if resolved.strip().strip("'\"") == "":
+            empty.append(name)
+    assert not empty, f"these App env values are empty by default, so the App deploy fails: {empty}"
 
 
 # ---------------------------------------------------------------- routes
