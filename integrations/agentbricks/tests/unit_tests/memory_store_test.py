@@ -188,9 +188,8 @@ def test_put_create_sends_only_an_explicit_source_type(source_type: Optional[str
     workspace = MagicMock()
     workspace.api_client.do.return_value = memory_payload(session_id=None)
     store = AgentKitClient(workspace).memory_stores._handle(STORE_ID)
-    kwargs = {} if source_type is None else {"source_type": source_type}
 
-    store.put(actor_id="alice", path="/m/p.md", content="fact", **kwargs)
+    store.put(actor_id="alice", path="/m/p.md", content="fact", source_type=source_type)
 
     body = {"actor_id": "alice", "path": "/m/p.md", "content": "fact"}
     if source_type is not None:
