@@ -704,6 +704,18 @@ agent = create_agent(model=..., tools=[*your_tools, *memory_tools(actor)])
 > `session_store.grant_permission(principal_id)` or `memory_store.grant_permission(principal_id)`;
 > `agentbricks deploy` does this for the deployed app automatically.
 
+#### Source type
+
+`MemoryStore.add(source_type=...)` takes a full API enum string. Use
+`MANAGED_MEMORY_ENTRY_SOURCE_TYPE_AGENT` for agent-written memories. Unlike the CLI, the Python API
+does not expand aliases such as `agent`. The default (`None`) leaves the source type unset.
+
+AGENT means "The memory entry was created by an agent during a live conversation." Set
+`source_type="MANAGED_MEMORY_ENTRY_SOURCE_TYPE_AGENT"` when an agent's tool call writes a memory
+during a conversation. The built-in `memory_tools` mark memories created by `remember` as AGENT.
+`MemoryStore.put(source_type=...)` applies the source type only when the call creates the memory;
+updates leave the stored source unchanged.
+
 ### Managing store permissions
 
 Both store types support `permissions get`, `list`, `grant`, and `revoke`:

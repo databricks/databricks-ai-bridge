@@ -3,6 +3,7 @@
 import warnings
 from datetime import datetime, timezone
 from typing import Optional
+from unittest.mock import MagicMock
 
 import pytest
 from resource_test_fixtures import (
@@ -15,7 +16,7 @@ from resource_test_fixtures import (
 )
 
 from databricks_agentbricks.errors import AgentCliError
-from databricks_agentkit import MemoryStore
+from databricks_agentkit import AgentKitClient, MemoryStore
 
 
 def test_create_parses_epoch_millis_timestamps() -> None:
@@ -180,6 +181,52 @@ def test_put_creates_when_path_is_free() -> None:
     )
     api.list_memory_entries.assert_not_called()
     api.update_memory_entry.assert_not_called()
+
+
+@pytest.mark.parametrize("source_type", [None, "MANAGED_MEMORY_ENTRY_SOURCE_TYPE_AGENT"])
+def test_put_create_sends_only_an_explicit_source_type(source_type: Optional[str]) -> None:
+    workspace = MagicMock()
+    workspace.api_client.do.return_value = memory_payload(session_id=None)
+    store = AgentKitClient(workspace).memory_stores._handle(STORE_ID)
+    kwargs = {} if source_type is None else {"source_type": source_type}
+
+    store.put(actor_id="alice", path="/m/p.md", content="fact", **kwargs)
+
+    body = {"actor_id": "alice", "path": "/m/p.md", "content": "fact"}
+    if source_type is not None:
+        body["source_type"] = source_type
+    workspace.api_client.do.assert_called_once_with(
+        "POST", f"/api/2.0/agents/{MEMORY_STORE_NAME}/entries", query=None, body=body
+    )
+
+
+@pytest.mark.parametrize("append", [False, True], ids=["overwrite", "append"])
+def test_put_conflict_never_sends_immutable_source_type_on_update(append: bool) -> None:
+    workspace = MagicMock()
+    workspace.api_client.do.side_effect = [
+        _already_exists(),
+        {"managed_memory_entries": [memory_payload(session_id=None, content="old")]},
+        memory_payload(session_id=None),
+    ]
+    store = AgentKitClient(workspace).memory_stores._handle(STORE_ID)
+
+    store.put(
+        actor_id="alice",
+        path="/m/p.md",
+        content="new",
+        append=append,
+        source_type="MANAGED_MEMORY_ENTRY_SOURCE_TYPE_AGENT",
+    )
+
+    assert workspace.api_client.do.call_args_list[0].kwargs["body"]["source_type"] == (
+        "MANAGED_MEMORY_ENTRY_SOURCE_TYPE_AGENT"
+    )
+    workspace.api_client.do.assert_called_with(
+        "PATCH",
+        f"/api/2.0/agents/{MEMORY_STORE_NAME}/entries/{MEMORY_ID}",
+        query={"update_mask": "content"},
+        body={"content": "old\nnew" if append else "new"},
+    )
 
 
 def test_put_overwrites_existing_and_keeps_description_when_omitted() -> None:
