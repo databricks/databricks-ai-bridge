@@ -204,6 +204,29 @@ agentbricks deploy              # deploy to Databricks as agent-bricks-my-agent
 `agentbricks dev` runs the agent locally on `http://localhost:8000`, wrapping the Databricks Apps
 local runtime so local behavior matches a deployment.
 
+## Evaluate before deployment
+
+Run the project predictor against explicit JSONL data and Python scorers. Each record has `inputs`
+passed to the predictor as keyword arguments and optional `expectations` used by scorers:
+
+```sh
+cd my-agent
+uv run agentbricks eval \
+  --data eval.jsonl \
+  --predict agent.eval:predict \
+  --scorer agent.eval:delivery_date_matches \
+  --experiment my-agent-eval
+```
+
+Repeat `--scorer` for additional Python scorers, built-in MLflow scorer names, or the names of judges
+registered in the run's experiment with `agentbricks eval scorers register-llm-judge`. Use
+`agentbricks eval validate --data eval.jsonl` to check the data format without importing the agent.
+You can also score existing MLflow traces without rerunning the predictor. Evaluation creates MLflow
+runs. A predictor or judge scorer may call hosted models and incur cost. Standalone CLI installations
+can install full GenAI evaluation support with `pip install 'databricks-agentbricks[eval]'`; generated
+projects already include MLflow in their framework dependencies. LLM judges that use the Databricks-managed judge model, MLflow's default when tracking to a workspace, need the `databricks-agents` package. The `eval` extra includes it; in a project environment without it, `agentbricks eval` stops before running the predictor and says what to install. See the
+[CLI reference](cli.md#agentbricks-eval).
+
 Memory and session stores are off by default in `agentbricks dev`, even when a store is bound in
 `agent.toml`: the chat app shows "Not connected" for memory, and conversation state stays in
 process. They connect after `agentbricks deploy`. To use real stores locally, set

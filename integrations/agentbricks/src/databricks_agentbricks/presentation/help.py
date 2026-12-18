@@ -17,7 +17,7 @@ CommandPath = tuple[str, ...]
 # `_group.AgentBricksGroup`).
 _COMMAND_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("SETUP", ("login", "logout", "init", "doctor")),
-    ("DEVELOP", ("dev", "tools", "memory", "sessions", "tracing")),
+    ("DEVELOP", ("dev", "tools", "memory", "sessions", "tracing", "eval")),
     ("SHIP", ("deploy", "deployments")),
     ("EXPERIMENTAL", ("experimental",)),
 )
@@ -54,6 +54,131 @@ _EXAMPLES: dict[CommandPath, tuple[Example, ...]] = {
     ("dev",): (
         ("agentbricks dev", "run the agent locally with a chat UI"),
         ("agentbricks dev --app-port 8002", "run a second agent alongside it"),
+    ),
+    ("eval",): (
+        (
+            "agentbricks eval --data eval.jsonl --predict agent.eval:predict --scorer agent.eval:matches",
+            "evaluate project code against a local dataset",
+        ),
+        (
+            "agentbricks eval validate --data eval.jsonl",
+            "check dataset shape without running the agent",
+        ),
+        ("agentbricks eval traces --help", "inspect or score saved traces"),
+    ),
+    ("eval", "validate"): (
+        ("agentbricks eval validate --data eval.jsonl", "validate records without MLflow access"),
+    ),
+    ("eval", "traces"): (
+        ("agentbricks eval traces search --experiment-id <id> --run-id <id>", "find saved traces"),
+        (
+            "agentbricks eval traces score --run-id <id> --scorer my_judge",
+            "score saved traces without rerunning the agent",
+        ),
+    ),
+    ("eval", "traces", "search"): (
+        ("agentbricks eval traces search --experiment-id <id>", "list recent traces"),
+        (
+            "agentbricks eval traces search --experiment-id <id> --run-id <id> --output json",
+            "traces from one evaluation run, as JSON",
+        ),
+        (
+            "agentbricks eval traces search --experiment-id <id> --filter-string \"status = 'ERROR'\"",
+            "only failed traces",
+        ),
+        (
+            "agentbricks --profile my-workspace eval traces --warehouse <id> search --experiment-id <id>",
+            "Unity Catalog-backed experiment",
+        ),
+    ),
+    ("eval", "traces", "get"): (
+        ("agentbricks eval traces get --trace-id <id>", "print the whole trace"),
+        (
+            'agentbricks eval traces get --trace-id <id> --extract-fields "info.trace_id,info.assessments.*"',
+            "print selected fields",
+        ),
+    ),
+    ("eval", "traces", "log-feedback"): (
+        (
+            'agentbricks eval traces log-feedback --trace-id <id> --name relevance --value 0.9 --rationale "On topic"',
+            "record a score",
+        ),
+        (
+            "agentbricks eval traces log-feedback --trace-id <id> --name quality --value good --source-type HUMAN",
+            "record a reviewer's label",
+        ),
+    ),
+    ("eval", "traces", "log-expectation"): (
+        (
+            "agentbricks eval traces log-expectation --trace-id <id> --name expected_answer --value Paris",
+            "record the expected answer",
+        ),
+    ),
+    ("eval", "traces", "score"): (
+        (
+            "agentbricks eval traces score --run-id <id> --scorer my_judge",
+            "add a registered judge's scores to an evaluation run",
+        ),
+        (
+            "agentbricks eval traces score --trace-id <id> --scorer correctness --scorer agent.eval:matches",
+            "score one trace with a built-in judge and a Python scorer",
+        ),
+    ),
+    ("eval", "scorers"): (
+        ("agentbricks eval scorers list --builtin", "discover built-in MLflow scorers"),
+        (
+            'agentbricks eval scorers register-llm-judge --name polite --instructions "Is {{ outputs }} polite? Answer yes or no." --experiment-id <id>',
+            "register an LLM judge",
+        ),
+    ),
+    ("eval", "scorers", "list"): (
+        ("agentbricks eval scorers list --builtin", "built-in scorers"),
+        (
+            "agentbricks eval scorers list --experiment-id <id>",
+            "scorers registered in an experiment",
+        ),
+    ),
+    ("eval", "scorers", "register-llm-judge"): (
+        (
+            'agentbricks eval scorers register-llm-judge --name polite --instructions "Is {{ outputs }} polite? Answer yes or no." --experiment-id <id>',
+            "register a judge with the default model",
+        ),
+        (
+            'agentbricks eval scorers register-llm-judge --name on_topic --instructions "Does {{ outputs }} answer {{ inputs }}?" --model databricks --experiment-id <id>',
+            "register a judge with a chosen model",
+        ),
+    ),
+    ("eval", "datasets", "list"): (
+        ("agentbricks eval datasets list --experiment-id <id>", "datasets in an experiment"),
+        (
+            "agentbricks eval datasets list --experiment-id <id> --filter-string \"name LIKE 'qa_%'\"",
+            "datasets whose names start with qa_",
+        ),
+    ),
+    ("eval", "datasets"): (
+        ("agentbricks eval datasets list --experiment-id <id>", "list evaluation datasets"),
+        (
+            "agentbricks eval datasets create-from-traces --name support --experiment-id <id> --run-id <id>",
+            "create a dataset from saved traces",
+        ),
+    ),
+    ("eval", "datasets", "create-from-traces"): (
+        (
+            "agentbricks eval datasets create-from-traces --name support --experiment-id <id> --run-id <id>",
+            "create a dataset from saved traces",
+        ),
+    ),
+    ("eval", "datasets", "export-traces"): (
+        (
+            "agentbricks eval datasets export-traces --experiment-id <id> --trace-id <id> --output-file eval.jsonl",
+            "export inputs for manual expectation curation",
+        ),
+    ),
+    ("eval", "compare"): (
+        (
+            "agentbricks eval compare --baseline-run-id <id> --candidate-run-id <id> --metric accuracy --direction higher --max-regression 0.05",
+            "compare runs and enforce a regression gate",
+        ),
     ),
     ("memory",): (
         ("agentbricks memory stores create --display-name agent-memory", "create a memory store"),
@@ -663,6 +788,7 @@ _SHORT_HELP: dict[CommandPath, str] = {
     ("sessions",): "Manage an agent's conversation sessions",
     ("tools",): "Discover integrations and manage tool bindings",
     ("tracing",): "Set up and inspect agent tracing",
+    ("eval",): "Evaluate datasets and saved traces",
 }
 
 

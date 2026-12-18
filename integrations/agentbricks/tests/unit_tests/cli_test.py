@@ -8,6 +8,7 @@ from click.testing import CliRunner
 
 import databricks_agentbricks.cli.app as cli
 from databricks_agentbricks.presentation import help as help_mod
+from databricks_agentbricks.presentation.group import AgentBricksPassthroughCommand
 
 
 def _command_paths(group: click.Group, prefix: tuple[str, ...] = ()):
@@ -41,9 +42,9 @@ def test_root_registers_supported_commands():
         "deploy",
         "deployments",
         "endpoint",
+        "eval",
         "tools",
     } <= names
-    assert "eval" not in names
     assert "mcp" not in names
     assert "pipeline" not in names
     assert "durability" not in names
@@ -180,6 +181,10 @@ def test_help_examples_recommend_the_default_happy_path():
             "agentbricks init --name billing-bot billing-support-agent",
         ),
         ("dev",): ("agentbricks dev",),
+        ("eval",): (
+            "agentbricks eval --data eval.jsonl --predict agent.eval:predict --scorer agent.eval:matches",
+            "agentbricks eval validate --data eval.jsonl",
+        ),
         ("memory",): (
             "agentbricks memory stores create --display-name agent-memory",
             "agentbricks memory bind agent-memory",
@@ -198,6 +203,12 @@ def test_every_command_has_an_example_in_option_help():
     runner = CliRunner()
 
     for path in ((), *_command_paths(cli.agentbricks)):
+        command: click.Command = cli.agentbricks
+        for name in path:
+            assert isinstance(command, click.Group)
+            command = command.commands[name]
+        if isinstance(command, AgentBricksPassthroughCommand):
+            continue
         result = runner.invoke(cli.agentbricks, [*path, "--help"])
         assert result.exit_code == 0, (path, result.output)
         # The root leads with a numbered "Getting started" path; subcommands show "Examples".
