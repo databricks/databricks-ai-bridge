@@ -17,6 +17,7 @@ from typing import Any, Iterator, Optional, Sequence
 
 from databricks.sdk import WorkspaceClient
 
+from databricks_agentkit.runtime.workspace import post_once
 from databricks_agentkit.runtime.workspace import workspace_client as default_workspace_client
 
 _API_ROOT = "/api/2.0/agents"
@@ -75,8 +76,8 @@ class SessionStoreClient:
     def append_items(self, session: Session, *, items: Sequence[Any]) -> None:
         if not items:
             raise ValueError("at least one item is required")
-        self._api.do(
-            "POST",
+        post_once(
+            self._api,
             f"{self._items_path(session)}:append",
             body={"items": [{"data": item} for item in items]},
         )
@@ -100,7 +101,7 @@ class SessionStoreClient:
 
     def pop_item(self, session: Session) -> Optional[SessionItem]:
         """Atomically remove and return the session's most recent item (None when it has none)."""
-        resp: dict[str, Any] = self._api.do("POST", f"{self._items_path(session)}:pop", body={})  # type: ignore[assignment]
+        resp = post_once(self._api, f"{self._items_path(session)}:pop", body={})
         item = resp.get("item")
         if not item:
             return None
