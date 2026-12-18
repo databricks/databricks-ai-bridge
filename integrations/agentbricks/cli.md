@@ -478,6 +478,11 @@ _Options_
 | `--session-id <SESSION_ID>` | string | - | no | Optional session id to associate the entry with. |
 | `--source-type <SOURCE_TYPE>` | string | - | no | Origin of the entry: 'agent' or 'unspecified'. |
 
+`agent` means "The memory entry was created by an agent during a live conversation." Set
+`--source-type agent` when an agent's tool call writes a memory during a conversation. Omitting
+`--source-type` leaves it unset. The CLI also accepts the full enum strings
+`MANAGED_MEMORY_ENTRY_SOURCE_TYPE_AGENT` and `MANAGED_MEMORY_ENTRY_SOURCE_TYPE_UNSPECIFIED`.
+
 ##### `agentbricks memory entries get`
 
 Get an entry by id or resource name (includes content).

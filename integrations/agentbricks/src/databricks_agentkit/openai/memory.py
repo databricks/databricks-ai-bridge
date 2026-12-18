@@ -157,7 +157,13 @@ def memory_tools(actor: str, store: str | None = None) -> list[FunctionTool]:
         if not fact:
             return "Nothing to remember: the fact is empty."
         path = _topic_path(topic)
-        memory_store().put(actor_id=actor, path=path, content=fact, append=True)
+        memory_store().put(
+            actor_id=actor,
+            path=path,
+            content=fact,
+            append=True,
+            source_type="MANAGED_MEMORY_ENTRY_SOURCE_TYPE_AGENT",
+        )
         return f"Remembered in {path}."
 
     @function_tool
