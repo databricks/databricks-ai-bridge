@@ -16,7 +16,12 @@ from google.adk.runners import Runner  # noqa: E402
 from google.adk.sessions import InMemorySessionService  # noqa: E402
 from google.adk.tools import FunctionTool  # noqa: E402
 from google.genai import types  # noqa: E402
-from google_adk_fixtures import gateway  # noqa: E402, F401
+from google_adk_fixtures import (  # noqa: E402, F401
+    CLAUDE_SIGNATURE,
+    claude5_gateway,
+    claude_reasoning,
+    gateway,
+)
 
 import databricks_agentkit.google_adk.sessions as sessions  # noqa: E402
 from databricks_agentkit.google_adk import chat_model  # noqa: E402
@@ -183,6 +188,36 @@ async def test_replayed_tool_history_reaches_the_gateway_in_a_shape_it_accepts(g
             assert "name" not in message, message
             for call in message.get("tool_calls") or []:
                 assert isinstance(call["function"]["arguments"], str), call
+
+
+@pytest.mark.asyncio
+async def test_replayed_claude5_tool_turn_keeps_its_signed_reasoning(claude5_gateway):
+    url, requests = claude5_gateway
+    client = SimpleNamespace(
+        config=SimpleNamespace(host=url, authenticate=lambda: {"Authorization": "Bearer t"})
+    )
+    api = _FakeSessionStoreApi()
+
+    def runner():
+        agent = LlmAgent(
+            name="agent",
+            model=chat_model("system.ai.claude-sonnet-5-5", workspace_client=cast(Any, client)),
+            tools=[FunctionTool(_get_current_time)],
+        )
+        return Runner(
+            app_name="agent", agent=agent, session_service=_service(api), auto_create_session=True
+        )
+
+    await _turn(runner(), types.UserContent("What time is it?"))
+    await _turn(runner(), types.UserContent("And again?"))
+
+    # Turn 2 is rebuilt from the Session Store: the signature survived storage.
+    replayed = [m for m in requests[-1]["body"]["messages"] if m["role"] == "assistant"]
+    assert [m["content"] for m in replayed] == [
+        claude_reasoning("Check the clock.", CLAUDE_SIGNATURE),
+        "It is noon.",
+    ]
+    assert all("reasoning_content" not in m for m in replayed)
 
 
 @pytest.mark.asyncio
