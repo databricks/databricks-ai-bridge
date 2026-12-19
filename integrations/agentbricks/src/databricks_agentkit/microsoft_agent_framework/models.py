@@ -14,7 +14,9 @@ same model-family fixes to the gateway's wire format:
   id, and signs text parts. Signatures ride in ``reasoning_details`` and go back on their tool
   calls, call ids get a local suffix so repeated calls stay distinct, and signed text is joined.
 
-Other models' requests and replies pass through unchanged.
+For every model, requests drop the ``name`` Agent Framework sets from the agent's name (the gateway
+rejects it) and send a no-argument tool call's empty ``arguments`` as ``{}``. Other models' replies
+pass through unchanged.
 """
 
 from __future__ import annotations
@@ -84,7 +86,7 @@ class _GatewayCompletions(AsyncCompletions):
         model = str(kwargs.get("model") or "").lower()
         family = "claude" if "claude" in model else "gemini" if "gemini" in model else None
         messages = kwargs.get("messages")
-        if family and isinstance(messages, list):
+        if isinstance(messages, list):
             kwargs["messages"] = [_prepare_message(message, family) for message in messages]
         response = await super().create(**kwargs)
         if family is None:
@@ -190,6 +192,14 @@ def _adapt_reply(message: Any, family: str, state: _ReplyState) -> None:
             state.signatures[index] = state.signatures.get(index, "") + signature
 
 
+def _with_json_arguments(call: Any) -> Any:
+    """A streamed no-argument call has empty ``arguments``; the gateway needs a JSON string."""
+    function = call.get("function") if isinstance(call, dict) else None
+    if not isinstance(function, dict) or function.get("arguments"):
+        return call
+    return {**call, "function": {**function, "arguments": "{}"}}
+
+
 def _add_reasoning(blocks: list[dict[str, Any]], part: dict[str, Any]) -> None:
     """Merge streamed reasoning fragments into one block per signed summary."""
     for summary in part.get("summary") or []:
@@ -209,11 +219,17 @@ def _add_reasoning(blocks: list[dict[str, Any]], part: dict[str, Any]) -> None:
             )
 
 
-def _prepare_message(message: Any, family: str) -> Any:
+def _prepare_message(message: Any, family: str | None) -> Any:
     """Send stored reasoning and signatures back the way the gateway returned them."""
     if not isinstance(message, dict):
         return message
     message = dict(message)
+    # Agent Framework labels messages with the agent's name; the gateway rejects the field.
+    message.pop("name", None)
+    if isinstance(message.get("tool_calls"), list):
+        message["tool_calls"] = [_with_json_arguments(call) for call in message["tool_calls"]]
+    if family is None:
+        return message
     if message.get("role") == "tool" and isinstance(message.get("tool_call_id"), str):
         message["tool_call_id"] = _LOCAL_ID_SUFFIX.sub("", message["tool_call_id"])
     if message.get("role") != "assistant":

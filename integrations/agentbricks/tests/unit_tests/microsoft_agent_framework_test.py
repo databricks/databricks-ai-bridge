@@ -111,6 +111,7 @@ def _agent(model: str, session_id: str, *, tools=()) -> Any:
     return Agent(
         models.chat_client(model),
         "Be brief.",
+        name="Agent",
         tools=list(tools),
         context_providers=[sessions.history_provider(session_id)],
     )
@@ -149,6 +150,39 @@ async def test_chat_client_calls_ai_gateway_with_workspace_auth(gateway, workspa
     sent = gateway.bodies()[1]["messages"]
     assert [m["role"] for m in sent] == ["system", "user", "assistant", "user"]
     assert sent[2]["content"] == "Hi Ada."
+    # The gateway rejects the agent-name label Agent Framework adds to history messages.
+    assert not [m for m in sent if "name" in m]
+
+
+@pytest.mark.asyncio
+async def test_no_argument_tool_call_goes_back_as_json_without_names(gateway):
+    from agent_framework import tool
+
+    @tool
+    def get_current_time() -> str:
+        """Get the time."""
+        return "12:00"
+
+    # Streamed no-argument calls arrive with empty arguments; the gateway needs a JSON string.
+    call = {
+        "index": 0,
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "get_current_time", "arguments": ""},
+    }
+    gateway.replies.append([{"role": "assistant", "tool_calls": [call]}])
+    gateway.replies.append([{"role": "assistant", "content": "It is noon."}])
+    gateway.replies.append([{"role": "assistant", "content": "Noon."}])
+    agent = _agent("system.ai.claude-sonnet-5-5", "no-args", tools=[get_current_time])
+
+    _, response = await _turn(agent, "time?", "no-args")
+    await _turn(agent, "again?", "no-args")
+
+    assert response.text == "It is noon."
+    for body in gateway.bodies()[1:]:
+        assistant = next(m for m in body["messages"] if m.get("tool_calls"))
+        assert assistant["tool_calls"][0]["function"]["arguments"] == "{}"
+        assert not [m for m in body["messages"] if "name" in m]
 
 
 @pytest.mark.asyncio
