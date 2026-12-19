@@ -15,7 +15,8 @@ same model-family fixes to the gateway's wire format:
   calls, call ids get a local suffix so repeated calls stay distinct, and signed text is joined.
 
 For every model, requests drop the ``name`` Agent Framework sets from the agent's name (the gateway
-rejects it) and send a no-argument tool call's empty ``arguments`` as ``{}``. One reply stays one
+rejects it), send a no-argument tool call's empty ``arguments`` as ``{}``, and put ``content``
+before ``tool_calls`` (the gateway builds Claude's blocks in key order). One reply stays one
 assistant message: Agent Framework starts a new message whenever a stream's chunk id changes, so
 each stream keeps its first chunk's id, and back-to-back assistant messages (also from saved
 transcripts) are joined before they're sent. Empty replies are dropped. Other models' replies pass
@@ -298,7 +299,14 @@ def _prepare_message(message: Any, family: str | None) -> Any:
     """Send stored reasoning and signatures back the way the gateway returned them."""
     if not isinstance(message, dict):
         return message
-    message = dict(message)
+    prepared = _prepare_fields(dict(message), family)
+    # The gateway builds Claude's blocks in key order; content after tool_calls would put the tool
+    # use first, so reasoning or text ends the message and Claude rejects the request.
+    order = {"role": 0, "content": 1}
+    return {key: prepared[key] for key in sorted(prepared, key=lambda key: order.get(key, 2))}
+
+
+def _prepare_fields(message: dict[str, Any], family: str | None) -> dict[str, Any]:
     # Agent Framework labels messages with the agent's name; the gateway rejects the field.
     message.pop("name", None)
     if isinstance(message.get("tool_calls"), list):

@@ -37,8 +37,14 @@ def _reasoning(text: str, signature: str) -> dict[str, Any]:
 
 
 def _gateway_error(messages: list[dict[str, Any]]) -> str | None:
-    """What AI Gateway (and Claude behind it) rejects in a chat-completions request."""
+    """What AI Gateway (and Claude behind it) rejects in a chat-completions request.
+
+    The gateway builds Claude's content blocks in the message's key order, so ``tool_calls`` before
+    ``content`` puts the tool use first: reasoning then ends the message, and text after it makes
+    Claude read the request as a prefill (both recorded against the real gateway).
+    """
     turns = [message for message in messages if message["role"] != "system"]
+    prefill = "This model does not support assistant message prefill."
     for index, message in enumerate(turns):
         if "name" in message:
             return f"messages.{index}.name: Extra inputs are not permitted"
@@ -49,16 +55,22 @@ def _gateway_error(messages: list[dict[str, Any]]) -> str | None:
                 return "Param 'arguments' in the tool_calls function is not a valid JSON string."
         if message["role"] != "assistant":
             continue
-        content = message.get("content")
-        blocks = [part.get("type") for part in content] if isinstance(content, list) else []
-        blocks += ["text"] if isinstance(content, str) and content else []
-        blocks += ["tool_use"] * len(message.get("tool_calls") or [])
+        blocks: list[str | None] = []
+        for key, value in message.items():
+            if key == "content" and isinstance(value, list):
+                blocks += [part.get("type") for part in value]
+            elif key == "content" and isinstance(value, str) and value:
+                blocks.append("text")
+            elif key == "tool_calls":
+                blocks += ["tool_use"] * len(value or [])
         if blocks and blocks[-1] == "reasoning":
             return (
                 f"messages.{index}: The final block in an assistant message cannot be `thinking`."
             )
+        if "tool_use" in blocks and blocks[-1] != "tool_use":
+            return prefill
     if turns and turns[-1]["role"] == "assistant":
-        return "This model does not support assistant message prefill."
+        return prefill
     return None
 
 
@@ -330,6 +342,52 @@ async def test_claude_turn_with_two_tool_calls_keeps_each_reply_whole(gateway):
         "toolu_1",
         "toolu_2",
     ]
+
+
+@pytest.mark.asyncio
+async def test_claude_tool_rounds_send_content_before_tool_calls(gateway):
+    """The walkthrough's failing turn: a web search, then a reasoning reply with a no-arg call."""
+    from agent_framework import tool
+
+    @tool
+    def web_search(query: str) -> str:
+        """Search the web."""
+        return "Python 3.15.3"
+
+    @tool
+    def get_current_time() -> str:
+        """Get the time."""
+        return "2026-12-19T21:56:56"
+
+    def call(call_id: str, name: str, arguments: str) -> dict[str, Any]:
+        function = {"name": name, "arguments": arguments}
+        return {"index": 0, "id": call_id, "type": "function", "function": function}
+
+    gateway.replies += [
+        [{"role": "assistant", "tool_calls": [call("toolu_1", "web_search", '{"query": "py"}')]}],
+        [
+            {"role": "assistant", "content": [_reasoning("", SIGNATURE)]},
+            {"tool_calls": [call("toolu_2", "get_current_time", "")]},
+        ],
+        [{"role": "assistant", "content": "Python 3.15.3 is the latest."}],
+        [{"role": "assistant", "content": "Twice."}],
+    ]
+    agent = _agent("system.ai.claude-sonnet-5-5", "rounds", tools=[web_search, get_current_time])
+
+    _, response = await _turn(agent, "Latest Python?", "rounds")
+    # The next turn replays the saved transcript, tool rounds included.
+    _, again = await _turn(agent, "How many tools did you call?", "rounds")
+
+    assert (response.text, again.text) == ("Python 3.15.3 is the latest.", "Twice.")
+    for body in gateway.bodies()[1:]:
+        for message in body["messages"]:
+            if message.get("tool_calls"):
+                assert list(message)[:2] == ["role", "content"]
+    replayed = gateway.bodies()[-1]["messages"]
+    assert [m["role"] for m in replayed] == [
+        *("system", "user", "assistant", "tool", "assistant", "tool", "assistant", "user")
+    ]
+    assert replayed[4]["content"] == [_reasoning("", SIGNATURE)]
 
 
 @pytest.mark.asyncio
