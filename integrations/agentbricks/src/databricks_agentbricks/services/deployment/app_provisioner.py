@@ -295,14 +295,18 @@ class AppProvisioner:
             ) from exc
         return True
 
-    def sync_source(self, ctx: ResourceContext, workspace_path: str) -> None:
+    def sync_source(
+        self, ctx: ResourceContext, workspace_path: str, *, include_lock: bool = False
+    ) -> None:
         """Upload source to an already-resolved workspace destination.
 
         A plain workspace upload: it neither touches the App nor needs ACTIVE compute, so deploy
         runs it while the compute boots, once app.yaml is final.
         """
         with self._reporter.progress("Uploading the agent source…"):
-            self._apps_client.sync_source(ctx.project.name, ctx.project.source_dir, workspace_path)
+            self._apps_client.sync_source(
+                ctx.project.name, ctx.project.source_dir, workspace_path, include_lock=include_lock
+            )
 
     def roll_out(self, ctx: ResourceContext, workspace_path: str) -> None:
         """Activate the synced source as the App's deployment; requires ACTIVE compute.
