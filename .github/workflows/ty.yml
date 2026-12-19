@@ -41,6 +41,8 @@ jobs:
           - dir: "integrations/openai"
           - dir: "integrations/langchain"
           - dir: "integrations/agentbricks"
+            # Its microsoft-agent-framework extra conflicts with openai and langgraph.
+            extras: "--extra langgraph --extra openai --extra loadtest --extra upgrade"
           - dir: "integrations/anthropic"
     steps:
       - name: Checkout code
@@ -55,7 +57,7 @@ jobs:
       - name: Run type checking for ${{ matrix.project.dir }}
         working-directory: ${{ matrix.project.dir }}
         run: |
-          uv run --exact --all-extras ${{ matrix.project.ty_flags }} ruff check --output-format github
+          uv run --exact ${{ matrix.project.extras || '--all-extras' }} ${{ matrix.project.ty_flags }} ruff check --output-format github
 
   ty:
     name: typechecking for ${{ matrix.project.dir }}
@@ -71,6 +73,8 @@ jobs:
           - dir: "integrations/openai"
           - dir: "integrations/langchain"
           - dir: "integrations/agentbricks"
+            # Its microsoft-agent-framework extra conflicts with openai and langgraph.
+            extras: "--extra langgraph --extra openai --extra loadtest --extra upgrade"
           - dir: "integrations/anthropic"
 
     steps:
@@ -86,4 +90,4 @@ jobs:
       - name: Run type checking for ${{ matrix.project.dir }}
         working-directory: ${{ matrix.project.dir }}
         run: |
-          uv run --exact --all-extras ${{ matrix.project.ty_flags }} ty check --output-format github
+          uv run --exact ${{ matrix.project.extras || '--all-extras' }} ${{ matrix.project.ty_flags }} ty check --output-format github

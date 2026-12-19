@@ -55,6 +55,16 @@ openai = [
     "opentelemetry-exporter-otlp-proto-grpc>=1.25.0",
     "databricks-agents>=1.9.3",
 ]
+# Microsoft Agent Framework (Python 3.11+). Its MCP tool needs mcp>=2, which databricks-openai's
+# mcp<2 pin excludes, so this extra conflicts with `openai` and talks to the gateway directly.
+microsoft-agent-framework = [
+    "agent-framework-core>=1.27.0,<2; python_version >= '3.11'",
+    "agent-framework-openai>=1.18.2,<2; python_version >= '3.11'",
+    "mcp>=2.2.0,<3; python_version >= '3.11'",
+    "mlflow>=3.10.1; python_version >= '3.11'",
+    "opentelemetry-exporter-otlp-proto-grpc>=1.25.0; python_version >= '3.11'",
+    "databricks-agents>=1.9.3; python_version >= '3.11'",
+]
 # `databricks_agentkit.model_upgrades` / `agentbricks models upgrade`: the GEPA optimizer and full mlflow
 # (prompt registry, genai scorers, pricing catalog). The upgrade job installs it next to the agent
 # project, whose predict_fn it runs; `models apply` / `rollback` need it locally too.
@@ -107,6 +117,13 @@ packages = ["src/databricks_agentkit", "src/databricks_agentbricks"]
 [tool.uv.sources]
 databricks-ai-bridge = { path = "../..", editable = true }
 
+[tool.uv]
+# Lock the Microsoft Agent Framework stack separately so its mcp>=2 can't downgrade the others.
+conflicts = [
+    [{ extra = "microsoft-agent-framework" }, { extra = "openai" }],
+    [{ extra = "microsoft-agent-framework" }, { extra = "langgraph" }],
+]
+
 [tool.ruff]
 include = ["pyproject.toml", "src/**/*.py", "tests/**/*.py"]
 # Templates under src/databricks_agentbricks/templates/ are code-as-data (scaffold snippets, not package
@@ -134,3 +151,14 @@ include = ["./src", "./tests"]
 # project, not importable package modules. They import scaffold-relative paths (agent.agentbricks.*,
 # agent.mcps) that never resolve in the package, so type-checking them here is meaningless.
 exclude = ["./src/databricks_agentbricks/templates"]
+
+# CI type-checks with the langgraph and openai extras; the microsoft-agent-framework extra conflicts
+# with them, so its imports may be unresolved there. Its tests run in a separate environment.
+[[tool.ty.overrides]]
+include = [
+    "./src/databricks_agentkit/microsoft_agent_framework/**",
+    "./tests/unit_tests/microsoft_agent_framework_test.py",
+]
+
+[tool.ty.overrides.rules]
+unresolved-import = "ignore"
