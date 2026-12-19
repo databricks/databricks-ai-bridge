@@ -36,35 +36,68 @@ def _reasoning(text: str, signature: str) -> dict[str, Any]:
     }
 
 
+def _gateway_error(messages: list[dict[str, Any]]) -> str | None:
+    """What AI Gateway (and Claude behind it) rejects in a chat-completions request."""
+    turns = [message for message in messages if message["role"] != "system"]
+    for index, message in enumerate(turns):
+        if "name" in message:
+            return f"messages.{index}.name: Extra inputs are not permitted"
+        for call in message.get("tool_calls") or []:
+            try:
+                json.loads(call["function"]["arguments"])
+            except (TypeError, ValueError):
+                return "Param 'arguments' in the tool_calls function is not a valid JSON string."
+        if message["role"] != "assistant":
+            continue
+        content = message.get("content")
+        blocks = [part.get("type") for part in content] if isinstance(content, list) else []
+        blocks += ["text"] if isinstance(content, str) and content else []
+        blocks += ["tool_use"] * len(message.get("tool_calls") or [])
+        if blocks and blocks[-1] == "reasoning":
+            return (
+                f"messages.{index}: The final block in an assistant message cannot be `thinking`."
+            )
+    if turns and turns[-1]["role"] == "assistant":
+        return "This model does not support assistant message prefill."
+    return None
+
+
 class Gateway:
-    """Streams queued chat-completion deltas and records each request body."""
+    """Streams queued chat-completion deltas and records each request body.
+
+    Rejects requests the way AI Gateway does (400). With ``finish_id``, each reply ends with a
+    separate finishing chunk under a new id, as the gateway can send.
+    """
 
     def __init__(self) -> None:
         self.replies: list[list[dict[str, Any]]] = []
         self.requests: list[httpx.Request] = []
+        self.finish_id = False
 
     def bodies(self) -> list[dict[str, Any]]:
         return [json.loads(request.content) for request in self.requests]
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
+        if error := _gateway_error(json.loads(request.content)["messages"]):
+            return httpx.Response(400, json={"message": error})
         deltas = self.replies.pop(0)
         finish = "tool_calls" if any("tool_calls" in delta for delta in deltas) else "stop"
+        reply_id = f"chunk-{len(self.requests)}"
+        finishes = [None] * len(deltas)
+        if self.finish_id:
+            deltas, finishes = [*deltas, {}], [*finishes, finish]
+        else:
+            finishes[-1] = finish
         chunks = [
             {
-                "id": f"chunk-{len(self.requests)}",
+                "id": f"{reply_id}-end" if self.finish_id and finish_reason else reply_id,
                 "object": "chat.completion.chunk",
                 "created": 0,
                 "model": "m",
-                "choices": [
-                    {
-                        "index": 0,
-                        "delta": delta,
-                        "finish_reason": finish if index == len(deltas) - 1 else None,
-                    }
-                ],
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
             }
-            for index, delta in enumerate(deltas)
+            for delta, finish_reason in zip(deltas, finishes, strict=True)
         ]
         body = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
         return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
@@ -249,6 +282,88 @@ async def test_claude_tool_call_turn_sends_reasoning_and_nonempty_content(gatewa
     assert assistant["content"] == [_reasoning("Look it up.", SIGNATURE)]
     assert assistant["tool_calls"][0]["id"] == "toolu_1"
     assert next(m for m in follow_up if m["role"] == "tool")["content"] == "12:00"
+
+
+@pytest.mark.asyncio
+async def test_claude_turn_with_two_tool_calls_keeps_each_reply_whole(gateway):
+    from agent_framework import tool
+
+    @tool
+    def run_code(code: str) -> str:
+        """Run code."""
+        return "1267650600228229401496703205376"
+
+    @tool
+    def get_current_time() -> str:
+        """Get the time."""
+        return "12:00"
+
+    def call(call_id: str, name: str, arguments: str) -> dict[str, Any]:
+        function = {"name": name, "arguments": arguments}
+        return {"index": 1, "id": call_id, "type": "function", "function": function}
+
+    # The finishing chunk (where the reply's reasoning is attached) arrives under a new id.
+    gateway.finish_id = True
+    gateway.replies += [
+        [
+            {"role": "assistant", "content": [_reasoning("Run it.", SIGNATURE)]},
+            {"tool_calls": [call("toolu_1", "run_code", '{"code": "print(2**100)"}')]},
+        ],
+        [
+            {"role": "assistant", "content": [_reasoning("Check the time.", SIGNATURE)]},
+            {"tool_calls": [call("toolu_2", "get_current_time", "")]},
+        ],
+        [{"role": "assistant", "content": "1267650600228229401496703205376"}],
+    ]
+    agent = _agent("system.ai.claude-sonnet-5-5", "two-calls", tools=[run_code, get_current_time])
+
+    _, response = await _turn(agent, "2**100?", "two-calls")
+
+    assert response.text == "1267650600228229401496703205376"
+    last = gateway.bodies()[-1]["messages"]
+    assert [m["role"] for m in last] == ["system", "user", "assistant", "tool", "assistant", "tool"]
+    assert [m["content"][0]["summary"][0]["text"] for m in last if m["role"] == "assistant"] == [
+        "Run it.",
+        "Check the time.",
+    ]
+    assert [m["tool_calls"][0]["id"] for m in last if m["role"] == "assistant"] == [
+        "toolu_1",
+        "toolu_2",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_saved_split_replies_replay_as_one_message(gateway):
+    call = Content.from_function_call(call_id="toolu_1", name="get_current_time", arguments={})
+    reasoning = json.dumps([_reasoning("Look it up.", SIGNATURE)])
+    sessions._local_transcripts["split"] = [
+        message.to_dict()
+        for message in [
+            Message(role="user", contents=["time?"]),
+            Message(role="assistant", contents=[call]),
+            # A reply saved in two parts, and a reasoning-only reply with no answer.
+            Message(
+                role="assistant", contents=[Content.from_text_reasoning(protected_data=reasoning)]
+            ),
+            Message(
+                role="tool", contents=[Content.from_function_result("toolu_1", result="12:00")]
+            ),
+            Message(
+                role="assistant", contents=[Content.from_text_reasoning(protected_data=reasoning)]
+            ),
+            Message(role="user", contents=["and now?"]),
+        ]
+    ]
+    gateway.replies.append([{"role": "assistant", "content": "Still noon."}])
+    agent = _agent("system.ai.claude-sonnet-5-5", "split")
+
+    _, response = await _turn(agent, "thanks", "split")
+
+    assert response.text == "Still noon."
+    sent = gateway.bodies()[0]["messages"]
+    assert [m["role"] for m in sent] == ["system", "user", "assistant", "tool", "user", "user"]
+    assert sent[2]["content"] == [_reasoning("Look it up.", SIGNATURE)]
+    assert sent[2]["tool_calls"][0]["id"] == "toolu_1"
 
 
 @pytest.mark.asyncio

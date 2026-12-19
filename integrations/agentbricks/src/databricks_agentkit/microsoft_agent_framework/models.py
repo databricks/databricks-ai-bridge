@@ -15,8 +15,11 @@ same model-family fixes to the gateway's wire format:
   calls, call ids get a local suffix so repeated calls stay distinct, and signed text is joined.
 
 For every model, requests drop the ``name`` Agent Framework sets from the agent's name (the gateway
-rejects it) and send a no-argument tool call's empty ``arguments`` as ``{}``. Other models' replies
-pass through unchanged.
+rejects it) and send a no-argument tool call's empty ``arguments`` as ``{}``. One reply stays one
+assistant message: Agent Framework starts a new message whenever a stream's chunk id changes, so
+each stream keeps its first chunk's id, and back-to-back assistant messages (also from saved
+transcripts) are joined before they're sent. Empty replies are dropped. Other models' replies pass
+through otherwise unchanged.
 """
 
 from __future__ import annotations
@@ -87,12 +90,13 @@ class _GatewayCompletions(AsyncCompletions):
         family = "claude" if "claude" in model else "gemini" if "gemini" in model else None
         messages = kwargs.get("messages")
         if isinstance(messages, list):
-            kwargs["messages"] = [_prepare_message(message, family) for message in messages]
+            prepared = [_prepare_message(message, family) for message in _join_replies(messages)]
+            kwargs["messages"] = [message for message in prepared if not _is_empty_reply(message)]
         response = await super().create(**kwargs)
-        if family is None:
-            return response
         if isinstance(response, AsyncStream):
             return _AdaptedStream(response, family)
+        if family is None:
+            return response
         for choice in getattr(response, "choices", None) or []:
             state = _ReplyState()
             _adapt_reply(choice.message, family, state)
@@ -132,9 +136,13 @@ class _ReplyState:
 
 
 class _AdaptedStream:
-    """Adapt chunks as they arrive; attach each reply's reasoning to its finishing chunk."""
+    """Adapt chunks as they arrive; attach each reply's reasoning to its finishing chunk.
 
-    def __init__(self, stream: AsyncStream, family: str) -> None:
+    Every chunk keeps the stream's first id: Agent Framework uses the chunk id as the message id,
+    so a finishing chunk with a new id would split the reply's reasoning from its tool calls.
+    """
+
+    def __init__(self, stream: AsyncStream, family: str | None) -> None:
         self._stream = stream
         self._family = family
 
@@ -150,13 +158,21 @@ class _AdaptedStream:
 
     async def __aiter__(self) -> Any:
         states: dict[Any, _ReplyState] = {}
+        family = self._family
+        reply_id = None
         async for chunk in self._stream:
+            reply_id = reply_id or getattr(chunk, "id", None)
+            if reply_id:
+                chunk.id = reply_id
+            if family is None:
+                yield chunk
+                continue
             for choice in getattr(chunk, "choices", None) or []:
                 delta = getattr(choice, "delta", None)
                 if delta is None:
                     continue
                 state = states.setdefault(getattr(choice, "index", None), _ReplyState())
-                _adapt_reply(delta, self._family, state)
+                _adapt_reply(delta, family, state)
                 # Attach once, complete: Agent Framework keeps the last reasoning per message.
                 if getattr(choice, "finish_reason", None) and state.details:
                     setattr(delta, _REASONING_FIELD, state.details)
@@ -217,6 +233,65 @@ def _add_reasoning(blocks: list[dict[str, Any]], part: dict[str, Any]) -> None:
                     "summary": [{"type": "summary_text", "text": text, "signature": signature}],
                 }
             )
+
+
+def _join_replies(messages: list[Any]) -> list[Any]:
+    """Join back-to-back assistant messages, so each reply goes out as one message.
+
+    A reply Agent Framework split in two (tool calls in one, reasoning in the next) would send
+    Claude a reasoning-only message, which it rejects. Transcripts saved that way join too.
+    """
+    joined: list[Any] = []
+    for message in messages:
+        previous = joined[-1] if joined else None
+        if (
+            isinstance(message, dict)
+            and isinstance(previous, dict)
+            and message.get("role") == previous.get("role") == "assistant"
+        ):
+            joined[-1] = _join_reply(previous, message)
+        else:
+            joined.append(message)
+    return joined
+
+
+def _join_reply(first: dict[str, Any], second: dict[str, Any]) -> dict[str, Any]:
+    reply = {**second, **first}
+    parts = [*_content_parts(first.get("content")), *_content_parts(second.get("content"))]
+    if all(isinstance(part, dict) and part.get("type") == "text" for part in parts):
+        reply["content"] = "".join(part.get("text") or "" for part in parts) or None
+    else:
+        reply["content"] = parts
+    for key in ("tool_calls", _REASONING_FIELD):
+        if values := [*_as_list(first.get(key)), *_as_list(second.get(key))]:
+            reply[key] = values
+    if reply["content"] is None and "content" not in first and "content" not in second:
+        del reply["content"]
+    return reply
+
+
+def _as_list(value: Any) -> list[Any]:
+    return list(value) if isinstance(value, list) else []
+
+
+def _content_parts(content: Any) -> list[Any]:
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}] if content else []
+    return list(content) if isinstance(content, list) else []
+
+
+def _is_empty_reply(message: Any) -> bool:
+    """An assistant message with no answer text and no tool calls (at most reasoning)."""
+    if not isinstance(message, dict) or message.get("role") != "assistant":
+        return False
+    if message.get("tool_calls") or message.get("refusal"):
+        return False
+    content = message.get("content")
+    if isinstance(content, str):
+        return not content.strip()
+    return not any(
+        not (isinstance(part, dict) and part.get("type") == "reasoning") for part in content or []
+    )
 
 
 def _prepare_message(message: Any, family: str | None) -> Any:
