@@ -43,10 +43,10 @@ Foundry); deployment must then ensure that provider and its credentials are reac
 ### Tools
 
 Use `databricks_agentkit.microsoft_agent_framework.mcp_tools()` for MCP, UC function, Genie (MCP),
-and sandbox bindings, combining them with agent-owned tools without duplicates. Each is an
-`MCPStreamableHTTPTool` that signs requests with Databricks auth; sandbox tools carry the manifest's
-downscoping in every call's `_meta`. Connect them for the request (`async with`) before building the
-agent. Genie Agent bindings arrive as tools from `genie_tools()`. Local Python tools belong in
+and sandbox bindings, combining them with agent-owned tools without duplicates. Each is a
+`DatabricksMCPTool` (an mcp 1.x streamable-HTTP session) that signs requests with Databricks auth;
+sandbox tools carry the manifest's downscoping in every call's `_meta`. Connect them for the request
+(`async with`), then pass each one's `functions` (Agent Framework `FunctionTool`s) to the agent. Genie Agent bindings arrive as tools from `genie_tools()`. Local Python tools belong in
 source; the template discovers `@tool` functions through [agent/tools/__init__.py](agent/tools/__init__.py).
 
 Feed selected tools into the agent's tool list while preserving approval policy. Local tools that

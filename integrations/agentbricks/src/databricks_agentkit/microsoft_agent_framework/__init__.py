@@ -16,16 +16,18 @@ already has::
     )
 
     configure_tracing()
+    servers = [await stack.enter_async_context(server) for server in mcp_tools()]
+    mcp_functions = [function for server in servers for function in server.functions]
     agent = Agent(
         chat_client("system.ai.claude-sonnet-5-5"),
         "You are a helpful assistant.",
-        tools=[*your_tools, *memory_tools(actor), *mcp_tools()],
+        tools=[*your_tools, *memory_tools(actor), *mcp_functions],
         context_providers=[history_provider(session_id, actor)],
         middleware=[ToolSpanMiddleware()],
     )
     response = await agent.run(messages, session=AgentSession(session_id=session_id))
 
-These need the agent stack (agent-framework-core, agent-framework-openai, mcp>=2, mlflow), so they
+These need the agent stack (agent-framework-core, agent-framework-openai, mcp, mlflow), so they
 sit behind the ``[microsoft-agent-framework]`` extra. ``__all__`` is the curated surface; other entry
 points (``DatabricksHistoryProvider``, ``DatabricksMCPTool``) are reachable by submodule path.
 """

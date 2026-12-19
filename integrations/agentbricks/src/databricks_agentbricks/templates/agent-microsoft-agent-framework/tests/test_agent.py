@@ -259,6 +259,45 @@ async def test_recovery_marks_replayed_input(gateway):
     assert any("recovery attempt" in str(message.get("content")) for message in sent)
 
 
+async def test_connected_mcp_server_functions_reach_the_agent(gateway, monkeypatch):
+    import agent.agent as agent_module
+    from agent_framework import FunctionTool
+
+    calls = []
+
+    async def lookup(**arguments):
+        calls.append(arguments)
+        return "42"
+
+    class Server:
+        name = "svc"
+        request_user = False
+        functions = [
+            FunctionTool(
+                name="lookup",
+                description="Look up a value.",
+                func=lookup,
+                input_model={"type": "object", "properties": {"key": {"type": "string"}}},
+            )
+        ]
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+    monkeypatch.setattr(agent_module, "mcp_tools", lambda *args, **kwargs: [Server()])
+    gateway.call("lookup", {"key": "answer"})
+    gateway.text("It is 42.")
+    response = await _turn("look up answer", str(uuid4()))
+
+    assert response.text == "It is 42."
+    assert calls == [{"key": "answer"}]
+    offered = {tool["function"]["name"] for tool in gateway.bodies()[0]["tools"]}
+    assert "lookup" in offered
+
+
 async def test_unavailable_mcp_server_is_omitted(gateway, monkeypatch):
     import agent.agent as agent_module
 

@@ -2,9 +2,9 @@
 
 ``chat_client(model)`` returns an ``OpenAIChatCompletionClient`` whose ``AsyncOpenAI`` client points
 at ``<host>/ai-gateway/mlflow/v1`` and signs every request with the workspace's Databricks auth, so
-``model`` is a ``system.ai.*`` model service name. It does not use ``databricks-openai`` (whose
-``mcp<2`` pin conflicts with Agent Framework's MCP tool); instead it applies the same model-family
-fixes to the gateway's wire format:
+``model`` is a ``system.ai.*`` model service name. It talks to the gateway directly rather than
+through ``databricks-openai``, so the extra doesn't pull in the OpenAI Agents SDK, and applies the
+same model-family fixes to the gateway's wire format:
 
 - Claude 5.x returns ``reasoning`` content parts (summary text plus a ``signature``) before the
   answer. They are moved out of the reply text into ``reasoning_details``, which Agent Framework

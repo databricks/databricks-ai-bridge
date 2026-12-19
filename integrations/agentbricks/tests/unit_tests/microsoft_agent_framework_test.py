@@ -25,6 +25,8 @@ from databricks_agentkit.runtime.auth import AuthError  # noqa: E402
 HOST = "https://example.cloud.databricks.com"
 SIGNATURE = "CAQSqwUKDAgBEAEYAiIEdGVzdA=="
 REASONING = "The user greets me, so I greet them back."
+# The gateway fixture patches httpx.AsyncClient; the MCP test server keeps the real one.
+_AsyncClient = httpx.AsyncClient
 
 
 def _reasoning(text: str, signature: str) -> dict[str, Any]:
@@ -351,6 +353,69 @@ async def test_read_history_lists_client_items(monkeypatch, manifest):
 # ---- FR-4: agent.toml tools ---------------------------------------------------------------------
 
 
+@pytest.fixture
+def mcp_server(monkeypatch):
+    """An in-process mcp 1.x streamable-HTTP server; records each call's arguments and _meta.
+
+    Tests serve it with ``async with mcp_server.session_manager.run():``.
+    """
+    from mcp.server.fastmcp import Context, FastMCP
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    server = FastMCP(
+        "test",
+        stateless_http=True,
+        json_response=True,
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    )
+    server.calls = []  # type: ignore[attr-defined]
+    server.headers = []  # type: ignore[attr-defined]
+
+    def record(name: str, arguments: dict[str, Any], ctx: Context) -> None:
+        meta = ctx.request_context.meta
+        server.calls.append(  # type: ignore[attr-defined]
+            (name, arguments, meta.model_dump(exclude_none=True) if meta else None)
+        )
+
+    @server.tool(name="run_python", description="Run Python code.")
+    def run_python(code: str, ctx: Context) -> str:
+        record("run_python", {"code": code}, ctx)
+        return "2"
+
+    @server.tool(name="send_message", description="Send a message.")
+    def send_message(text: str, ctx: Context) -> str:
+        record("send_message", {"text": text}, ctx)
+        return "sent"
+
+    mcp_app = server.streamable_http_app()
+
+    async def app(scope, receive, send):
+        # Serve every Databricks MCP URL from the one test server.
+        if scope["type"] == "http":
+            scope = {**scope, "path": "/mcp", "raw_path": b"/mcp"}
+        await mcp_app(scope, receive, send)
+
+    def http_client(auth: httpx.Auth) -> httpx.AsyncClient:
+        async def capture(request: httpx.Request) -> None:
+            server.headers.append(dict(request.headers))  # type: ignore[attr-defined]
+
+        return _AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            auth=auth,
+            event_hooks={"request": [capture]},
+        )
+
+    monkeypatch.setattr(mcp, "_http_client", http_client)
+    return server
+
+
+def _sandbox_manifest(manifest, auth: str = "app") -> None:
+    manifest(
+        f'\n[[tools]]\nid = "sandbox"\nauth = "{auth}"\n'
+        'source = { kind = "sandbox", service = "system.ai.sandbox" }\n'
+    )
+
+
 def test_mcp_tools_build_databricks_urls_auth_and_approval(manifest, monkeypatch, workspace):
     monkeypatch.setattr(mcp, "workspace_client", lambda: workspace)
     manifest(
@@ -367,12 +432,11 @@ def test_mcp_tools_build_databricks_urls_auth_and_approval(manifest, monkeypatch
     assert tools["search"].url == f"{HOST}/ai-gateway/mcp-services/you-com"
     assert tools["fn"].url == f"{HOST}/api/2.0/mcp/functions/main/tools/lookup"
     assert tools["genie"].url == f"{HOST}/api/2.0/mcp/genie"
-    assert tools["search"].approval_mode == {
-        "default": "never_require",
-        "always_require_approval": ["web_search"],
-    }
-    assert tools["search"]._header_provider({})["Authorization"] == "Bearer t0k"
+    assert tools["search"].require_approval == {"web_search"}
+    signed = next(tools["search"]._auth.auth_flow(httpx.Request("POST", tools["search"].url)))
+    assert signed.headers["Authorization"] == "Bearer t0k"
     assert not tools["search"].request_user
+    assert tools["search"]._protected_meta is None
 
 
 def test_mcp_tools_keep_extra_tools_and_skip_non_mcp_records(manifest, monkeypatch, workspace):
@@ -382,65 +446,155 @@ def test_mcp_tools_keep_extra_tools_and_skip_non_mcp_records(manifest, monkeypat
         + "a" * 32
         + '" }\n'
     )
-    extra = object()
+    extra = cast(Any, object())
     assert mcp.mcp_tools([extra]) == [extra]
 
 
 @pytest.mark.asyncio
-async def test_sandbox_tool_injects_protected_meta(manifest, monkeypatch, workspace):
-    from agent_framework import MCPStreamableHTTPTool
+async def test_mcp_tool_lists_server_tools_as_signed_function_tools(
+    manifest, monkeypatch, workspace, mcp_server
+):
+    from agent_framework import FunctionTool
 
     monkeypatch.setattr(mcp, "workspace_client", lambda: workspace)
-    manifest(
-        '\n[[tools]]\nid = "sandbox"\nauth = "app"\n'
-        'source = { kind = "sandbox", service = "system.ai.sandbox" }\n'
-    )
-    [tool] = cast(list[Any], mcp.mcp_tools())
+    manifest('\n[[tools]]\nid = "svc"\nauth = "app"\nsource = { kind = "mcp", service = "svc" }\n')
+    [server] = mcp.mcp_tools()
+
+    async with mcp_server.session_manager.run(), server:
+        functions = {function.name: function for function in server.functions}
+        assert set(functions) == {"run_python", "send_message"}
+        assert all(isinstance(function, FunctionTool) for function in functions.values())
+        assert functions["run_python"].description == "Run Python code."
+        assert "code" in functions["run_python"].parameters()["properties"]
+        [result] = await functions["run_python"].invoke(arguments={"code": "1+1"})
+        assert result.text == "2"
+
+    assert mcp_server.calls == [("run_python", {"code": "1+1"}, None)]
+    assert all(headers["authorization"] == "Bearer t0k" for headers in mcp_server.headers)
+    assert server._session is None
+
+
+@pytest.mark.asyncio
+async def test_sandbox_tool_merges_protected_meta_into_every_call(
+    manifest, monkeypatch, workspace, mcp_server
+):
+    monkeypatch.setattr(mcp, "workspace_client", lambda: workspace)
+    _sandbox_manifest(manifest)
+    [tool] = mcp.mcp_tools()
     assert tool.url == f"{HOST}/ai-gateway/mcp-services/system.ai.sandbox"
-    calls = []
+    protected = cast(dict[str, Any], tool._protected_meta)
+    assert set(protected) == {"downscope", "databricks_access_token_included"}
 
-    async def fake_call(self, name, **kwargs):
-        calls.append((name, kwargs))
-        return []
+    async with mcp_server.session_manager.run(), tool:
+        [run_python] = [f for f in tool.functions if f.name == "run_python"]
+        await run_python.invoke(arguments={"code": "1+1"})
+        await tool.call_tool("run_python", {"code": "2+2"}, meta={"downscope": "x", "trace": "t"})
 
-    monkeypatch.setattr(MCPStreamableHTTPTool, "call_tool", fake_call)
-    await tool.call_tool("run_python", code="1+1", _meta={"downscope": "caller"})
+    [(_, _, first), (_, _, second)] = mcp_server.calls
+    assert first == protected
+    # Caller _meta is kept, but the manifest's policy wins over it.
+    assert second == {**protected, "trace": "t"}
+    assert second["downscope"] != "x"
 
-    [(name, kwargs)] = calls
-    assert name == "run_python"
-    assert kwargs["code"] == "1+1"
-    assert kwargs["_meta"] == tool._protected_meta
-    assert kwargs["_meta"]["downscope"] != "caller"
+
+@pytest.mark.asyncio
+async def test_require_approval_gates_only_named_mcp_tools(
+    gateway, manifest, monkeypatch, workspace, mcp_server
+):
+    monkeypatch.setattr(mcp, "workspace_client", lambda: workspace)
+    _sandbox_manifest(manifest)
+    [tool] = mcp.mcp_tools(require_approval={"send_message"})
+
+    def call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "tool_calls": [
+                {
+                    "index": 0,
+                    "id": f"call_{name}",
+                    "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(arguments)},
+                }
+            ]
+        }
+
+    async with mcp_server.session_manager.run(), tool:
+        modes = {function.name: function.approval_mode for function in tool.functions}
+        assert modes == {"run_python": "never_require", "send_message": "always_require"}
+
+        gateway.replies.append([{"role": "assistant"}, call("run_python", {"code": "1+1"})])
+        gateway.replies.append([{"role": "assistant", "content": "It is 2."}])
+        agent = _agent("system.ai.gpt-5-5", "ungated", tools=tool.functions)
+        _, response = await _turn(agent, "1+1?", "ungated")
+        assert response.text == "It is 2."
+        assert not response.user_input_requests
+
+        gateway.replies.append([{"role": "assistant"}, call("send_message", {"text": "hi"})])
+        agent = _agent("system.ai.gpt-5-5", "gated", tools=tool.functions)
+        _, response = await _turn(agent, "say hi", "gated")
+
+    [request] = response.user_input_requests
+    assert request.function_call.name == "send_message"
+    # The gated call paused before reaching the server.
+    assert [name for name, _, _ in mcp_server.calls] == ["run_python"]
+
+
+class _FailingSession:
+    def __init__(self, result: Any = None, error: BaseException | None = None) -> None:
+        self.result, self.error = result, error
+
+    async def call_tool(self, *args: Any, **kwargs: Any) -> Any:
+        if self.error is not None:
+            raise self.error
+        return self.result
 
 
 @pytest.mark.asyncio
 async def test_request_user_mcp_failures_become_auth_errors(manifest, monkeypatch, workspace):
-    from agent_framework import MCPStreamableHTTPTool
+    from contextlib import asynccontextmanager
+
     from databricks.sdk.errors import PermissionDenied
 
     manifest(
         '\n[[tools]]\nid = "private"\nauth = "user"\nsource = { kind = "mcp", service = "x" }\n'
     )
-    [tool] = cast(list[Any], mcp.mcp_tools(workspace_client_for=lambda mode: workspace))
+    [tool] = mcp.mcp_tools(workspace_client_for=lambda mode: workspace)
     assert tool.request_user
 
-    async def denied(self, *args, **kwargs):
+    @asynccontextmanager
+    async def denied(*args, **kwargs):
         raise PermissionDenied("no")
+        yield
 
-    monkeypatch.setattr(MCPStreamableHTTPTool, "connect", denied)
+    monkeypatch.setattr(mcp, "streamable_http_client", denied)
     with pytest.raises(AuthError, match="permission denied") as connect_error:
         await tool.connect()
     assert connect_error.value.integration_id == "private"
 
-    monkeypatch.setattr(MCPStreamableHTTPTool, "call_tool", denied)
+    tool._session = cast(Any, _FailingSession(error=PermissionDenied("no")))
     with pytest.raises(mcp.RequestUserFailure) as call_error:
-        await tool.call_tool("search")
+        await tool.call_tool("search", {})
     assert call_error.value.auth_error.code == "MCP_PERMISSION_DENIED"
 
-    structured = SimpleNamespace(isError=True, structuredContent={"error": {"code": 401}})
+    structured = SimpleNamespace(
+        isError=True, content=[], structuredContent={"error": {"code": 401}}
+    )
+    tool._session = cast(Any, _FailingSession(result=structured))
     with pytest.raises(mcp.RequestUserFailure) as result_error:
-        tool._parse_request_user_result(structured)
+        await tool.call_tool("search", {})
     assert result_error.value.auth_error.code == "MCP_USER_AUTHORIZATION_INVALID"
+
+
+@pytest.mark.asyncio
+async def test_app_mcp_tool_errors_reach_the_model_as_text(manifest, monkeypatch, workspace):
+    from mcp.types import CallToolResult, TextContent
+
+    monkeypatch.setattr(mcp, "workspace_client", lambda: workspace)
+    manifest('\n[[tools]]\nid = "svc"\nauth = "app"\nsource = { kind = "mcp", service = "svc" }\n')
+    [tool] = mcp.mcp_tools()
+    failed = CallToolResult(isError=True, content=[TextContent(type="text", text="bad input")])
+    tool._session = cast(Any, _FailingSession(result=failed))
+
+    assert await tool.call_tool("search", {}) == "Error: bad input"
 
 
 def test_deployed_user_binding_without_resolver_fails_closed(manifest, monkeypatch):

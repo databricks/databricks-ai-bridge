@@ -243,7 +243,7 @@ async def run_agent(
                     exc_info=True,
                 )
             else:
-                active_tools.append(tool)
+                active_tools.extend(tool.functions)
 
         agent = create_agent(
             actor, session_id, active_tools, model=model, workspace_client_for=workspace_client_for
