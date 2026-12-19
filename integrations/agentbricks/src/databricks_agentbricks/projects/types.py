@@ -12,6 +12,7 @@ class AgentFramework(str, Enum):
 
     LANGGRAPH = "langgraph"
     OPENAI = "openai"
+    GOOGLE_ADK = "google-adk"
 
     def __str__(self) -> str:
         return self.value
@@ -25,6 +26,20 @@ class AgentServer(str, Enum):
 
     def __str__(self) -> str:
         return self.value
+
+
+def or_join(items: list[str]) -> str:
+    """Join items into a human-readable phrase: "a", "a or b", or "a, b, or c"."""
+    if len(items) <= 1:
+        return items[0] if items else ""
+    if len(items) == 2:
+        return f"{items[0]} or {items[1]}"
+    return ", ".join(items[:-1]) + f", or {items[-1]}"
+
+
+def framework_values_phrase() -> str:
+    """The framework values for help and error text: "langgraph, openai, or google-adk"."""
+    return or_join([framework.value for framework in AgentFramework])
 
 
 def parse_framework(value: object) -> AgentFramework:

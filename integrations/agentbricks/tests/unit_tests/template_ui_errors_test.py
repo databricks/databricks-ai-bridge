@@ -10,7 +10,7 @@ import pytest
 TEMPLATES = Path(__file__).parents[2] / "src/databricks_agentbricks/templates/ui"
 
 
-@pytest.mark.parametrize("template", ["agent-openai", "agent-langgraph"])
+@pytest.mark.parametrize("template", ["agent-openai", "agent-langgraph", "agent-google-adk"])
 def test_failed_turn_shows_agent_error_message(template):
     node = shutil.which("node")
     if node is None:

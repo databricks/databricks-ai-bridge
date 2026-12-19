@@ -86,6 +86,12 @@ def test_framework_templates_map_to_names():
         "custom-agent-openai",
         "ui/agent-openai",
     )
+    google_adk = init_mod._TEMPLATES[AgentFramework.GOOGLE_ADK]
+    assert (google_adk.agentbricks_server, google_adk.custom_server, google_adk.chat_app) == (
+        "agent-google-adk",
+        "custom-agent-google-adk",
+        "ui/agent-google-adk",
+    )
 
 
 def test_init_scaffolds_default_directory(tmp_path: pathlib.Path):
@@ -145,7 +151,7 @@ def test_init_defaults_to_langgraph_with_chat_app(tmp_path: pathlib.Path):
     }
 
 
-@pytest.mark.parametrize("framework", ["langgraph", "openai"])
+@pytest.mark.parametrize("framework", ["langgraph", "openai", "google-adk"])
 def test_init_custom_server_uses_minimal_template(tmp_path: pathlib.Path, framework: str):
     dest = tmp_path / "proj"
     with mock.patch.object(
@@ -212,6 +218,8 @@ def test_init_langgraph_does_not_vendor_runtime_plumbing(tmp_path: pathlib.Path)
         (["--framework", "langgraph", "--enable-chat-app"], ("ui/agent-langgraph",)),
         (["--framework", "openai"], ("ui/agent-openai",)),
         (["--framework", "openai", "--disable-chat-app"], ()),
+        (["--framework", "google-adk"], ("ui/agent-google-adk",)),
+        (["--framework", "google-adk", "--disable-chat-app"], ()),
     ],
 )
 def test_init_chat_app_overlay(
@@ -264,7 +272,13 @@ def test_init_rejects_unknown_framework(tmp_path: pathlib.Path):
 def test_init_help_keeps_lowercase_selection_values():
     result = CliRunner().invoke(init_mod.init, ["--help"], obj=_Ctx())
     assert result.exit_code == 0, result.output
-    assert "[langgraph|openai]" in result.output
+    assert "[langgraph|openai|google-adk]" in result.output
+    help_text = " ".join(result.output.split())
+    assert (
+        "langgraph (LangGraph, default), openai (OpenAI Agents SDK), or google-adk (Google ADK)"
+        in help_text
+    )
+    assert "existing LangGraph, OpenAI Agents SDK, or Google ADK project" in help_text
     assert "[agentbricks|custom]" in result.output
     assert "AgentFramework" not in result.output
     assert "AgentServer" not in result.output
@@ -361,7 +375,7 @@ def test_init_store_name_overrides(tmp_path: pathlib.Path):
 
 
 @pytest.mark.parametrize("chat_app", [True, False])
-@pytest.mark.parametrize("framework", ["langgraph", "openai"])
+@pytest.mark.parametrize("framework", ["langgraph", "openai", "google-adk"])
 def test_existing_prepares_migration_without_changing_application(
     tmp_path: pathlib.Path, framework: str, chat_app: bool
 ):
@@ -412,7 +426,11 @@ def test_existing_prepares_migration_without_changing_application(
     assert payload["mode"] == "existing"
     assert payload["framework"] == framework
     assert payload["chat_app_enabled"] is chat_app
-    label = {"langgraph": "LangGraph", "openai": "OpenAI Agents SDK"}[framework]
+    label = {
+        "langgraph": "LangGraph",
+        "openai": "OpenAI Agents SDK",
+        "google-adk": "Google ADK",
+    }[framework]
     assert label in payload["prompt"]
     assert "agent-bricks-migrate/SKILL.md" in payload["prompt"]
     settings = json.loads((skill / "references/migration.json").read_text())
@@ -714,6 +732,7 @@ def test_init_json_reports_the_deployment_name(
 _FRAMEWORK_DEPS = {
     "langgraph": ("databricks_langchain", "langgraph", "langchain", "langchain_mcp_adapters"),
     "openai": ("agents", "databricks_openai"),
+    "google-adk": ("google.adk", "litellm", "mcp"),
 }
 
 
@@ -743,7 +762,7 @@ def _scaffold(monkeypatch: pytest.MonkeyPatch, dest: pathlib.Path, framework: st
     assert result.exit_code == 0, result.output
 
 
-@pytest.mark.parametrize("framework", ["langgraph", "openai"])
+@pytest.mark.parametrize("framework", ["langgraph", "openai", "google-adk"])
 def test_init_agent_defaults_to_claude_sonnet_5_5(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, scaffolded_modules, framework: str
 ):
@@ -756,7 +775,7 @@ def test_init_agent_defaults_to_claude_sonnet_5_5(
     assert scaffolded_modules(dest, "runtime.ui")._default_model() == "system.ai.claude-sonnet-5-5"
 
 
-@pytest.mark.parametrize("framework", ["langgraph", "openai"])
+@pytest.mark.parametrize("framework", ["langgraph", "openai", "google-adk"])
 def test_init_agent_bound_model_service_overrides_default(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, scaffolded_modules, framework: str
 ):
@@ -779,3 +798,29 @@ def test_existing_with_name_records_it(tmp_path: pathlib.Path):
     settings = json.loads((reference / "migration.json").read_text())
     assert settings["deployment_name"] == "billing-bot"
     assert "Deploy name" in result.output
+
+
+def test_init_google_adk_writes_the_framework_and_the_adk_templates(tmp_path: pathlib.Path):
+    dest = tmp_path / "proj"
+    with mock.patch.object(
+        init_mod, "_copy_packaged_template", side_effect=_copy_writing()
+    ) as copied:
+        result = CliRunner().invoke(
+            init_mod.init, ["--framework", "google-adk", str(dest)], obj=_Ctx(output="json")
+        )
+
+    assert result.exit_code == 0, result.output
+    assert copied.call_args.args[0] == "agent-google-adk"
+    assert copied.call_args.args[2] == ("ui/agent-google-adk",)
+    assert _manifest(dest)["agent"]["framework"] == "google-adk"
+    with (dest / ".agentbricks" / "project.toml").open("rb") as config_file:
+        config = tomli.load(config_file)
+    assert (config["framework"], config["template"]) == ("google-adk", "agent-google-adk")
+    assert json.loads(result.output)["framework"] == "google-adk"
+
+
+def test_google_adk_scaffold_depends_on_its_extra():
+    pyproject = init_mod.resources.files("databricks_agentbricks") / "templates/agent-google-adk"
+    with (pyproject / "pyproject.toml").open("rb") as project_file:
+        dependencies = tomli.load(project_file)["project"]["dependencies"]
+    assert any(dep.startswith("databricks-agentbricks[google-adk]>=") for dep in dependencies)

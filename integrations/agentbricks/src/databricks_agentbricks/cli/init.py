@@ -36,6 +36,7 @@ from databricks_agentbricks.projects.config import write_project_metadata
 from databricks_agentbricks.projects.types import (
     AgentFramework,
     AgentServer,
+    or_join,
     parse_framework,
     parse_server,
 )
@@ -70,29 +71,33 @@ _TEMPLATES = {
         "agent-langgraph", "custom-agent-langgraph", "ui/agent-langgraph"
     ),
     AgentFramework.OPENAI: _AgentTemplate("agent-openai", "custom-agent-openai", "ui/agent-openai"),
+    AgentFramework.GOOGLE_ADK: _AgentTemplate(
+        "agent-google-adk", "custom-agent-google-adk", "ui/agent-google-adk"
+    ),
 }
 
 # Framework -> display label for user-facing text (prompts, help).
 _FRAMEWORK_LABELS = {
     AgentFramework.LANGGRAPH: "LangGraph",
     AgentFramework.OPENAI: "OpenAI Agents SDK",
+    AgentFramework.GOOGLE_ADK: "Google ADK",
 }
-
-
-def _or_join(items: list[str]) -> str:
-    """Join items into a human-readable phrase: "a", "a or b", or "a, b, or c"."""
-    if len(items) <= 1:
-        return items[0] if items else ""
-    if len(items) == 2:
-        return f"{items[0]} or {items[1]}"
-    return ", ".join(items[:-1]) + f", or {items[-1]}"
 
 
 # Derived from _FRAMEWORK_LABELS / AgentFramework so user-facing text never drifts from the
 # supported-framework list. NOTE: these must stay above the click decorators below — Click
 # evaluates `help=` strings at import time, not at call time.
-_FRAMEWORK_LABEL_PHRASE = _or_join(list(_FRAMEWORK_LABELS.values()))
+_FRAMEWORK_LABEL_PHRASE = or_join(list(_FRAMEWORK_LABELS.values()))
 _FRAMEWORK_VALUE_PHRASE = ", ".join(framework.value for framework in AgentFramework)
+# "langgraph (LangGraph, default), openai (OpenAI Agents SDK), or google-adk (Google ADK)".
+_FRAMEWORK_CHOICE_PHRASE = or_join(
+    [
+        f"{framework.value} ({label}, default)"
+        if framework is AgentFramework.LANGGRAPH
+        else f"{framework.value} ({label})"
+        for framework, label in _FRAMEWORK_LABELS.items()
+    ]
+)
 
 _MIGRATION_DIR = "agent-bricks-migrate"
 # Each coding agent discovers skills in its own configuration directory, so the bundle lives in one
@@ -372,7 +377,7 @@ def _prepare_migration(
     "--framework",
     type=click.Choice([framework.value for framework in AgentFramework]),
     default=AgentFramework.LANGGRAPH.value,
-    help="Agent framework: langgraph (LangGraph, default) or openai (OpenAI Agents SDK).",
+    help=f"Agent framework: {_FRAMEWORK_CHOICE_PHRASE}.",
 )
 @click.option(
     "--server",

@@ -39,6 +39,7 @@ _EXAMPLES: dict[CommandPath, tuple[Example, ...]] = {
     ("logout",): (("agentbricks logout", "forget the saved default profile"),),
     ("init",): (
         ("agentbricks init my-agent", "scaffold a new agent project"),
+        ("agentbricks init my-agent --framework google-adk", "scaffold a Google ADK agent"),
         (
             "agentbricks init --name billing-bot billing-support-agent",
             "scaffold it and record a deployment name of up to 17 characters",

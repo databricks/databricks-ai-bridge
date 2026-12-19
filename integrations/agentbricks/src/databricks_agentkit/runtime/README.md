@@ -1,7 +1,7 @@
 # Managed agent deployment and runtime
 
 Agent Bricks CLI takes your agent code from a local project to a hosted endpoint on Databricks. Start with a
-LangGraph or OpenAI Agents template, or bring an existing agent.
+LangGraph, OpenAI Agents, or Google ADK template, or bring an existing agent.
 
 - **Deployment:** Scaffold a project, run it locally, and deploy it to Databricks Apps. The CLI
   provisions the stores declared in your project, grants the app access, and configures tracing.
@@ -40,7 +40,8 @@ agentbricks dev
 agentbricks --profile <profile> deploy my-agent
 ```
 
-Use `--framework openai` for OpenAI Agents. Managed-server templates include a chat UI and tests;
+Use `--framework openai` for OpenAI Agents or `--framework google-adk` for Google ADK. Managed-server
+templates include a chat UI and tests;
 pass `--disable-chat-app` for an API-only project.
 
 1. **Initialize:** `agentbricks init` generates the agent code and runtime adapter separately. It records

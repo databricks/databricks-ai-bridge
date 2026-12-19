@@ -7,18 +7,18 @@ from pathlib import Path
 
 import pytest
 
-APP_JS = (
-    Path(__file__).parents[2] / "src/databricks_agentbricks/templates/ui/agent-openai/ui/app.js"
-)
+UI_TEMPLATES = Path(__file__).parents[2] / "src/databricks_agentbricks/templates/ui"
 
 
+# Both overlays approve by call_id, so they share the approval logic under test.
+@pytest.mark.parametrize("template", ["agent-openai", "agent-google-adk"])
 @pytest.mark.parametrize("mode", ["sync", "streaming", "background"])
 @pytest.mark.parametrize("decision", ["approve", "reject"])
-def test_pending_approval_survives_chat_submission(mode, decision):
+def test_pending_approval_survives_chat_submission(template, mode, decision):
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is required to exercise the shipped JavaScript")
-    source = APP_JS.read_text()
+    source = (UI_TEMPLATES / template / "ui/app.js").read_text()
     names = (
         "setStatus updateSendState setBusy formatJson appendError finishDraft "
         "interruptSummary handleInterrupt dispatch sendText resume clearChat"
@@ -95,3 +95,9 @@ assert.equal(elements.sendButton.disabled, false, 'a new chat must allow ordinar
         timeout=10,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_google_adk_overlay_names_its_framework():
+    adk = UI_TEMPLATES / "agent-google-adk/ui"
+    assert 'const AGENT_FRAMEWORK = "Google ADK";' in (adk / "app.js").read_text()
+    assert ">Google ADK</p>" in (adk / "index.html").read_text()

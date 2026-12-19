@@ -11,11 +11,17 @@ from typing import Any
 import tomli
 
 from databricks_agentbricks.errors import AgentCliError
-from databricks_agentbricks.projects.types import AgentFramework, parse_framework
+from databricks_agentbricks.projects.types import (
+    AgentFramework,
+    framework_values_phrase,
+    parse_framework,
+)
 
 _CONFIG_PATH = pathlib.Path(".agentbricks/project.toml")
 _SCHEMA_VERSION = 1
-_CUSTOM_SERVER_TEMPLATES = frozenset({"custom-agent-langgraph", "custom-agent-openai"})
+_CUSTOM_SERVER_TEMPLATES = frozenset(
+    {"custom-agent-langgraph", "custom-agent-openai", "custom-agent-google-adk"}
+)
 
 
 @dataclass(frozen=True)
@@ -99,18 +105,19 @@ def _infer_legacy_framework(project: pathlib.Path) -> ProjectMetadata:
         for package, framework in (
             ("databricks-openai", AgentFramework.OPENAI),
             ("databricks-langchain", AgentFramework.LANGGRAPH),
+            ("google-adk", AgentFramework.GOOGLE_ADK),
         )
         if package in packages
     }
     if len(candidates) != 1:
         detail = (
-            "both framework dependencies are present"
+            "several framework dependencies are present"
             if candidates
             else "no framework dependency was found"
         )
         raise AgentCliError(
             f"Could not determine the Agent Bricks framework for {project}: {detail}.",
-            hint="Pass `--framework openai` or `--framework langgraph`.",
+            hint=f"Pass --framework {framework_values_phrase()}.",
         )
     return ProjectMetadata(framework=candidates.pop(), template=None)
 
