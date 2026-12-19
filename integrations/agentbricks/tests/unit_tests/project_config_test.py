@@ -40,6 +40,8 @@ def test_metadata_rejects_unsupported_framework_before_writing(tmp_path: pathlib
     [
         ("databricks-langchain", AgentFramework.LANGGRAPH),
         ("databricks-openai", AgentFramework.OPENAI),
+        ("agent-framework", AgentFramework.MICROSOFT_AGENT_FRAMEWORK),
+        ("agent-framework-core", AgentFramework.MICROSOFT_AGENT_FRAMEWORK),
     ],
 )
 def test_framework_inferred_from_dependencies_is_enum(
@@ -47,3 +49,28 @@ def test_framework_inferred_from_dependencies_is_enum(
 ):
     (tmp_path / "pyproject.toml").write_text(f'[project]\ndependencies = ["{package}>=0.1"]\n')
     assert load_project_metadata(tmp_path).framework is framework
+
+
+@pytest.mark.parametrize(
+    "dependencies",
+    [
+        '["requests"]',
+        '["databricks-openai", "agent-framework-core"]',
+    ],
+)
+def test_undetermined_framework_hint_lists_every_framework(
+    tmp_path: pathlib.Path, dependencies: str
+):
+    (tmp_path / "pyproject.toml").write_text(f"[project]\ndependencies = {dependencies}\n")
+    with pytest.raises(AgentCliError) as error:
+        load_project_metadata(tmp_path)
+    assert error.value.hint == (
+        "Pass `--framework langgraph`, `openai`, or `microsoft-agent-framework`."
+    )
+
+
+def test_microsoft_agent_framework_custom_template_is_custom_server():
+    from databricks_agentbricks.projects.config import is_custom_server_template
+
+    assert is_custom_server_template("custom-agent-microsoft-agent-framework")
+    assert not is_custom_server_template("agent-microsoft-agent-framework")

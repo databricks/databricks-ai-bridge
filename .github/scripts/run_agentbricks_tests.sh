@@ -28,6 +28,10 @@ case "${1:-}" in
     uv run --resolution highest --exact --group tests --extra langgraph --extra openai pytest tests/unit_tests
     PYTHONPATH=src/databricks_agentbricks/templates/agent-openai \
       uv run --no-sync pytest src/databricks_agentbricks/templates/agent-openai/tests
+    # Its mcp>=2 conflicts with the extras above, so it gets its own environment.
+    uv run --resolution highest --exact --group tests --extra microsoft-agent-framework pytest tests/unit_tests
+    PYTHONPATH=src/databricks_agentbricks/templates/agent-microsoft-agent-framework \
+      uv run --no-sync pytest src/databricks_agentbricks/templates/agent-microsoft-agent-framework/tests
     ;;
   suites-fake)
     # `agentbricks dev` runs the app through `databricks apps run-local`, so the CLI must be on PATH.

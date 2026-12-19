@@ -23,9 +23,16 @@ ATTACHMENT = "d" * 32
 TEMPLATES = pathlib.Path(__file__).parents[2] / "src/databricks_agentbricks/templates"
 
 
-@pytest.fixture(params=["langgraph", "openai"])
+_FRAMEWORK_IMPORTS = {
+    "langgraph": "langchain_core.tools",
+    "openai": "agents",
+    "microsoft-agent-framework": "agent_framework",
+}
+
+
+@pytest.fixture(params=list(_FRAMEWORK_IMPORTS))
 def framework(request):
-    pytest.importorskip("langchain_core.tools" if request.param == "langgraph" else "agents")
+    pytest.importorskip(_FRAMEWORK_IMPORTS[request.param])
     return request.param
 
 
@@ -52,18 +59,25 @@ def _binding(name="sales", space_id=SPACE, auth=None):
 
 
 def _tools(framework):
-    return importlib.import_module(f"databricks_agentkit.{framework}").genie_tools()
+    return importlib.import_module(
+        f"databricks_agentkit.{framework.replace('-', '_')}"
+    ).genie_tools()
 
 
 def _schema(native_tool, framework):
     if framework == "langgraph":
         return native_tool.args_schema.model_json_schema()
+    if framework == "microsoft-agent-framework":
+        return native_tool.parameters()
     return native_tool.params_json_schema
 
 
 async def _invoke(native_tool, arguments, framework):
     if framework == "langgraph":
         return await native_tool.ainvoke(arguments)
+    if framework == "microsoft-agent-framework":
+        [content] = await native_tool.invoke(arguments=arguments)
+        return json.loads(content.text)
     from agents.tool_context import ToolContext
 
     payload = json.dumps(arguments)
@@ -179,9 +193,9 @@ async def test_real_native_ask_invokes_fixed_space(framework, project, sdk, conv
 async def test_native_genie_uses_binding_auth_with_request_resolver(framework, project, sdk):
     project(_binding(auth="user"))
     resolver = MagicMock(return_value=sdk[0])
-    tools = importlib.import_module(f"databricks_agentkit.{framework}").genie_tools(
-        workspace_client_for=resolver
-    )
+    tools = importlib.import_module(
+        f"databricks_agentkit.{framework.replace('-', '_')}"
+    ).genie_tools(workspace_client_for=resolver)
 
     result = await _invoke(tools[0], {"question": "How many?", "conversation_id": None}, framework)
 

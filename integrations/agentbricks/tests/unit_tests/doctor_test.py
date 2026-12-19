@@ -54,7 +54,11 @@ def _write_onboarded_project(root: pathlib.Path, framework: str) -> None:
         encoding="utf-8",
     )
     (root / "app.yaml").write_text('command: ["uv", "run", "start-server"]\n', encoding="utf-8")
-    adapter = "checkpointer" if framework == "langgraph" else "session_store"
+    adapter = {
+        "langgraph": "checkpointer",
+        "openai": "session_store",
+        "microsoft-agent-framework": "history_provider",
+    }[framework]
     (root / "runtime").mkdir()
     (root / "runtime" / "main.py").write_text(
         "from databricks_agentkit import DurableAgentServer\n"
@@ -68,12 +72,13 @@ def _write_onboarded_project(root: pathlib.Path, framework: str) -> None:
     )
     (root / "agent").mkdir()
     (root / "agent" / "agent.py").write_text(
-        f"from databricks_agentkit.{framework} import {adapter}\n\nstate = {adapter}()\n",
+        f"from databricks_agentkit.{framework.replace('-', '_')} import {adapter}\n\n"
+        f"state = {adapter}()\n",
         encoding="utf-8",
     )
 
 
-@pytest.mark.parametrize("framework", ["langgraph", "openai"])
+@pytest.mark.parametrize("framework", ["langgraph", "openai", "microsoft-agent-framework"])
 def test_fully_onboarded_framework_reports_success(tmp_path: pathlib.Path, framework: str):
     project = tmp_path / framework
     _write_onboarded_project(project, framework)
@@ -86,7 +91,7 @@ def test_fully_onboarded_framework_reports_success(tmp_path: pathlib.Path, frame
     assert "[fail]" not in result.output
 
 
-@pytest.mark.parametrize("framework", ["langgraph", "openai"])
+@pytest.mark.parametrize("framework", ["langgraph", "openai", "microsoft-agent-framework"])
 def test_fresh_generated_project_reports_success(tmp_path: pathlib.Path, framework: str):
     project = tmp_path / framework
     init_result = CliRunner().invoke(
@@ -108,7 +113,10 @@ def test_plain_repository_is_a_normal_failed_report(tmp_path: pathlib.Path):
     assert "Framework: unknown" in result.output
     assert "[fail] agent_manifest:" in result.output
     assert "not onboarded" in result.output
-    assert "agentbricks init --framework <langgraph|openai> --existing <directory>" in result.output
+    assert (
+        "agentbricks init --framework <langgraph|openai|microsoft-agent-framework> --existing <directory>"
+        in result.output
+    )
     assert "Traceback" not in result.output
 
 
@@ -169,7 +177,7 @@ def test_json_report_has_stable_shape_and_failure_exit_code(tmp_path: pathlib.Pa
         "onboarded": False,
         "checks": report["checks"],
         "summary": {"total": 8, "passed": 0, "failed": 8},
-        "next_step": "agentbricks init --framework <langgraph|openai> --existing <directory>",
+        "next_step": "agentbricks init --framework <langgraph|openai|microsoft-agent-framework> --existing <directory>",
     }
     assert [check["id"] for check in report["checks"]] == [
         "agent_manifest",
@@ -741,7 +749,7 @@ def test_unknown_framework_next_step_requires_explicit_choice(tmp_path: pathlib.
     text_result = CliRunner().invoke(agentbricks, ["doctor", str(tmp_path)])
     json_result = CliRunner().invoke(agentbricks, ["--output", "json", "doctor", str(tmp_path)])
 
-    expected = "agentbricks init --framework <langgraph|openai> --existing <directory>"
+    expected = "agentbricks init --framework <langgraph|openai|microsoft-agent-framework> --existing <directory>"
     assert text_result.exit_code == 1
     assert expected in text_result.output
     assert json_result.exit_code == 1
@@ -867,3 +875,93 @@ def test_deployment_name_failure_with_other_failures_keeps_migration_step(tmp_pa
 
     assert _deployment_name_check(report)["status"] == "fail"
     assert report["next_step"].startswith("agentbricks init --framework")
+
+
+@pytest.mark.parametrize("chat_app", [[], ["--disable-chat-app"]])
+@pytest.mark.parametrize("server", ["agentbricks", "custom"])
+def test_fresh_microsoft_agent_framework_scaffold_reports_framework(
+    tmp_path: pathlib.Path, chat_app: list[str], server: str
+):
+    project = tmp_path / "maf"
+    init_result = CliRunner().invoke(
+        agentbricks,
+        [
+            "init",
+            "--framework",
+            "microsoft-agent-framework",
+            "--server",
+            server,
+            *chat_app,
+            str(project),
+        ],
+    )
+    assert init_result.exit_code == 0, init_result.output
+
+    result = CliRunner().invoke(agentbricks, ["doctor", str(project)])
+
+    assert "Framework: microsoft-agent-framework" in result.output
+    if server == "agentbricks":
+        assert result.exit_code == 0, result.output
+        assert "8/8 checks passed — onboarded" in result.output
+        assert "databricks_agentkit.microsoft_agent_framework adapter" in result.output
+
+
+@pytest.mark.parametrize(
+    "dependency", ["agent-framework>=1.27", "agent-framework-core>=1.27", "Agent_Framework_Core"]
+)
+def test_doctor_infers_microsoft_agent_framework_from_dependencies(
+    tmp_path: pathlib.Path, dependency: str
+):
+    (tmp_path / "pyproject.toml").write_text(
+        f'[project]\nname = "existing"\ndependencies = ["{dependency}"]\n', encoding="utf-8"
+    )
+
+    result = CliRunner().invoke(agentbricks, ["-o", "json", "doctor", str(tmp_path)])
+
+    report = json.loads(result.output)
+    assert report["framework"] == "microsoft-agent-framework"
+    assert report["next_step"] == (
+        "agentbricks init --framework microsoft-agent-framework --existing <directory>"
+    )
+
+
+def test_doctor_infers_microsoft_agent_framework_from_agentbricks_extra(tmp_path: pathlib.Path):
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "existing"\n'
+        'dependencies = ["databricks-agentbricks[microsoft-agent-framework]>=0.15"]\n',
+        encoding="utf-8",
+    )
+
+    result = CliRunner().invoke(agentbricks, ["-o", "json", "doctor", str(tmp_path)])
+
+    assert json.loads(result.output)["framework"] == "microsoft-agent-framework"
+
+
+def test_unknown_framework_messages_list_every_framework(tmp_path: pathlib.Path):
+    _write_onboarded_project(tmp_path, "openai")
+    (tmp_path / "agent.toml").write_text(
+        'schema_version = 1\n\n[agent]\nframework = "crewai"\nserver = "agentbricks"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / ".agentbricks" / "project.toml").write_text(
+        'schema_version = 1\nframework = "crewai"\ntemplate = "x"\n', encoding="utf-8"
+    )
+
+    result = CliRunner().invoke(agentbricks, ["-o", "json", "doctor", str(tmp_path)])
+
+    details = {check["id"]: check["detail"] for check in json.loads(result.output)["checks"]}
+    assert details["agent_manifest"].endswith(
+        "must declare agent.framework as langgraph, openai, or microsoft-agent-framework."
+    )
+    assert details["project_metadata"].endswith(
+        "must declare framework as langgraph, openai, or microsoft-agent-framework."
+    )
+
+
+def test_microsoft_agent_framework_adapter_calls_match_the_template():
+    template = (
+        pathlib.Path(doctor_module.__file__).parents[1]
+        / "templates/agent-microsoft-agent-framework/agent/agent.py"
+    ).read_text()
+    evidence = _python_evidence(template)
+    assert evidence.adapters & doctor_module._FRAMEWORK_ADAPTER_CALLS["microsoft-agent-framework"]
