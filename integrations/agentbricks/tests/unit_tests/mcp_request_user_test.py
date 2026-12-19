@@ -217,8 +217,17 @@ def test_sandbox_reconnect_captures_resolver_and_manifest(adapter, monkeypatch):
 
 @pytest.mark.parametrize("image_uri", [None, "main.images.sandbox:v1"])
 @pytest.mark.parametrize("auth", ["app", "user"])
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        ("create_sandbox", {"name": "custom-image-test"}),
+        ("run_code", {"code": "print('ok')"}),
+        ("run_code", {"sandbox_id": "owned-sandbox", "code": "print('ok')"}),
+        ("delete_sandbox", {"sandbox_id": "owned-sandbox"}),
+    ],
+)
 def test_sandbox_metadata_protects_token_env_policy_for_both_identities(
-    adapter, monkeypatch, auth, image_uri
+    adapter, monkeypatch, auth, image_uri, tool_name, arguments
 ):
     app = SimpleNamespace(config=SimpleNamespace(host="https://workspace"))
     user = SimpleNamespace(config=SimpleNamespace(host="https://workspace"))
@@ -249,8 +258,8 @@ def test_sandbox_metadata_protects_token_env_policy_for_both_identities(
         assert (
             asyncio.run(
                 server.call_tool(
-                    "run_code",
-                    {"code": "print('ok')"},
+                    tool_name,
+                    arguments,
                     meta={
                         "databricks_access_token_included": False,
                         **(
@@ -263,6 +272,8 @@ def test_sandbox_metadata_protects_token_env_policy_for_both_identities(
             )
             is result
         )
+        expected_args = (server, tool_name, arguments) if auth == "user" else (tool_name, arguments)
+        assert call_tool.call_args.args == expected_args
         assert call_tool.call_args.kwargs["meta"] == expected_meta
     else:
         session = SimpleNamespace(
@@ -274,15 +285,14 @@ def test_sandbox_metadata_protects_token_env_policy_for_both_identities(
             yield session
 
         monkeypatch.setattr(adapter, "create_session", create_session)
-        request = SimpleNamespace(
-            server_name="sandbox", name="run_code", args={"code": "print('ok')"}
-        )
+        request = SimpleNamespace(server_name="sandbox", name=tool_name, args=arguments)
         result = asyncio.run(
             adapter._sandbox_interceptor((sandbox,), workspace_client_for=resolver)(
                 request, AsyncMock()
             )
         )
         assert result == "sandbox-result"
+        assert session.call_tool.call_args.args == (tool_name, arguments)
         assert session.call_tool.call_args.kwargs["meta"] == expected_meta
 
 

@@ -13,6 +13,7 @@ from typing import Any, Literal, cast
 import tomlkit
 from tomlkit import TOMLDocument
 from tomlkit.exceptions import ParseError
+from tomlkit.items import Array, Table
 
 from databricks_agentbricks.errors import AgentCliError
 from databricks_agentbricks.projects.types import (
@@ -126,7 +127,10 @@ class Scope:
                 hint=f"Supported scope kinds: {', '.join(sorted(supported_kinds))}.",
             )
         if self.permission not in _SUPPORTED_PERMISSIONS:
-            raise AgentCliError(f"Unsupported sandbox permission {self.permission!r}.")
+            raise AgentCliError(
+                f"Unsupported sandbox permission {self.permission!r}.",
+                hint=f"Supported permissions: {', '.join(sorted(_SUPPORTED_PERMISSIONS))}.",
+            )
         _three_part_name(self.value, f"{self.kind} scope")
 
     @classmethod
@@ -212,10 +216,13 @@ class ToolSpec:
             raise AgentCliError(str(exc)) from exc
         kind = self.source.kind
         if self.auth is not None and self.auth not in ("user", "app"):
-            raise AgentCliError("Tool auth must be 'user' or 'app'.")
+            raise AgentCliError(
+                f"Tool {self.id!r}: auth must be 'user' or 'app', got {self.auth!r}."
+            )
         if kind != "sandbox" and self.policy.databricks_access_token_included:
             raise AgentCliError(
-                "Only sandbox bindings accept policy.databricks_access_token_included."
+                f"Tool {self.id!r}: only sandbox bindings accept "
+                "policy.databricks_access_token_included."
             )
         if kind != "sandbox" and self.environment is not None:
             raise AgentCliError("Only sandbox bindings accept environment.")
@@ -225,26 +232,33 @@ class ToolSpec:
             raise AgentCliError(f"Invalid tool id {self.id!r}.")
         if kind == "sandbox":
             if self.source.service != "system.ai.sandbox":
-                raise AgentCliError("Sandbox tools must bind system.ai.sandbox.")
+                raise AgentCliError(
+                    f"Tool {self.id!r}: sandbox tools must bind system.ai.sandbox, "
+                    f"got {self.source.service!r}."
+                )
         elif kind == "mcp":
             if self.source.service is None:
-                raise AgentCliError("MCP tools require a service.")
+                raise AgentCliError(f"Tool {self.id!r}: MCP tools require a service.")
             _three_part_name(self.source.service, "MCP service")
             if self.policy.downscope:
-                raise AgentCliError("Generic MCP tools do not accept sandbox scopes.")
+                raise AgentCliError(
+                    f"Tool {self.id!r}: generic MCP tools do not accept sandbox scopes."
+                )
         elif kind == "uc_function":
             if self.source.function is None:
-                raise AgentCliError("UC function tools require a function name.")
+                raise AgentCliError(f"Tool {self.id!r}: UC function tools require a function name.")
             _three_part_name(self.source.function, "UC function")
             if self.policy.downscope:
-                raise AgentCliError("UC function tools do not accept sandbox scopes.")
+                raise AgentCliError(
+                    f"Tool {self.id!r}: UC function tools do not accept sandbox scopes."
+                )
         elif kind == "python":
             raise AgentCliError(
                 "Python tools are code-first and cannot be declared in agent.toml.",
                 hint="Remove this entry and wire the tool through framework-native agent code.",
             )
         else:
-            raise AgentCliError(f"Unsupported tool source kind {kind!r}.")
+            raise AgentCliError(f"Tool {self.id!r}: unsupported tool source kind {kind!r}.")
 
     @classmethod
     def sandbox(
@@ -412,16 +426,16 @@ def _tool_from_manifest(value: object) -> ToolSpec:
     if not isinstance(value, Mapping):
         raise AgentCliError("Each agent.toml tool must be a TOML table.")
     value = cast(Mapping[str, Any], value)
+    tool_id = _required_string(value.get("id"), "an id")
     source = value.get("source")
     if not isinstance(source, Mapping):
-        raise AgentCliError("Each agent.toml tool must declare a source table.")
+        raise AgentCliError(f"agent.toml tool {tool_id!r} must declare a source table.")
     source = cast(Mapping[str, Any], source)
-    kind = _required_string(source.get("kind"), "a source kind")
+    kind = _required_string(source.get("kind"), f"a source kind for tool {tool_id!r}")
     policy_value = value.get("policy", {})
     if not isinstance(policy_value, Mapping):
-        raise AgentCliError("Tool policy must be a TOML table.")
+        raise AgentCliError(f"Tool {tool_id!r}: policy must be a TOML table.")
     policy_value = cast(Mapping[str, Any], policy_value)
-    tool_id = _required_string(value.get("id"), "an id")
     try:
         tool_manifest.validate_genie_source(
             tool_id, source, has_downscope="downscope" in policy_value
@@ -430,14 +444,19 @@ def _tool_from_manifest(value: object) -> ToolSpec:
         raise AgentCliError(str(exc)) from exc
     downscope_value = policy_value.get("downscope", [])
     if not isinstance(downscope_value, list):
-        raise AgentCliError("Tool policy downscope must be an array.")
+        raise AgentCliError(f"Tool {tool_id!r}: policy downscope must be an array.")
     if downscope_value and not tool_manifest.SANDBOX_DOWNSCOPE_ENABLED:
         raise AgentCliError(tool_manifest.downscope_unsupported_message(tool_id))
     databricks_access_token_included = policy_value.get("databricks_access_token_included", False)
     if not isinstance(databricks_access_token_included, bool):
-        raise AgentCliError("Tool policy databricks_access_token_included must be a boolean.")
+        raise AgentCliError(
+            f"Tool {tool_id!r}: policy databricks_access_token_included must be a boolean."
+        )
     if kind != "sandbox" and "databricks_access_token_included" in policy_value:
-        raise AgentCliError("Only sandbox bindings accept policy.databricks_access_token_included.")
+        raise AgentCliError(
+            f"Tool {tool_id!r}: only sandbox bindings accept "
+            "policy.databricks_access_token_included."
+        )
     try:
         image_uri = tool_manifest.parse_sandbox_environment(kind, value.get("environment"))
     except tool_manifest.ToolManifestError as exc:
@@ -491,6 +510,48 @@ def _tool_table(spec: ToolSpec) -> Any:
         if spec.environment is not None:
             table.add("environment", _inline_table({"image_uri": spec.environment.image_uri}))
     return table
+
+
+def _tool_inline_table(value: Any) -> Any:
+    # For hand-written `tools = [{...}]` arrays, where a `[[tools]]` table can't go.
+    if isinstance(value, Table):
+        table = tomlkit.inline_table()
+        for key, item in value.value.items():
+            table[key] = _tool_inline_table(item)
+        return table
+    return value
+
+
+def _tool_fields(spec: ToolSpec) -> dict[str, str]:
+    scopes = " ".join(f"{scope.resource}:{scope.permission}" for scope in spec.policy.downscope)
+    values = {
+        "kind": spec.source.kind,
+        "service": spec.source.service,
+        "function": spec.source.function,
+        "space_id": spec.source.space_id,
+        "auth": spec.auth,
+        "scope": scopes or None,
+        "databricks_access_token_included": str(
+            spec.policy.databricks_access_token_included
+        ).lower(),
+    }
+    return {key: "none" if value is None else value for key, value in values.items()}
+
+
+def _tool_conflict(existing: ToolSpec, requested: ToolSpec) -> AgentCliError:
+    old, new = _tool_fields(existing), _tool_fields(requested)
+    fields = [key for key in old if old[key] != new[key]]
+    hint = f"Run `agentbricks tools remove {requested.id}` first, or use --name to add another binding."
+    if not fields:
+        return AgentCliError(
+            f"Tool {requested.id!r} already exists with a different configuration.", hint=hint
+        )
+    return AgentCliError(
+        f"Tool {requested.id!r} already exists with a different {', '.join(fields)} "
+        f"(existing: {', '.join(old[key] for key in fields)}; "
+        f"requested: {', '.join(new[key] for key in fields)}).",
+        hint=hint,
+    )
 
 
 class AgentProject:
@@ -707,24 +768,21 @@ class AgentProject:
                 continue
             if existing == spec:
                 return False
-
-            def _summary(s: ToolSpec) -> str:
-                src = s.source
-                return src.service or src.function or src.space_id or src.kind
-
-            raise AgentCliError(
-                f"Tool id {spec.id!r} already exists with a different configuration "
-                f"(existing: {_summary(existing)}; requested: {_summary(spec)}).",
-                hint="Use --name to add it under a different id, or remove the existing "
-                "tool from agent.toml first.",
-            )
+            raise _tool_conflict(existing, spec)
         raw_tools = self._document.get("tools")
+        if isinstance(raw_tools, Array) and not raw_tools:
+            # An empty `tools = []` can't hold a `[[tools]]` table; replace it with one.
+            self._document.remove("tools")
+            raw_tools = None
         if raw_tools is None:
             raw_tools = tomlkit.aot()
             self._document.append("tools", raw_tools)
         elif not hasattr(raw_tools, "append"):
             raise AgentCliError("agent.toml tools must be an array of tables.")
-        raw_tools.append(_tool_table(spec))
+        if isinstance(raw_tools, Array):
+            raw_tools.append(_tool_inline_table(_tool_table(spec)))
+        else:
+            raw_tools.append(_tool_table(spec))
         self.tools.append(spec)
         return True
 
@@ -737,6 +795,9 @@ class AgentProject:
             raise AgentCliError("agent.toml tools must be an array of tables.")
         del raw_tools[index]
         del self.tools[index]
+        if not raw_tools:
+            # tomlkit renders an empty array of tables as `tools = []`.
+            self._document.remove("tools")
         return True
 
     def bind_memory_store(self, name: str, store_id: str | None = None) -> bool:
@@ -934,6 +995,14 @@ class AgentProject:
         return True
 
     def write(self) -> pathlib.Path:
+        rendered = tomlkit.dumps(self._document)
+        try:
+            tomlkit.parse(rendered)
+        except ParseError as exc:
+            raise AgentCliError(
+                f"Refusing to write invalid agent manifest at {self.path}: {exc}.",
+                hint="The file was not changed. Report this as an agentbricks bug.",
+            ) from exc
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary: pathlib.Path | None = None
         try:
@@ -946,7 +1015,7 @@ class AgentProject:
                 delete=False,
             ) as output:
                 temporary = pathlib.Path(output.name)
-                output.write(tomlkit.dumps(self._document))
+                output.write(rendered)
                 output.flush()
                 os.fsync(output.fileno())
             os.replace(temporary, self.path)

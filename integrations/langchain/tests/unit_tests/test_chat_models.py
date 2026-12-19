@@ -889,13 +889,15 @@ def test_convert_lc_messages_to_responses_api_basic():
     ]
 
     result = _convert_lc_messages_to_responses_api(messages)
+    # Newer langchain-core gives an id-less AIMessage an auto "lc_" id, which the converter prefixes with "msg_".
+    assistant_id = result[2].pop("id")
+    assert assistant_id is None or assistant_id == f"msg_{messages[2].id}"
     expected = [
         {"role": "system", "content": "You are a helpful assistant."},
         {"role": "user", "content": "Hello!"},
         {
             "type": "message",
             "role": "assistant",
-            "id": None,
             "content": [{"type": "output_text", "text": "Hi there!"}],
         },
     ]

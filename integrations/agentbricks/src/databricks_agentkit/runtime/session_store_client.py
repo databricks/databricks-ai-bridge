@@ -2,7 +2,7 @@
 
 Wraps the managed Session Store API (``/api/2.0/agents/session-stores``) — the SDK-agnostic durable
 store for agent session history — with just the calls the LangGraph saver needs: resolve a store,
-get-or-create a session, and append / list / clear its ordered items. Auth/host come from a
+get-or-create a session, and append / list / pop / clear its ordered items. Auth/host come from a
 ``databricks.sdk.WorkspaceClient`` (default credentials).
 
 This is a trimmed stand-in for the first-party ``databricks_agent_client.SessionStoreClient``; when
@@ -97,6 +97,14 @@ class SessionStoreClient:
             page_token = resp.get("next_page_token")
             if not page_token:
                 return
+
+    def pop_item(self, session: Session) -> Optional[SessionItem]:
+        """Atomically remove and return the session's most recent item (None when it has none)."""
+        resp: dict[str, Any] = self._api.do("POST", f"{self._items_path(session)}:pop", body={})  # type: ignore[assignment]
+        item = resp.get("item")
+        if not item:
+            return None
+        return SessionItem(item_id=item.get("item_id", ""), data=item.get("data"))
 
     def clear_items(self, session: Session) -> None:
         self._api.do("POST", f"{self._items_path(session)}:clear", body={})

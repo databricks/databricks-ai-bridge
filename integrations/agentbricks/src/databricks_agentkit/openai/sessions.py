@@ -101,17 +101,9 @@ class DatabricksSessionStore(SessionABC):
         await _run_sync(lambda: self._client.append_items(self._resolve(), items=list(items)))
 
     async def pop_item(self) -> TResponseInputItem | None:
-        # The REST store has no pop; re-list, clear, and re-append all but the last. Only used on the
-        # SDK's best-effort retry rollback, so the extra round-trip is acceptable and rare.
         def _pop() -> TResponseInputItem | None:
-            items = self._read_items()
-            if not items:
-                return None
-            session = self._resolve()
-            self._client.clear_items(session)
-            if items[:-1]:
-                self._client.append_items(session, items=items[:-1])
-            return items[-1]
+            item = self._client.pop_item(self._resolve())
+            return item.data if item is not None else None
 
         return await _run_sync(_pop)
 

@@ -39,6 +39,122 @@ def test_parse_timestamp_millis_and_rfc3339():
     assert timefmt.parse_timestamp("not-a-date") is None
 
 
+NOW = datetime(2026, 8, 15, 12, 0, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize(
+    ("age", "expected"),
+    [
+        (-timedelta(minutes=5), "just now"),
+        (timedelta(0), "just now"),
+        (timedelta(seconds=44), "just now"),
+        (timedelta(seconds=45), "A minute ago"),
+        (timedelta(seconds=119), "A minute ago"),
+        (timedelta(minutes=2), "2 minutes ago"),
+        (timedelta(minutes=59), "59 minutes ago"),
+        (timedelta(minutes=60), "An hour ago"),
+        (timedelta(minutes=119), "An hour ago"),
+        (timedelta(hours=2), "2 hours ago"),
+        (timedelta(hours=23), "23 hours ago"),
+        (timedelta(hours=24), "A day ago"),
+        (timedelta(hours=47), "A day ago"),
+        (timedelta(hours=48), "2 days ago"),
+        (timedelta(days=29), "29 days ago"),
+        (timedelta(days=30), "A month ago"),
+        (timedelta(days=59), "A month ago"),
+        (timedelta(days=60), "2 months ago"),
+        (timedelta(days=200), "7 months ago"),
+        (timedelta(days=364), "12 months ago"),
+        (timedelta(days=365), "A year ago"),
+        (timedelta(days=729), "A year ago"),
+        (timedelta(days=730), "2 years ago"),
+        (timedelta(days=1100), "3 years ago"),
+        (timedelta(days=3835), "11 years ago"),
+    ],
+)
+def test_relative_picks_the_phrase_for_each_age_band(age, expected):
+    assert timefmt.relative(NOW - age, now=NOW) == expected
+
+
+@pytest.mark.parametrize("value", ["", "not-a-date", ["2026-08-15"]])
+def test_relative_shows_a_dash_for_a_missing_or_unparseable_value(value):
+    assert timefmt.relative(value, now=NOW) == "—"
+
+
+def test_relative_accepts_millis_and_rfc3339_values():
+    three_hours_ago = NOW - timedelta(hours=3)
+    millis = int(three_hours_ago.timestamp() * 1000)
+
+    assert timefmt.relative(millis, now=NOW) == "3 hours ago"
+    assert timefmt.relative(str(millis), now=NOW) == "3 hours ago"
+    assert timefmt.relative("2026-08-15T09:00:00Z", now=NOW) == "3 hours ago"
+
+
+def test_relative_without_now_measures_from_the_current_time():
+    # Days of margin keep this independent of how long the test takes to run.
+    assert timefmt.relative(datetime.now(tz=timezone.utc) - timedelta(days=3)) == "3 days ago"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (0, datetime(1970, 1, 1, tzinfo=timezone.utc)),
+        (1_500, datetime(1970, 1, 1, 0, 0, 1, 500_000, tzinfo=timezone.utc)),
+        (1_500.5, datetime(1970, 1, 1, 0, 0, 1, 500_500, tzinfo=timezone.utc)),
+        (1_755_100_000_000, datetime(2025, 8, 13, 15, 46, 40, tzinfo=timezone.utc)),
+        ("1755100000000", datetime(2025, 8, 13, 15, 46, 40, tzinfo=timezone.utc)),
+        ("2026-08-15T01:29:00Z", datetime(2026, 8, 15, 1, 29, tzinfo=timezone.utc)),
+        ("2026-08-15T03:29:00+02:00", datetime(2026, 8, 15, 1, 29, tzinfo=timezone.utc)),
+        ("2026-08-15T01:29:00", datetime(2026, 8, 15, 1, 29, tzinfo=timezone.utc)),
+        (datetime(2026, 8, 15, 1, 29), datetime(2026, 8, 15, 1, 29, tzinfo=timezone.utc)),
+        (
+            datetime(2026, 8, 15, 3, 29, tzinfo=timezone(timedelta(hours=2))),
+            datetime(2026, 8, 15, 1, 29, tzinfo=timezone.utc),
+        ),
+    ],
+)
+def test_parse_timestamp_returns_an_aware_datetime_for_the_same_instant(value, expected):
+    # An aware and a naive datetime never compare equal, so this also pins the naive-as-UTC rule.
+    assert timefmt.parse_timestamp(value) == expected
+
+
+@pytest.mark.parametrize("value", [None, "2026-13-01T00:00:00Z", [1], {"ms": 1}, object()])
+def test_parse_timestamp_returns_none_for_an_unparseable_or_unsupported_value(value):
+    assert timefmt.parse_timestamp(value) is None
+
+
+@pytest.fixture
+def utc_minus_five(monkeypatch):
+    if not hasattr(time, "tzset"):
+        pytest.skip("time.tzset is not available on this platform")
+    # A fixed POSIX zone with no DST, so absolute() renders the same local time on every host.
+    monkeypatch.setenv("TZ", "EST5")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("2026-05-19T22:00:00Z", "May 19, 2026, 05:00 PM"),
+        ("2026-05-02T14:05:00Z", "May 2, 2026, 09:05 AM"),
+        (
+            int(datetime(2026, 1, 1, 4, 30, tzinfo=timezone.utc).timestamp() * 1000),
+            "Dec 31, 2025, 11:30 PM",
+        ),
+    ],
+)
+def test_absolute_formats_the_local_time(utc_minus_five, value, expected):
+    assert timefmt.absolute(value) == expected
+
+
+@pytest.mark.parametrize("value", [None, "", "not-a-date"])
+def test_absolute_shows_a_dash_for_a_missing_or_unparseable_value(value):
+    assert timefmt.absolute(value) == "—"
+
+
 def test_status_pill_colors():
     assert "Active" in render.status_pill("ACTIVE").plain
     assert render.status_pill("ACTIVE").plain.startswith("●")
@@ -470,3 +586,65 @@ def test_progress_done_message_goes_to_stderr_in_json_mode(monkeypatch):
         pass
     assert buf.getvalue() == ""
     assert err_buf.getvalue().splitlines()[-1] == "  Agent compute is running (waited 0s)"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        10**20,
+        -(10**20),
+        float("nan"),
+        float("inf"),
+        "99999999999999999999",
+        "9" * 400,
+        "9" * 5000,
+        "²",
+        "①",
+    ],
+    ids=[
+        "huge",
+        "huge-negative",
+        "nan",
+        "inf",
+        "huge-string",
+        "400-digit-string",
+        "5000-digit-string",
+        "superscript-digit",
+        "circled-digit",
+    ],
+)
+def test_out_of_range_epoch_millis_render_as_a_dash(value):
+    assert timefmt.parse_timestamp(value) is None
+    assert timefmt.relative(value) == "—"
+    assert timefmt.absolute(value) == "—"
+
+
+@pytest.fixture
+def local_zone(monkeypatch):
+    if not hasattr(time, "tzset"):
+        pytest.skip("time.tzset is not available on this platform")
+
+    def use(zone):
+        monkeypatch.setenv("TZ", zone)
+        time.tzset()
+
+    yield use
+    monkeypatch.undo()
+    time.tzset()
+
+
+@pytest.mark.parametrize(
+    ("zone", "value"),
+    [
+        ("EST5", -62_135_596_800_000),
+        ("EST5", "0001-01-01T00:00:00Z"),
+        ("IST-5:30", 253_402_300_799_000),
+        ("IST-5:30", "9999-12-31T23:59:59Z"),
+    ],
+    ids=["year-1-millis-west", "year-1-iso-west", "year-9999-millis-east", "year-9999-iso-east"],
+)
+def test_absolute_shows_a_dash_when_the_local_time_is_out_of_range(local_zone, zone, value):
+    local_zone(zone)
+
+    assert timefmt.parse_timestamp(value) is not None
+    assert timefmt.absolute(value) == "—"

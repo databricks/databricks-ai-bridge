@@ -7,7 +7,9 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 
 import pytest
+from sqlalchemy.exc import OperationalError
 
+import databricks_agentkit.runtime.execution as execution_module
 import databricks_agentkit.runtime.runtime as runtime_module
 from databricks_agentkit.runtime.durability.execution import DurableInvocationExecutor
 from databricks_agentkit.runtime.execution import LocalInvocationExecutor
@@ -892,6 +894,92 @@ async def test_executor_failure_is_persisted_as_terminal_state() -> None:
         "status_code": 500,
         "source": "agent",
     }
+
+
+class FlakyCompleteRuntimeStore(InMemoryRuntimeStore):
+    """Raises the scripted errors from complete() before committing normally."""
+
+    def __init__(self, *errors: Exception) -> None:
+        super().__init__()
+        self.complete_calls = 0
+        self._errors = list(errors)
+
+    async def complete(self, invocation_id: str, attempt: int, response: JsonValue) -> bool:
+        self.complete_calls += 1
+        if self._errors:
+            raise self._errors.pop(0)
+        return await super().complete(invocation_id, attempt, response)
+
+
+async def _answer(request: dict, context: InvocationAttemptContext) -> dict:
+    return {"answer": "done"}
+
+
+@pytest.fixture
+def no_complete_retry_delay(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(execution_module, "_COMPLETE_RETRY_DELAY_SECONDS", 0)
+
+
+@pytest.mark.asyncio
+async def test_transient_store_error_on_complete_still_completes_the_invocation(
+    no_complete_retry_delay: None,
+) -> None:
+    store = FlakyCompleteRuntimeStore(
+        OperationalError("UPDATE invocations", {}, Exception("connection dropped"))
+    )
+    runtime = make_local_runtime(_answer, store)
+    await runtime.start()
+    try:
+        response = await runtime.invoke("session-1", {"input": "hello"})
+        state = await runtime.get_invocation("session-1")
+    finally:
+        await runtime.stop()
+
+    assert response == {"answer": "done"}
+    assert state is not None
+    assert state.status == InvocationStatus.COMPLETED
+    assert state.response == {"answer": "done"}
+    assert store.complete_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_unstorable_response_on_complete_fails_without_retrying(
+    no_complete_retry_delay: None,
+) -> None:
+    store = FlakyCompleteRuntimeStore(
+        ValueError("Out of range float values are not JSON compliant")
+    )
+    runtime = make_local_runtime(_answer, store)
+    await runtime.start()
+    try:
+        with pytest.raises(InvocationFailedError):
+            await runtime.invoke("session-1", {"input": "hello"})
+        state = await runtime.get_invocation("session-1")
+    finally:
+        await runtime.stop()
+
+    assert state is not None
+    assert state.status == InvocationStatus.FAILED
+    assert store.complete_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_store_errors_on_every_complete_retry_fail_the_invocation(
+    no_complete_retry_delay: None,
+) -> None:
+    store = FlakyCompleteRuntimeStore(*(RuntimeError("store down") for _ in range(3)))
+    runtime = make_local_runtime(_answer, store)
+    await runtime.start()
+    try:
+        with pytest.raises(InvocationFailedError):
+            await runtime.invoke("session-1", {"input": "hello"})
+        state = await runtime.get_invocation("session-1")
+    finally:
+        await runtime.stop()
+
+    assert state is not None
+    assert state.status == InvocationStatus.FAILED
+    assert store.complete_calls == 3
 
 
 @pytest.mark.asyncio

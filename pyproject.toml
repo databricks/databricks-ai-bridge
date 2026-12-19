@@ -61,6 +61,7 @@ doc = [
   "databricks-openai",
   "databricks-dspy",
   "databricks-mcp",
+  "databricks-anthropic",
 ]
 lint = [
   "ruff==0.14.10",
