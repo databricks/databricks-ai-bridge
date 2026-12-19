@@ -132,16 +132,6 @@ class _Gateway(BaseHTTPRequestHandler):
 
 @pytest.fixture
 def gateway():
-    _Gateway.requests = []
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Gateway)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield f"http://127.0.0.1:{server.server_port}", _Gateway.requests
-    server.shutdown()
-
-
-@pytest.fixture
-def gateway():
     """An OpenAI-compatible gateway on localhost; yields its base URL and the requests it got."""
     _Gateway.requests = []
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Gateway)

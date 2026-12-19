@@ -16,8 +16,10 @@ from google.adk.runners import Runner  # noqa: E402
 from google.adk.sessions import InMemorySessionService  # noqa: E402
 from google.adk.tools import FunctionTool  # noqa: E402
 from google.genai import types  # noqa: E402
+from google_adk_fixtures import gateway  # noqa: E402, F401
 
 import databricks_agentkit.google_adk.sessions as sessions  # noqa: E402
+from databricks_agentkit.google_adk import chat_model  # noqa: E402
 from databricks_agentkit.google_adk.events import (  # noqa: E402
     approval_message,
     pending_approvals,
@@ -137,6 +139,50 @@ async def test_a_paused_tool_call_survives_a_new_service_instance():
     done = await _service(api).get_session(app_name="agent", user_id="alice", session_id="s-1")
     assert done is not None
     assert pending_approvals(done.events) == []
+
+
+def _get_current_time() -> str:
+    """Return the current time."""
+    return "12:00"
+
+
+@pytest.mark.asyncio
+async def test_replayed_tool_history_reaches_the_gateway_in_a_shape_it_accepts(gateway):
+    # The gateway rejects a `name` on messages and tool_call arguments that aren't a JSON string.
+    url, requests = gateway
+    client = SimpleNamespace(
+        config=SimpleNamespace(host=url, authenticate=lambda: {"Authorization": "Bearer t"})
+    )
+    api = _FakeSessionStoreApi()
+
+    def runner():
+        agent = LlmAgent(
+            name="agent",
+            model=chat_model("system.ai.claude-sonnet-5-5", workspace_client=cast(Any, client)),
+            tools=[FunctionTool(_get_current_time)],
+        )
+        return Runner(
+            app_name="agent", agent=agent, session_service=_service(api), auto_create_session=True
+        )
+
+    await _turn(runner(), types.UserContent("What time is it?"))
+    await _turn(runner(), types.UserContent("And again?"))
+
+    # Turn 1 calls the tool, then answers; turn 2 is rebuilt from the Session Store.
+    assert len(requests) == 3
+    replayed = requests[-1]["body"]["messages"]
+    assert [m["role"] for m in replayed if m["role"] != "system"] == [
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+        "user",
+    ]
+    for request in requests:
+        for message in request["body"]["messages"]:
+            assert "name" not in message, message
+            for call in message.get("tool_calls") or []:
+                assert isinstance(call["function"]["arguments"], str), call
 
 
 @pytest.mark.asyncio

@@ -97,6 +97,17 @@ assert.equal(elements.sendButton.disabled, false, 'a new chat must allow ordinar
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize("template", ["agent-langgraph", "agent-openai", "agent-google-adk"])
+def test_page_links_a_shipped_favicon(template):
+    # Without a linked icon the browser requests /favicon.ico, which 404s and logs a console error.
+    ui = UI_TEMPLATES / template / "ui"
+    icons = re.findall(
+        r'<link rel="icon"[^>]* href="/ui-assets/([^"]+)"', (ui / "index.html").read_text()
+    )
+    assert icons == ["agentbricks-mark.png"]
+    assert (ui / icons[0]).is_file()
+
+
 def test_google_adk_overlay_names_its_framework():
     adk = UI_TEMPLATES / "agent-google-adk/ui"
     assert 'const AGENT_FRAMEWORK = "Google ADK";' in (adk / "app.js").read_text()
