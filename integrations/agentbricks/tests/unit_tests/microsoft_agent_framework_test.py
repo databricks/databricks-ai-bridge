@@ -508,6 +508,29 @@ async def test_databricks_history_provider_round_trips_messages():
     assert store.sessions["s1"].actor_id == "alice"
 
 
+def test_streamed_reply_items_put_reasoning_and_text_before_the_tool_call():
+    # A streamed reply stores text, then the tool call, then the reasoning from the final chunk.
+    reply = Message(
+        role="assistant",
+        contents=[
+            "Let me check.",
+            Content.from_function_call(call_id="c1", name="clock", arguments="{}"),
+            Content.from_text_reasoning(protected_data=json.dumps([_reasoning("Hm.", SIGNATURE)])),
+        ],
+    )
+
+    assert messages.message_items(reply) == [
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Hm."}]}
+            ],
+        },
+        {"role": "assistant", "content": "Let me check."},
+        {"role": "assistant", "content": "", "tool_calls": [{"name": "clock", "args": {}}]},
+    ]
+
+
 @pytest.mark.asyncio
 async def test_read_history_lists_client_items(monkeypatch, manifest):
     from databricks_agentkit.microsoft_agent_framework import read_history

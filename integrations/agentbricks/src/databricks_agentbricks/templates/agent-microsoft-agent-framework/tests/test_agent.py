@@ -242,6 +242,77 @@ async def test_adapter_emits_interrupt_and_tool_messages(gateway):
     assert deltas == ["Sent."]
 
 
+async def test_text_around_a_tool_call_shows_once_in_order_live_and_after_reload(gateway):
+    from runtime import adapter
+
+    from databricks_agentkit.microsoft_agent_framework import read_history
+
+    events = []
+
+    async def emit(event):
+        events.append(event)
+
+    context = SimpleNamespace(
+        session_id=str(uuid4()), invocation_id=str(uuid4()), attempt=1, emit=emit
+    )
+    # Claude's reply: reasoning, text, then a tool call; its reasoning lands on the finishing chunk.
+    reasoning = {
+        "type": "reasoning",
+        "summary": [{"type": "summary_text", "text": "Check the clock.", "signature": "sig"}],
+    }
+    gateway.replies.append(
+        [
+            {"role": "assistant", "content": [reasoning]},
+            {"content": "Let me check the time."},
+            {
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "get_current_time", "arguments": "{}"},
+                    }
+                ]
+            },
+        ]
+    )
+    gateway.text("It is noon.")
+    await adapter.invoke({"messages": [{"role": "user", "content": "time?"}]}, context)
+
+    def shown(items):
+        # What the chat shows, in order: answer text, tool requests, and tool results.
+        rows = []
+        for item in items:
+            if item.get("tool_calls"):
+                rows.append(("call", item["tool_calls"][0]["name"]))
+            elif item["role"] == "tool":
+                rows.append(("result", item["name"]))
+            elif isinstance(item.get("content"), str) and item["content"]:
+                rows.append((item["role"], item["content"]))
+        return rows
+
+    expected = [
+        ("assistant", "Let me check the time."),
+        ("call", "get_current_time"),
+        ("result", "get_current_time"),
+        ("assistant", "It is noon."),
+    ]
+    live = [event for event in events if event["type"] in ("delta", "message")]
+    messages = [event["message"] for event in live if event["type"] == "message"]
+    assert shown(messages) == expected
+    # The first reply's text streams, then its message event closes that draft before the call.
+    first_call = next(i for i, event in enumerate(live) if event.get("message", {}).get("tool_calls"))
+    assert [event["content"] for event in live[:first_call] if event["type"] == "delta"] == [
+        "Let me check the time."
+    ]
+
+    history = await read_history(context.session_id)
+    assert shown([item["data"] for item in history["session_items"]]) == [
+        ("user", "time?"),
+        *expected,
+    ]
+
+
 async def test_recovery_marks_replayed_input(gateway):
     from runtime import adapter
 

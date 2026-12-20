@@ -16,22 +16,37 @@ from agent_framework import Content, Message
 def message_items(
     message: Message, tool_names: dict[str, str] | None = None
 ) -> list[dict[str, Any]]:
-    """Client-facing items for ``message``, in order.
+    """Client-facing items for ``message``: its reasoning first, then text and tools in order.
+
+    A streamed reply stores its reasoning last (it arrives on the finishing chunk), but the chat
+    app shows a reply the way the model wrote it: reasoning, answer text, then the tool calls. Text
+    must come before a tool call, or the app closes the streamed reply at the tool call and shows
+    the text again after it.
 
     ``tool_names`` maps call ids to tool names; pass one dict across a transcript so a tool result
     is labeled with the tool that produced it.
     """
     names = {} if tool_names is None else tool_names
     role = str(message.role or "assistant")
-    items: list[dict[str, Any]] = []
+    items: list[dict[str, Any]] = [
+        {"role": "assistant", "content": reasoning}
+        for content in message.contents
+        if content.type == "text_reasoning" and (reasoning := reasoning_parts(content))
+    ]
     texts: list[str] = []
+
+    def flush_text() -> None:
+        if texts:
+            items.append({"role": role, "content": "".join(texts)})
+            texts.clear()
+
     for content in message.contents:
         if content.type == "text" and content.text:
             texts.append(content.text)
-        elif content.type == "text_reasoning":
-            if reasoning := reasoning_parts(content):
-                items.append({"role": "assistant", "content": reasoning})
-        elif content.type == "function_call":
+            continue
+        if content.type in ("function_call", "function_result"):
+            flush_text()
+        if content.type == "function_call":
             names[str(content.call_id)] = content.name or ""
             items.append(
                 {
@@ -48,8 +63,7 @@ def message_items(
                     "content": result_text(content),
                 }
             )
-    if texts:
-        items.append({"role": role, "content": "".join(texts)})
+    flush_text()
     return items
 
 
