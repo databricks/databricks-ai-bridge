@@ -2,10 +2,11 @@
 
 import json
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import create_autospec
 
 import pytest
 from click.testing import CliRunner
+from databricks.sdk import WorkspaceClient
 
 from databricks_agentbricks.cli.app import agentbricks
 from databricks_agentbricks.clients.api_client_provider import ApiClientProvider
@@ -17,13 +18,11 @@ _PREVIEW = "agent_memory_sessions"
 
 @pytest.fixture
 def workspace(monkeypatch):
-    api = Mock()
-    ws = SimpleNamespace(
-        config=SimpleNamespace(host="https://ws.example/", workspace_id="123"), api_client=api
-    )
+    ws = create_autospec(WorkspaceClient, instance=True)
+    ws.config = SimpleNamespace(host="https://ws.example/", workspace_id="123")
     client = _AgentBricksApiClient(workspace_client=ws)
     monkeypatch.setattr(ApiClientProvider, "get", lambda self: client)
-    return api
+    return ws.api_client
 
 
 @pytest.mark.parametrize("command", ["create", "get", "update"])
