@@ -84,3 +84,23 @@ def test_json_uses_only_store_response(workspace, group):
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout) == store
     assert workspace.do.call_count == 1
+
+
+def test_narrow_terminal_keeps_the_full_url(workspace):
+    store_id = "support-sessions-" + "a" * 35
+    workspace.do.side_effect = [
+        {"name": f"session-stores/{store_id}"},
+        {"flags": {_RESOURCES: True, _PREVIEW: True}},
+    ]
+    result = CliRunner().invoke(
+        agentbricks,
+        ["sessions", "stores", "create", "--name", store_id],
+        terminal_width=80,
+        env={"COLUMNS": "80"},
+    )
+    assert result.exit_code == 0, result.output
+    visible_text = "".join(result.output.replace("│", "").split())
+    assert (
+        f"https://ws.example/ml/agents?o=123&resources=session-store&store=session-stores%2F{store_id}"
+        in visible_text
+    )
