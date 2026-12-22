@@ -225,6 +225,8 @@ A memory store is the managed store that holds this memory; each entry is a smal
 
 Workspace-scoped managed memory stores.
 
+When the workspace supports store details, the text output of `create`, `get`, and `update` includes a **View in Resources** link to that store. JSON output contains the original API response.
+
 | Subcommand | Description |
 | --- | --- |
 | [`memory stores create`](#agentbricks-memory-stores-create) | Create a memory store. |
@@ -931,6 +933,8 @@ This is the short-term, per-conversation counterpart to the cross-conversation m
 #### `agentbricks sessions stores`
 
 Workspace-scoped session stores.
+
+When the workspace supports store details, the text output of `create`, `get`, and `update` includes a **View in Resources** link to that store. JSON output contains the original API response.
 
 | Subcommand | Description |
 | --- | --- |
