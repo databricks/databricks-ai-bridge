@@ -3,14 +3,28 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Literal
 
 import httpx
 from aiohttp import web
 
 from databricks_agentkit.runtime.errors import InvocationError, InvocationFailure, describe_failure
+
+
+def log_failure(
+    stage: Literal["gateway", "mcp_discovery", "mcp_tool"], failure: InvocationFailure | None
+) -> None:
+    # Log neither the exception nor request metadata. Even the URL can identify a private tool.
+    status = failure.error.get("upstream_status", failure.status_code) if failure else None
+    logging.getLogger(__name__).warning(
+        "Claude failure stage=%s status=%s",
+        stage,
+        status if type(status) is int and 100 <= status <= 599 else "unknown",
+    )
 
 
 def turn_error(exc: Exception) -> InvocationError:
@@ -46,6 +60,7 @@ async def messages_gateway(
         except httpx.HTTPError as exc:
             error = turn_error(exc)
             if not failed.done():
+                log_failure("gateway", error.failure)
                 failed.set_result(error)
             return web.Response(status=error.failure.status_code)
 

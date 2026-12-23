@@ -7,7 +7,7 @@ import json
 import re
 import tempfile
 from collections.abc import Awaitable, Callable
-from contextlib import AsyncExitStack, suppress
+from contextlib import suppress
 from typing import Any
 
 from claude_agent_sdk import (
@@ -133,9 +133,8 @@ async def run_turn(
     prompt = json.dumps({"history": history, "question": question}, ensure_ascii=False)
     if len(prompt.encode()) > 128_000:
         raise ValueError("Conversation is too long. Start a new session.")
-    async with AsyncExitStack() as stack:
-        tools = await managed_tools(stack, host, headers)
-        async with messages_gateway(host, headers, model) as (gateway, key, failed):
+    async with messages_gateway(host, headers, model) as (gateway, key, failed):
+        async with managed_tools(host, headers) as tools:
             cli = asyncio.create_task(
                 _run_cli(
                     prompt,

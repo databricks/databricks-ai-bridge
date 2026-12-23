@@ -265,8 +265,14 @@ def test_scoped_manifest(scaffold):
         load_tools(expected_framework="claude")
 
 
+def _stage_logs(caplog):
+    records = [r for r in caplog.records if r.name.startswith("databricks_agentkit.claude")]
+    assert all(r.exc_info is None and r.stack_info is None for r in records)
+    return [r.getMessage() for r in records]
+
+
 @pytest.mark.asyncio
-async def test_broker_pins_one_function():
+async def test_broker_pins_one_function(caplog):
     session = AsyncMock()
     spec = SimpleNamespace(
         name="main__tools__lookup",
@@ -286,6 +292,11 @@ async def test_broker_pins_one_function():
         failure = await client.call_tool("lookup", {"value": "sky"})
     assert failure.isError
     assert failure.content == [TextContent(type="text", text="UC function failed.")]
+    assert _stage_logs(caplog) == ["Claude failure stage=mcp_tool status=500"]
+    session.call_tool.side_effect = None
+    session.call_tool.return_value = SimpleNamespace(isError=True, content=[])
+    assert (await tool.handler({"value": "private"}))["is_error"]
+    assert _stage_logs(caplog)[-1] == "Claude failure stage=mcp_tool status=unknown"
     session.list_tools.return_value.tools.append(spec)
     with pytest.raises(ValueError, match="exactly"):
         await _bind(session, "lookup", "main.tools.lookup")
@@ -576,12 +587,15 @@ async def test_cancel_during_session_append(scaffold, cli, monkeypatch):
         ("gateway_with_tool", 504, 504, "UPSTREAM_TIMEOUT"),
         ("discovery", 429, 429, "UPSTREAM_RATE_LIMITED"),
         ("discovery", 403, 502, "UPSTREAM_ERROR"),
+        ("discovery", None, 504, "UPSTREAM_TIMEOUT"),
+        ("tool", 429, 429, "UPSTREAM_RATE_LIMITED"),
+        ("tool", None, 504, "UPSTREAM_TIMEOUT"),
         ("session", 429, 429, "UPSTREAM_RATE_LIMITED"),
         ("session", 403, 502, "UPSTREAM_ERROR"),
     ],
 )
 async def test_upstream_failure_on_all_invocation_routes(
-    scaffold, cli, monkeypatch, source, status, expected, code
+    scaffold, cli, monkeypatch, caplog, source, status, expected, code
 ):
     if source == "session":
         from databricks_agentkit.claude import _sessions
@@ -596,7 +610,7 @@ async def test_upstream_failure_on_all_invocation_routes(
         monkeypatch.setattr(
             _sessions, "SessionStoreClient", lambda: Mock(set_session_store=lambda _: session)
         )
-    if source in {"gateway_with_tool", "discovery"}:
+    if source in {"gateway_with_tool", "discovery", "tool"}:
         project = AgentProject.load()
         project.add_tool(ToolSpec.uc_function("lookup", function="main.tools.lookup", auth="user"))
         project.write()
@@ -621,11 +635,13 @@ async def test_upstream_failure_on_all_invocation_routes(
                     "serverInfo": {"name": "uc", "version": "1"},
                 }
             else:
-                assert rpc["method"] == "tools/list"
-                if source == "discovery":
+                if source == "discovery" or rpc["method"] == "tools/call":
+                    if status is None:
+                        raise httpx.ReadTimeout("private details")
                     return httpx.Response(
                         status, headers={"Retry-After": "7"}, text="private details"
                     )
+                assert rpc["method"] == "tools/list"
                 result = {
                     "tools": [
                         {
@@ -643,6 +659,9 @@ async def test_upstream_failure_on_all_invocation_routes(
         )
 
     async def model(prompt, *, gateway, token, model, **kwargs):
+        if source == "tool":
+            await kwargs["tools"][0].handler({"value": "private"})
+            raise RuntimeError("private CLI output")
         assert source.startswith("gateway")
         assert bool(kwargs["tools"]) == (source == "gateway_with_tool")
         async with client(trust_env=False) as local:
@@ -675,3 +694,11 @@ async def test_upstream_failure_on_all_invocation_routes(
             json.loads(line[6:]) for line in events.text.splitlines() if line.startswith("data: ")
         ]
         assert frames[-1] == {"type": "run.failed", "error": error}
+        assert "stage" not in error
+        if source == "session":
+            assert not _stage_logs(caplog)
+        else:
+            stage = "gateway" if source.startswith("gateway") else f"mcp_{source}"
+            assert _stage_logs(caplog) == [
+                f"Claude failure stage={stage} status={status or expected}"
+            ]
