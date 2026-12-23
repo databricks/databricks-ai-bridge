@@ -1,12 +1,17 @@
 """Run with python examples/teams.py from an editable AgentKit installation."""
 
+import argparse
 import asyncio
+import os
 import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 from databricks_agentkit.teams import (
     AgentContext,
     CommunicationBackend,
     Envelope,
+    InMemoryCommunication,
     Persona,
     TeamError,
     TeamRuntime,
@@ -73,6 +78,51 @@ async def review_quote(
         return await team.run(main=review, prompt=prompt)
 
 
+@asynccontextmanager
+async def memory(args) -> AsyncIterator[CommunicationBackend]:
+    yield InMemoryCommunication()
+
+
+@asynccontextmanager
+async def lakebase(args) -> AsyncIterator[CommunicationBackend]:
+    from databricks_agentkit.teams.lakebase import LakebaseCommunication
+
+    if not args.schema or not (args.endpoint or args.test_postgres):
+        raise ValueError("Supply --schema and either --endpoint or --test-postgres")
+    if args.test_postgres:
+        from sqlalchemy.ext.asyncio import create_async_engine
+
+        engine = create_async_engine(os.environ["AGENTKIT_TEST_POSTGRES_URL"])
+    else:
+        from databricks_ai_bridge.lakebase import AsyncLakebaseSQLAlchemy
+
+        engine = AsyncLakebaseSQLAlchemy(autoscaling_endpoint=args.endpoint).engine
+    try:
+        backend = LakebaseCommunication(engine, schema=args.schema)
+        await backend.initialize()
+        yield backend
+    finally:
+        await engine.dispose()
+
+
+BACKENDS = {"memory": memory, "lakebase": lakebase}
+
+
+async def demo() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--backend", choices=BACKENDS, default="memory")
+    parser.add_argument("--schema", help="Existing schema for the team_messages table")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--endpoint", help="Lakebase autoscaling endpoint resource path")
+    source.add_argument(
+        "--test-postgres", action="store_true", help="Use AGENTKIT_TEST_POSTGRES_URL"
+    )
+    args = parser.parse_args()
+    async with BACKENDS[args.backend](args) as backend:
+        for prompt in ("Annual plan at $120", "cancel"):
+            answer = await review_quote(prompt, communication=backend)
+            sys.stdout.write(answer + "\n")
+
+
 if __name__ == "__main__":
-    sys.stdout.write(asyncio.run(review_quote("Annual plan at $120")) + "\n")
-    sys.stdout.write(asyncio.run(review_quote("cancel")) + "\n")
+    asyncio.run(demo())

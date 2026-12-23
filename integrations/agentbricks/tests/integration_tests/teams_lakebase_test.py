@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import replace
 
 import pytest
 import pytest_asyncio
@@ -17,6 +18,7 @@ from databricks_agentkit.teams import (
     TeamRuntime,
     TurnFinished,
 )
+from databricks_agentkit.teams._communication import _CommittedSend
 from databricks_agentkit.teams.lakebase import LakebaseCommunication
 
 pytestmark = pytest.mark.asyncio
@@ -37,6 +39,21 @@ def message(mid, attempt="first"):
     sender = AgentRef("parent", "main", "p", "run", attempt)
     recipient = AgentRef("child", "research", "c", "run", attempt)
     return Envelope("run", attempt, mid, sender, recipient, {"body": [mid]}, "question")
+
+
+async def test_fifo_and_deduplication_through_dequeue(mailbox):
+    first, second = message("one"), message("two")
+    receipts = await asyncio.gather(mailbox.send(first), mailbox.send(first))
+    assert receipts == [Receipt("one")] * 2
+    await mailbox.send(second)
+    assert await mailbox.send(first) == Receipt("one")
+    assert await mailbox.receive("child") == first
+    assert await mailbox.send(first) == Receipt("one")
+    with pytest.raises(TeamError, match="conflict"):
+        await mailbox.send(replace(first, body="changed"))
+    await mailbox.send(message("three"))
+    assert await mailbox.receive("child") == second
+    assert await mailbox.receive("child") == message("three")
 
 
 async def test_retry_wakes_waiting_receiver_after_lost_commit_ack(mailbox, monkeypatch):
@@ -95,6 +112,218 @@ async def test_cancel_after_commit_preserves_runtime_fifo(mailbox, postgres_runt
         communication=mailbox,
         max_messages=2,
         timeout=5,
+    )
+    async with runtime.open() as team:
+        await team.run(main=main, prompt="origin")
+        assert not team.delivery_failures
+
+
+async def test_cancel_while_waiting_for_recipient_lock_does_not_admit_mail(mailbox):
+    async with mailbox._transaction("child") as holder:
+
+        async def wait_for_contention():
+            blocked = text("""
+                SELECT 1 FROM pg_locks
+                WHERE locktype = 'advisory' AND NOT granted
+                  AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+            """)
+            while not await holder.scalar(blocked):
+                await asyncio.sleep(0.01)
+
+        sending = asyncio.create_task(mailbox.send(message("cancelled")))
+        await asyncio.wait_for(wait_for_contention(), 2)
+        sending.cancel()
+        done, _ = await asyncio.wait([sending], timeout=2)
+        assert sending in done and sending.cancelled()
+
+    await mailbox.send(message("one"))
+    await mailbox.send(message("two"))
+    assert await mailbox.receive("child") == message("one")
+
+
+async def test_repeated_cancellation_waits_for_commit_cleanup(mailbox, monkeypatch):
+    transaction = mailbox._transaction
+    committed = asyncio.Event()
+    release = asyncio.Event()
+
+    @asynccontextmanager
+    async def pause_after_commit(key):
+        async with transaction(key) as connection:
+            yield connection
+        committed.set()
+        await release.wait()
+
+    first = message("one")
+
+    async def send_first():
+        try:
+            await mailbox.send(first)
+        except asyncio.CancelledError as exc:
+            # Python 3.10 gives the task's awaiter a new cancellation exception.
+            assert type(exc) is asyncio.CancelledError
+            assert exc.args == ("first",)
+            assert isinstance(exc.__cause__, _CommittedSend)
+            assert exc.__cause__.receipt == Receipt(first.id)
+            raise
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mailbox, "_transaction", pause_after_commit)
+        sending = asyncio.create_task(send_first())
+        await asyncio.wait_for(committed.wait(), 2)
+        sending.cancel("first")
+        await asyncio.sleep(0)
+        sending.cancel("second")
+        await asyncio.sleep(0)
+        assert not sending.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await sending
+        assert sending.cancelled()
+
+    assert await mailbox.send(first) == Receipt("one")
+    await mailbox.send(message("two"))
+    assert await mailbox.receive("child") == first
+    assert await mailbox.receive("child") == message("two")
+
+
+async def test_competing_transactions_cannot_exceed_capacity(mailbox):
+    sends = [mailbox.send(message(str(i))) for i in range(10)]
+    results = await asyncio.gather(*sends, return_exceptions=True)
+    accepted = {r.id for r in results if isinstance(r, Receipt)}
+    assert len(accepted) == 2
+    assert sum(isinstance(r, TeamError) and str(r) == "Inbox full" for r in results) == 8
+    assert {(await mailbox.receive("child")).id for _ in range(2)} == accepted
+
+
+async def test_other_owner_and_attempt_cannot_claim_or_erase_mail(mailbox, postgres_runtime_store):
+    other = LakebaseCommunication(
+        postgres_runtime_store.engine, schema=postgres_runtime_store.schema
+    )
+    await mailbox.send(message("one"))
+    with pytest.raises(TeamError, match="owner"):
+        await other.send(message("two"))
+    with pytest.raises(TeamError, match="attempt"):
+        await mailbox.send(message("three", "later"))
+    with pytest.raises(TeamError, match="attempt"):
+        await mailbox.send(replace(message("four"), attempt_id="later"))
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(other.receive("child"), 0.1)
+    await other.close_member("child")
+    assert await mailbox.receive("child") == message("one")
+
+
+async def test_same_recipient_and_id_are_isolated_by_schema(mailbox, postgres_runtime_store):
+    engine = postgres_runtime_store.engine
+    schema = postgres_runtime_store.schema + "_other"
+    async with engine.begin() as conn:
+        await conn.execute(text(f"CREATE SCHEMA {schema}"))
+    try:
+        other = LakebaseCommunication(engine, schema=schema)
+        await other.initialize()
+        await mailbox.send(message("one"))
+        await other.send(replace(message("one"), body="private"))
+        assert (await other.receive("child")).body == "private"
+        await other.close_member("child")
+        assert await mailbox.receive("child") == message("one")
+    finally:
+        async with engine.begin() as conn:
+            await conn.execute(text(f"DROP SCHEMA {schema} CASCADE"))
+
+
+async def test_send_racing_close(mailbox, monkeypatch, postgres_runtime_store):
+    transaction = mailbox._transaction
+    entered, deleted = asyncio.Event(), asyncio.Event()
+
+    @asynccontextmanager
+    async def gated(key):
+        closing = entered.is_set()
+        if not closing:
+            entered.set()
+            await asyncio.wait_for(deleted.wait(), 2)
+        async with transaction(key) as conn:
+            yield conn
+        if closing:
+            # DELETE committed. Keep close_member suspended until the sender exits.
+            deleted.set()
+            done, _ = await asyncio.wait([sending], timeout=2)
+            assert done
+
+    monkeypatch.setattr(mailbox, "_transaction", gated)
+    sending = asyncio.create_task(mailbox.send(message("one")))
+    await asyncio.wait_for(entered.wait(), 2)
+    await mailbox.close_member("child")
+    with pytest.raises(TeamError, match="Inbox closed"):
+        await sending
+    async with postgres_runtime_store.engine.connect() as conn:
+        table = f"{postgres_runtime_store.schema}.team_messages"
+        assert await conn.scalar(text(f"SELECT count(*) FROM {table}")) == 0
+
+
+async def test_empty_receive_is_cancellable_and_close_wakes_a_waiter(mailbox):
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(mailbox.receive("child"), 0.1)
+    waiting = asyncio.create_task(mailbox.receive("child"))
+    await asyncio.sleep(0)
+    await mailbox.send(message("one"))
+    assert await asyncio.wait_for(waiting, 2) == message("one")
+    waiting = asyncio.create_task(mailbox.receive("child"))
+    await asyncio.sleep(0)
+    await mailbox.close_member("child")
+    with pytest.raises(TeamError, match="closed"):
+        await asyncio.wait_for(waiting, 2)
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_runtime_cleans_up_queued_and_delivered_mail(mailbox, postgres_runtime_store, cancel):
+    async def child(ctx, turn):
+        if turn.messages:
+            return turn.messages[0].body
+        return "ready"
+
+    async def main(ctx, turn):
+        ref = await ctx.spawn("worker", "check")
+        assert await ctx.wait(timeout=2) == TurnFinished(ref, ref.turn_id, "completed", "ready")
+        await ctx.send(ref, "follow-up")
+        if cancel:
+            await ctx.cancel(ref)
+        else:
+            assert (await ctx.wait(timeout=2)).result == "follow-up"
+
+    runtime = TeamRuntime(
+        personas={"worker": Persona("", lambda _: child)}, communication=mailbox, timeout=5
+    )
+    async with runtime.open() as team:
+        await team.run(main=main, prompt="origin")
+        assert len(team.delivery_failures) == int(cancel)
+    async with postgres_runtime_store.engine.connect() as conn:
+        table = f"{postgres_runtime_store.schema}.team_messages"
+        assert (await conn.execute(text(f"SELECT count(*) FROM {table}"))).scalar_one() == 0
+
+
+@pytest.mark.parametrize("value", [6.02214076e23, 1e23, "before\x00after"])
+async def test_json_roundtrip_and_retry_preserve_exact_message_values(mailbox, value):
+    original = replace(message("one"), body={"value": value, "count": 1})
+    await mailbox.send(original)
+    assert await mailbox.receive("child") == original
+    reordered = replace(original, body={"count": 1, "value": value})
+    assert await mailbox.send(reordered) == Receipt("one")
+    with pytest.raises(TeamError, match="conflict"):
+        await mailbox.send(replace(original, body={"value": value, "count": True}))
+
+
+@pytest.mark.parametrize("value", [6.02214076e23, 1e23, "before\x00after"])
+async def test_runtime_can_deliver_all_json_values(mailbox, value):
+    async def child(ctx, turn):
+        event = await ctx.wait(timeout=2)
+        return event.body
+
+    async def main(ctx, turn):
+        ref = await ctx.spawn("worker", "check")
+        await ctx.send(ref, value)
+        assert await ctx.wait(timeout=2) == TurnFinished(ref, ref.turn_id, "completed", value)
+
+    runtime = TeamRuntime(
+        personas={"worker": Persona("", lambda _: child)}, communication=mailbox, timeout=5
     )
     async with runtime.open() as team:
         await team.run(main=main, prompt="origin")
