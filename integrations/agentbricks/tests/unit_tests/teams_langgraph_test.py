@@ -95,6 +95,63 @@ async def test_parent_waits_in_parallel_and_only_returns_final_text():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_signed_reasoning_replayed_after_tool_call(monkeypatch, wrapped):
+    from unittest.mock import AsyncMock
+
+    pytest.importorskip("databricks_langchain", reason="Requires databricks-agentbricks[langgraph]")
+    from databricks_langchain import ChatDatabricks
+    from openai.types.chat import ChatCompletion
+
+    from databricks_agentkit.langgraph.messages import gateway_messages
+
+    class WrappedChat(ChatDatabricks):
+        def _prepare_inputs(self, messages, *args, **kwargs):
+            return super()._prepare_inputs(gateway_messages(messages), *args, **kwargs)
+
+    blocks = [
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "", "signature": "sig"}]}
+    ]
+    call = {"id": "1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+
+    def response(content, calls):
+        message = {"role": "assistant", "content": content, "tool_calls": calls}
+        return ChatCompletion.model_validate(
+            {
+                "id": "reply",
+                "created": 0,
+                "model": "claude",
+                "object": "chat.completion",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "tool_calls" if calls else "stop",
+                        "message": message,
+                    }
+                ],
+            }
+        )
+
+    client = AsyncMock()
+    complete = client.chat.completions.create
+    complete.side_effect = [response(json.dumps(blocks), [call]), response("public", [])]
+    monkeypatch.setattr(ChatDatabricks, "async_client", client)
+    chat = WrappedChat if wrapped else ChatDatabricks
+    model = chat.model_construct(model="claude", extra_params={})
+    factory = create_runner(model=model, tools=[lookup])
+
+    async def main(ctx, turn):
+        return await factory(ctx.state)(ctx, turn)
+
+    async with TeamRuntime(personas={}).open() as team:
+        assert await team.run(main=main, prompt="start") == "public"
+
+    assistant, result = complete.await_args.kwargs["messages"][-2:]
+    assert assistant["content"] == blocks
+    assert assistant["tool_calls"][0]["id"] == result["tool_call_id"] == "1"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("durable", [False, True])
 async def test_same_model_children_have_private_history_and_no_parent_grants(monkeypatch, durable):
     model = RecordingModel(responses=[AIMessage(text) for text in ("one", "two", "three")])
