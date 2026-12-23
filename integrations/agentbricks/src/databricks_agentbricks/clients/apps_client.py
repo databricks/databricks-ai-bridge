@@ -530,15 +530,25 @@ class AppsClient:
             self._raise_app_change_failed(name, f"Could not update deployment '{name}'.", result)
         return result.stdout or ""
 
-    def sync_source(self, name: str, source_dir, ws_path: str) -> None:
-        """Upload the local agent source to the app's workspace path."""
-        # Don't ship uv.lock: it pins exact package URLs from whatever index the developer's machine
-        # resolved against (often an internal proxy). The Apps build must resolve against its own
-        # configured index, so let it lock fresh in-sandbox instead of inheriting the local lock.
+    def sync_source(
+        self, name: str, source_dir, ws_path: str, *, include_lock: bool = False
+    ) -> None:
+        """Upload the local agent source to the app's workspace path.
+
+        By default ``uv.lock`` is not shipped: it pins exact package URLs from whatever index
+        the developer's machine resolved against (often an internal proxy), so the Apps build
+        locks fresh against its own configured index. With ``include_lock`` the caller asserts
+        the lock only references indexes the Apps build can reach, and it is uploaded so the
+        app installs the locked versions (e.g. ``uv run --frozen``).
+        """
         # `.agentbricks/` holds local state (the deploy log and state file among it), never source.
         # Output is relayed to stderr so `-o json` stdout stays a single document.
+        # `--include` is explicit because sync honours `.gitignore`: merely dropping the
+        # `--exclude` would still skip a Git-ignored lock. The caller additionally uploads
+        # the lock itself, so inclusion does not depend on sync's ignore handling.
+        lock_args = ["--include", "uv.lock"] if include_lock else ["--exclude", "uv.lock"]
         self._run(
-            ["sync", str(source_dir), ws_path, "--exclude", "uv.lock", "--exclude", ".agentbricks"],
+            ["sync", str(source_dir), ws_path, *lock_args, "--exclude", ".agentbricks"],
             self._profile,
             to_stderr=True,
             action=f"Could not upload the agent source for '{name}'.",

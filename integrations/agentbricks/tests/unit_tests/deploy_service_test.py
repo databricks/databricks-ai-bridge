@@ -689,7 +689,7 @@ env:
     deployment_fixture.app.resolve_workspace_path.side_effect = (
         lambda *args: phases.append("workspace") or "/Workspace/custom"
     )
-    deployment_fixture.app.sync_source.side_effect = lambda *args: phases.append("sync")
+    deployment_fixture.app.sync_source.side_effect = lambda *args, **kwargs: phases.append("sync")
     deployment_fixture.app.wait_for_compute.side_effect = lambda *args: phases.append("wait")
 
     result = deployment_fixture.service.deploy(
@@ -934,14 +934,20 @@ def _app_provisioner_for_test() -> SimpleNamespace:
     apps = Mock(spec=AppsClient)
     apps.create.return_value = "App compute"
     apps.wait_for_active.return_value = False
+    workspace = Mock()
+    provider = Mock(spec=ApiClientProvider)
+    provider.get.return_value = SimpleNamespace(
+        workspace_client=SimpleNamespace(workspace=workspace)
+    )
     reporter = Mock(spec=Reporter)
     reporter.progress.return_value = nullcontext()
     return SimpleNamespace(
         apps=apps,
         reporter=reporter,
+        workspace=workspace,
         provisioner=AppProvisioner(
             apps,
-            Mock(spec=ApiClientProvider),
+            provider,
             Mock(),
             reporter,
         ),
@@ -1142,11 +1148,70 @@ def test_app_provisioner_splits_sync_from_rollout():
     harness.provisioner.roll_out(ctx, "/Workspace/demo")
 
     harness.apps.sync_source.assert_called_once_with(
-        DeploymentName("agent-bricks-demo"), pathlib.Path("."), "/Workspace/demo"
+        DeploymentName("agent-bricks-demo"),
+        pathlib.Path("."),
+        "/Workspace/demo",
+        include_lock=False,
     )
+    # Opting out removes a lock an earlier --include-lock deploy may have uploaded.
+    harness.workspace.delete.assert_called_once_with("/Workspace/demo/uv.lock")
     harness.apps.deploy.assert_called_once_with(
         DeploymentName("agent-bricks-demo"), "/Workspace/demo"
     )
+
+
+def _lock_context(source_dir: pathlib.Path) -> ResourceContext:
+    return ResourceContext(
+        project=ProjectContext(
+            source_dir=source_dir,
+            name=DeploymentName("agent-bricks-demo"),
+            agent_project=None,
+        ),
+        memory_store=None,
+        session_store=None,
+        experiment_name=None,
+        deployment_exists=False,
+    )
+
+
+def test_app_provisioner_include_lock_uploads_lock_directly(tmp_path):
+    # Sync honours .gitignore, so the lock is also uploaded explicitly: a
+    # Git-ignored uv.lock still reaches the workspace.
+    (tmp_path / "uv.lock").write_bytes(b"version = 1\n")
+    harness = _app_provisioner_for_test()
+
+    harness.provisioner.sync_source(_lock_context(tmp_path), "/Workspace/demo", include_lock=True)
+
+    harness.apps.sync_source.assert_called_once_with(
+        DeploymentName("agent-bricks-demo"), tmp_path, "/Workspace/demo", include_lock=True
+    )
+    (path, content), kwargs = harness.workspace.upload.call_args
+    assert path == "/Workspace/demo/uv.lock"
+    assert content.read() == b"version = 1\n"
+    assert kwargs["overwrite"] is True
+    harness.workspace.delete.assert_not_called()
+
+
+def test_app_provisioner_include_lock_without_lock_fails_before_sync(tmp_path):
+    harness = _app_provisioner_for_test()
+
+    with pytest.raises(AgentCliError, match="no uv.lock"):
+        harness.provisioner.sync_source(
+            _lock_context(tmp_path), "/Workspace/demo", include_lock=True
+        )
+
+    harness.apps.sync_source.assert_not_called()
+    harness.workspace.upload.assert_not_called()
+
+
+def test_app_provisioner_opt_out_tolerates_no_stale_lock(tmp_path):
+    harness = _app_provisioner_for_test()
+    harness.workspace.delete.side_effect = NotFound("no lock")
+
+    harness.provisioner.sync_source(_lock_context(tmp_path), "/Workspace/demo")
+
+    harness.workspace.delete.assert_called_once_with("/Workspace/demo/uv.lock")
+    harness.workspace.upload.assert_not_called()
 
 
 def test_app_provisioner_ensure_app_ready_is_only_for_request_user_apps():

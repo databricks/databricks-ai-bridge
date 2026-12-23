@@ -116,7 +116,12 @@ def _real_auth_deploy_harness(tmp_path, sdk_apps):
     provider.get.return_value = SimpleNamespace(
         host="https://workspace.example",
         current_user="james@example.com",
-        workspace_client=object(),
+        workspace_client=SimpleNamespace(
+            workspace=SimpleNamespace(
+                delete=lambda path: None,
+                upload=lambda *args, **kwargs: None,
+            )
+        ),
     )
     reporter = Mock(spec=Reporter)
     reporter.progress.return_value = nullcontext()
