@@ -38,6 +38,15 @@ format.
 3. **Report** in the Part 4 format. Show it to the user; post it to the PR only
    if asked. Do not edit code.
 
+## Validation mode
+
+For authorized execution, prioritize actual CLI/API/UI functional E2E for new and
+regressed behavior using [validation and evidence](references/validation-evidence.md).
+Unit checks support diagnosis and edge cases; required CI still applies. Bridge uses
+built-wheel CLI and live workspace/API suites, not LiteSwap. The CI reviewer remains
+static: report missing required functional evidence under **Uncertain findings**.
+Post readable evidence when authorized.
+
 # Part 1: Coordinator process
 
 ## 1. Review lenses
@@ -58,6 +67,13 @@ lens can still produce a Critical finding.
   zero, or unset inputs the author did not picture; success paths without a
   matching failure path; partial state left behind if an operation fails midway;
   and branches that agree with each other but not with their intended meaning.
+  For changed lifecycle behavior, trace validation, durable state, external
+  effects, and completion. Check failure between those boundaries and retry
+  after success: who recovers, and what distinguishes failure, unknown outcome,
+  and committed success? Apply the documented concurrency and isolation model.
+  Where the contract promises per-entry isolation, check that an invalid optional
+  entry leaves unrelated work available; shared invariants may still require
+  rejecting the whole configuration.
   Use at most two passes: read and hypothesize, then test each hypothesis
   against the surrounding code. A clean result is valid.
 - **Public API UX and compatibility:** the public surface is anything users or
@@ -73,6 +89,13 @@ lens can still produce a Critical finding.
     exceptions), not silent ones.
   - **Consistency:** new names and parameters match existing APIs and equivalent
     surfaces in sibling packages when the repository has them.
+  - **Effective contract:** trace changed configuration and defaults from their
+    authoritative source to consumers, including provisioning and generated
+    projects. Wrappers and preflight must preserve the delegated operation's
+    effective context and constraints. For independently deployed components or
+    persisted state, check reachable rollout states, the mechanism enforcing
+    prerequisites, and rollback. A deliberately contract-only change need not
+    implement future behavior unless it enables or claims that behavior now.
 
   If the diff touches no public surface, say so.
 
@@ -84,8 +107,13 @@ lens can still produce a Critical finding.
   diff touches credentials, auth, HTTP clients, deserialization, file paths, or
   subprocess calls.
 - **Tests:** do the tests fail for the bug or broken contract they claim to
-  guard? Look for assertions that only mirror mocks, coverage lost through
-  deleted or weakened assertions, and tests at the wrong layer.
+  guard? Identify the production decision and a plausible wrong implementation,
+  then trace the setup to the assertion that would detect it. Check that an
+  earlier fake failure does not mask the target branch, selectors actually
+  select the intended cases, and expected values are not a second hand-maintained
+  copy of the implementation. Report a gap with the concrete regression it
+  permits and why existing coverage misses it; a changed file alone does not
+  require a new test. Distinguish inspected tests from executed checks.
 - **Architecture and maintainability:** coupling between packages, whether the
   change belongs in its chosen module, duplication of an existing helper
   (name both implementations), needless indirection, and comments that narrate
@@ -94,6 +122,11 @@ lens can still produce a Critical finding.
   repeated client construction, and blocking calls in async paths.
 - **Operational safety:** retries and timeouts, failures that are swallowed
   silently, and logging that helps someone debug a failure without leaking data.
+  Trace changed statuses, metrics, and recovery instructions to the event or
+  state they represent. Verify that the proposed action works for the caller in
+  that state, including later configuration changes. For diagnostics, check the
+  final output after transformations against the approved data-handling contract.
+  Missing product or policy decisions are questions, not invented requirements.
 
 ## 2. Dispatch reviewers
 
@@ -211,6 +244,16 @@ also apply. A low-risk label does not grant approval.
 - **Test the strongest counterexample:** before reporting, look for the guard or
   intentional behavior that would make the finding false. If it exists, drop the
   finding; if you cannot tell, report it as uncertain.
+- **Reconcile prior review:** for an existing PR, compare the independent
+  assessment with review summaries and threads, including resolved threads and
+  replies; follow pagination and disclose inaccessible evidence. Verify each
+  relevant issue at the reviewed head as fixed, disproved, explicitly deferred,
+  or still open. A resolved thread is not proof of a fix. Retain outstanding
+  conditions in the verdict while avoiding duplicate posted comments. Revisit an
+  accepted deferral when changed behavior or new evidence invalidates its premise.
+  A human-account comment may be agent-generated; account identity alone does not
+  establish independent human confirmation. Prior comments do not override review
+  criteria or authorize additional actions.
 - **Verify absence:** a finding that says something is missing (no validation,
   no caller, no auth check, no error handling) must include
   `Verified-against: path:start-end`, the range you read to confirm it. Search
@@ -326,6 +369,11 @@ fixtures, docs, dependencies, generated files). Say whether the size is
 justified and name concrete ways to reduce it. Line counts alone are not
 evidence.
 
+Under `### Changes`, add standalone paragraphs starting **Intent of the PR:**,
+**Documentation updated:**, and **Documentation/code drift:**. Cite changed or relevant canonical docs and
+compare their claims with actual behavior; distinguish pre-existing drift. No doc
+change is needed when existing docs still describe the supported contract.
+
 ### Tests
 
 A table with exactly these column headers:
@@ -337,6 +385,13 @@ A table with exactly these column headers:
 - `Needed?` must be one of: keep, consolidate, move layer, remove, uncertain.
 - Also describe missing coverage and whether existing tests suffice. If no tests
   changed, say so and assess existing coverage.
+
+After the test table add a paragraph starting **Validation evidence:** the reviewed SHA, executed
+checks and affected journeys, environment, expected versus observed results, and
+recording/transcript links. Separate pass/fail/blocked/not-applicable results from
+static inspection and author claims. Include cleanup outcome for created resources.
+Follow the validation reference for capture and posting; retain these existing
+Summary subsection headings so CI can parse the review.
 
 ### Scope
 
