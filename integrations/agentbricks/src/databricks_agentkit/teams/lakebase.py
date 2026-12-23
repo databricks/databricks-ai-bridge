@@ -46,6 +46,7 @@ class LakebaseCommunication:
         self._owner = uuid4().hex
         self._max_inbox = max_inbox
         self._signals: dict[AgentId, asyncio.Event] = {}
+        self._closing: set[asyncio.Event] = set()
 
     @asynccontextmanager
     async def _transaction(self, key: str) -> AsyncIterator[AsyncConnection]:
@@ -74,6 +75,12 @@ class LakebaseCommunication:
                         PRIMARY KEY (recipient, position),
                         UNIQUE (run_id, attempt_id, message_id)
                     )
+                """)
+            )
+            await connection.execute(
+                text(f"""
+                    CREATE INDEX IF NOT EXISTS team_messages_pending
+                    ON {self._table} (recipient, position) WHERE NOT delivered
                 """)
             )
 
@@ -108,17 +115,21 @@ class LakebaseCommunication:
         }
         async with AsyncExitStack() as transaction:
             connection = await transaction.enter_async_context(self._transaction(recipient))
-            if self._signals.get(recipient) is not signal:
+            if self._signals.get(recipient) is not signal or signal in self._closing:
                 raise TeamError("Inbox closed")
             row = (
                 await connection.execute(
                     text(f"""
                     SELECT owner_id, run_id, attempt_id,
-                           count(*) FILTER (WHERE NOT delivered) AS pending,
-                           bool_or(message_id = :message AND envelope = :payload) AS duplicate
+                           (SELECT count(*) FROM {self._table}
+                            WHERE recipient = :recipient AND NOT delivered) AS pending,
+                           EXISTS (SELECT 1 FROM {self._table}
+                                   WHERE run_id = :run AND attempt_id = :attempt
+                                     AND message_id = :message AND recipient = :recipient
+                                     AND envelope = :payload) AS duplicate
                     FROM {self._table}
                     WHERE recipient = :recipient
-                    GROUP BY owner_id, run_id, attempt_id
+                    ORDER BY position LIMIT 1
                 """),
                     params,
                 )
@@ -200,12 +211,20 @@ class LakebaseCommunication:
         signal = self._signals.get(recipient)
         if signal is None:
             return
-        async with self._transaction(recipient) as connection:
-            await connection.execute(
-                text(
-                    f"DELETE FROM {self._table} WHERE recipient = :recipient AND owner_id = :owner"
-                ),
-                {"recipient": recipient, "owner": self._owner},
-            )
-        self._signals.pop(recipient, None)
-        signal.set()
+        try:
+            async with self._transaction(recipient) as connection:
+                if self._signals.get(recipient) is not signal:
+                    return
+                # The database releases its lock before the connection returns to the pool.
+                self._closing.add(signal)
+                await connection.execute(
+                    text(f"""
+                        DELETE FROM {self._table}
+                        WHERE recipient = :recipient AND owner_id = :owner
+                    """),
+                    {"recipient": recipient, "owner": self._owner},
+                )
+            self._signals.pop(recipient, None)
+            signal.set()
+        finally:
+            self._closing.discard(signal)
