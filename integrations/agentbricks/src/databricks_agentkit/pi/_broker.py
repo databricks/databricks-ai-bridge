@@ -110,6 +110,9 @@ class _GatewayReply:
     """Translate one streamed gateway response to the text deltas Pi understands."""
 
     def __init__(self) -> None:
+        # Request-local diagnostics must never include values supplied by Pi or the gateway.
+        self.stage = "model request"
+        self.follow_up = False
         self.call_id: str | None = None
         self.signed: list[dict[str, Any]] = []
         self._summary: list[str] = []
@@ -139,6 +142,7 @@ class _GatewayReply:
     def translate(self, line: bytes) -> bytes:
         if not line.startswith(b"data:") or line[5:].strip() == b"[DONE]":
             return line
+        self.stage = "SSE parsing"
         event = json.loads(line[5:])
         changed = False
         choices = event.get("choices") or []
@@ -147,8 +151,10 @@ class _GatewayReply:
         for choice in choices:
             delta = choice.get("delta") or {}
             if calls := delta.get("tool_calls"):
+                self.stage = "tool assembly"
                 self.call_id = self.call_id or calls[0].get("id")
             if isinstance(content := delta.get("content"), list):
+                self.stage = "SSE content translation"
                 delta["content"] = self._text(content)
                 changed = True
         return b"data: " + json.dumps(event).encode() + b"\n" if changed else line
@@ -179,11 +185,13 @@ class _Broker:
         ):
             raise web.HTTPUnauthorized()
         self.remaining -= 1
+        reply = _GatewayReply()
         try:
             if self.remaining < 0 or self.failure:
                 raise ValueError
             data = await request.json()
             if request.path == "/tool":
+                reply.stage = "tool execution"
                 fn = self.functions[data["name"]]
                 args = data["args"]
                 if not isinstance(args, dict):
@@ -195,23 +203,27 @@ class _Broker:
                 if len(text) > 32768:
                     raise ValueError
                 return web.Response(text=text)
-            return await self._chat(request, data)
+            return await self._chat(request, data, reply)
         except Exception as exc:
             if not self.failure:
                 _logger.warning(
-                    "Pi relay failed during %s",
-                    "tool execution" if request.path == "/tool" else "model request",
+                    "Pi relay failed during %s%s",
+                    reply.stage,
+                    " (tool follow-up)" if reply.follow_up else "",
                 )
                 self.failure = safe_failure(exc)
             raise web.HTTPBadRequest(text="Pi request failed.") from None
 
-    async def _chat(self, request: web.Request, data: dict[str, Any]) -> web.StreamResponse:
+    async def _chat(
+        self, request: web.Request, data: dict[str, Any], reply: _GatewayReply
+    ) -> web.StreamResponse:
         if data["model"] != self.model or data["stream"] is not True:
             raise ValueError
         messages = data["messages"]
         for message in messages:
             if message.get("role") != "assistant" or not (calls := message.get("tool_calls")):
                 continue
+            reply.stage = "tool replay"
             content = message.get("content")
             if signed := self._signed.get(calls[0]["id"]):
                 parts = [{"type": "text", "text": content}] if content else []
@@ -219,6 +231,8 @@ class _Broker:
             elif not content and "claude" in self.model.lower():
                 # Claude rejects an empty assistant message even when it calls a tool.
                 message["content"] = " "
+            reply.follow_up = True
+        reply.stage = "tool validation"
         offset = int(messages[0]["role"] in {"system", "developer"})
         body = {
             "messages": [*messages[:offset], *self.history, *messages[offset:]],
@@ -234,11 +248,13 @@ class _Broker:
             ]
         elif data.get("tools"):
             raise ValueError
+        reply.stage = "model authentication"
         url = self.client.config.host.rstrip("/") + "/ai-gateway/mlflow/v1/chat/completions"
         headers = {
             **workspace_headers(),
             **await asyncio.to_thread(self.client.config.authenticate),
         }
+        reply.stage = "model transport"
         async with ClientSession(timeout=ClientTimeout(total=75)) as session:
             async with session.post(
                 url, headers=headers, json=body, allow_redirects=False
@@ -247,14 +263,19 @@ class _Broker:
                     raise GatewayError(response.status, response.headers.get("Retry-After"))
                 if response.content_type != "text/event-stream":
                     raise GatewayError(502)
+                reply.stage = "SSE delivery"
                 stream = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
                 await stream.prepare(request)
-                reply = _GatewayReply()
+                reply.stage = "SSE read"
                 async for line in _gateway_lines(response.content):
                     translated = reply.translate(line)
                     if reply.call_id and reply.signed:
+                        reply.stage = "tool assembly"
                         self._signed[reply.call_id] = reply.signed
+                    reply.stage = "SSE delivery"
                     await stream.write(translated)
+                    reply.stage = "SSE read"
+                reply.stage = "SSE delivery"
                 await stream.write_eof()
                 return stream
 

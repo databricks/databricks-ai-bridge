@@ -160,6 +160,61 @@ async def test_gateway_lines_bound_the_entire_response():
                     pass
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case,stage",
+    [
+        ("transport", "model transport"),
+        ("event", "SSE parsing"),
+        ("call", "tool assembly"),
+        ("replay", "tool replay"),
+        ("followup", "model transport (tool follow-up)"),
+    ],
+)
+async def test_relay_failure_logs_only_fixed_stage(case, stage, caplog):
+    private = "private-sentinel"
+
+    async def chat(request):
+        if case == "event":
+            return web.Response(text="data: " + private + "\n\n", content_type="text/event-stream")
+        if case == "call":
+            event = {"choices": [{"delta": {"tool_calls": [private]}}]}
+            return web.Response(
+                text=f"data: {json.dumps(event)}\n\n", content_type="text/event-stream"
+            )
+        return web.Response(status=400, text=private)
+
+    gateway = web.Application()
+    gateway.router.add_post("/ai-gateway/mlflow/v1/chat/completions", chat)
+    async with test_utils.TestServer(gateway) as server:
+        config = SimpleNamespace(
+            host=str(server.make_url("/")), authenticate=lambda: {"Authorization": private}
+        )
+        broker = _broker._Broker(Mock(config=config), MODEL, [], {})
+        messages: list[dict[str, object]] = [{"role": "user", "content": private}]
+        if case in ("replay", "followup"):
+            call = {"id": private} if case == "followup" else {"name": private}
+            messages.append({"role": "assistant", "tool_calls": [call]})
+            messages.append({"role": "tool", "content": private})
+        data = {"model": MODEL, "stream": True, "messages": messages}
+        # A mocked downstream writer lets us inspect failures after SSE headers were sent.
+        payload = Mock(readany=AsyncMock(side_effect=[json.dumps(data).encode(), b""]))
+        request = test_utils.make_mocked_request(
+            "POST",
+            "/chat/completions",
+            headers={"Authorization": "Bearer " + broker.token, "Content-Type": "application/json"},
+            payload=payload,
+        )
+        with pytest.raises(web.HTTPBadRequest):
+            await broker.handle(request)
+
+    assert broker.failure is not None
+    assert f"Pi relay failed during {stage}" in caplog.messages
+    for secret in (private, broker.token):
+        assert secret not in caplog.text
+        assert secret not in str(broker.failure.failure.error)
+
+
 def test_gateway_reply_keeps_signed_content_out_of_pi():
     reply = _broker._GatewayReply()
 
