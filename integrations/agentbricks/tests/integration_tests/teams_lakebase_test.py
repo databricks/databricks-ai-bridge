@@ -18,6 +18,7 @@ from databricks_agentkit.teams import (
     TeamRuntime,
     TurnFinished,
 )
+from databricks_agentkit.teams._communication import _CommittedSend
 from databricks_agentkit.teams.lakebase import LakebaseCommunication
 
 pytestmark = pytest.mark.asyncio
@@ -153,9 +154,21 @@ async def test_repeated_cancellation_waits_for_commit_cleanup(mailbox, monkeypat
         await release.wait()
 
     first = message("one")
+
+    async def send_first():
+        try:
+            await mailbox.send(first)
+        except asyncio.CancelledError as exc:
+            # Python 3.10 gives the task's awaiter a new cancellation exception.
+            assert type(exc) is asyncio.CancelledError
+            assert exc.args == ("first",)
+            assert isinstance(exc.__cause__, _CommittedSend)
+            assert exc.__cause__.receipt == Receipt(first.id)
+            raise
+
     with monkeypatch.context() as patch:
         patch.setattr(mailbox, "_transaction", pause_after_commit)
-        sending = asyncio.create_task(mailbox.send(first))
+        sending = asyncio.create_task(send_first())
         await asyncio.wait_for(committed.wait(), 2)
         sending.cancel("first")
         await asyncio.sleep(0)
@@ -163,10 +176,9 @@ async def test_repeated_cancellation_waits_for_commit_cleanup(mailbox, monkeypat
         await asyncio.sleep(0)
         assert not sending.done()
         release.set()
-        with pytest.raises(asyncio.CancelledError, match="first") as cancelled:
+        with pytest.raises(asyncio.CancelledError):
             await sending
-        # asyncio.timeout checks the exact cancellation type.
-        assert type(cancelled.value) is asyncio.CancelledError
+        assert sending.cancelled()
 
     assert await mailbox.send(first) == Receipt("one")
     await mailbox.send(message("two"))
@@ -310,6 +322,11 @@ async def test_cancellation_during_failed_commit_bypasses_retry_handler(
     async def send_with_retry():
         try:
             return await mailbox.send(message("rejected"))
+        except asyncio.CancelledError as exc:
+            assert type(exc) is asyncio.CancelledError
+            assert exc.args == ("stop",)
+            assert isinstance(exc.__cause__, IntegrityError)
+            raise
         except Exception:
             return await mailbox.send(message("retry"))
 
@@ -318,8 +335,8 @@ async def test_cancellation_during_failed_commit_bypasses_retry_handler(
         sending.cancel("stop")
 
     sending = asyncio.create_task(send_with_retry())
-    with pytest.raises(asyncio.CancelledError, match="stop") as cancelled:
+    with pytest.raises(asyncio.CancelledError):
         await sending
-    assert isinstance(cancelled.value.__cause__, IntegrityError)
+    assert sending.cancelled()
     async with engine.connect() as conn:
         assert await conn.scalar(text(f"SELECT count(*) FROM {schema}.team_messages")) == 0
