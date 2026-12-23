@@ -4,6 +4,78 @@ A team lets an async parent delegate work to one or more agents in the same proc
 The parent decides what to launch and what to publish. Child messages stay inside the team.
 No additional HTTP requests, workspace resources or model dependencies are required.
 
+## Start with Team
+
+With the [editable SDK](../CONTRIBUTING.md#editable-install-cli--templates) installed,
+save this as `review.py` and run `python review.py`. The same team handles a short
+request directly and sends each line of a longer request to a fresh editor
+(up to the default limit of 16 launches).
+
+```python
+import asyncio
+
+from databricks_agentkit.teams import Team, TurnFinished
+
+
+async def edit(ctx, turn):
+    return turn.task.strip().capitalize()
+
+
+async def answer(ctx, turn):
+    lines = turn.task.splitlines()
+    if len(lines) < 2:
+        return turn.task
+    editors = [await ctx.spawn("editor", line) for line in lines]
+    results = {}
+    for _ in editors:
+        event = await ctx.wait(timeout=10)
+        if not isinstance(event, TurnFinished) or event.status != "completed":
+            raise RuntimeError("Line edit failed or timed out")
+        results[event.agent] = event.result
+    return "\n".join(results[editor] for editor in editors)
+
+
+team = Team(
+    main=lambda state: answer,
+    personas={"editor": "Capitalize one line."},
+    when_to_use={"editor": "Multi-line drafts"},
+    default_runner=lambda state: edit,
+)
+
+
+async def demo():
+    print(await team.run("Hello"))
+    print(await team.run("first line\nsecond line"))
+
+
+asyncio.run(demo())
+```
+
+```text
+Hello
+First line
+Second line
+```
+
+In an async handler, use `await team.run(text, invocation=invocation)`. The main
+runner receives the original text in `turn.task`. Its `ctx.prompt` lists the persona
+names and hints. To prepend instructions, pass `main=Persona("Review drafts", factory)`.
+The runner chooses how to use these instructions. Here the decision is plain Python.
+
+- A factory takes a member's `MemberState` and returns an async runner. For a string
+  persona, the child receives the string as its own `ctx.prompt`. Set `default_runner`
+  explicitly unless the main factory implements `for_child()` to return a separate
+  factory without main tools, instructions or history.
+- Use `Persona(prompt="Check facts", runner=factory, when_to_use="Claims")` as a
+  mapping value to select a different runner. Import `Persona` from
+  `databricks_agentkit.teams`. A matching `when_to_use` entry on `Team` overrides
+  the persona hint. Only the name and hint appear in the roster.
+- Pass `state`, `communication` or `routes` to customize bindings, transport or peer
+  access. Keep tools and credentials scoped to each runner. Only the trusted state
+  provider receives the invocation. Each run returns the main result after cleanup.
+
+## Use TeamRuntime for limits, recovery or inspecting outcomes
+
 Run [the quote example](../examples/teams.py) from an editable install with
 `python examples/teams.py`. The checker remembers the original quote for a second turn.
 The parent waits for both a correlated reply and the second result. A second run tries to
@@ -13,8 +85,6 @@ send more input to a cancelled checker.
 Annual billing. Annual plan at $120 confirmed.
 Cancelled. Further input rejected.
 ```
-
-## Start a run
 
 ```python
 from databricks_agentkit.teams import AgentContext, Persona, TeamRuntime, Turn, TurnFinished
