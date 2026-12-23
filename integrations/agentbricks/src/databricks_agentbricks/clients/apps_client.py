@@ -543,9 +543,12 @@ class AppsClient:
         """
         # `.agentbricks/` holds local state (the deploy log and state file among it), never source.
         # Output is relayed to stderr so `-o json` stdout stays a single document.
-        excludes = [] if include_lock else ["--exclude", "uv.lock"]
+        # `--include` is explicit because sync honours `.gitignore`: merely dropping the
+        # `--exclude` would still skip a Git-ignored lock. The caller additionally uploads
+        # the lock itself, so inclusion does not depend on sync's ignore handling.
+        lock_args = ["--include", "uv.lock"] if include_lock else ["--exclude", "uv.lock"]
         self._run(
-            ["sync", str(source_dir), ws_path, *excludes, "--exclude", ".agentbricks"],
+            ["sync", str(source_dir), ws_path, *lock_args, "--exclude", ".agentbricks"],
             self._profile,
             to_stderr=True,
             action=f"Could not upload the agent source for '{name}'.",
