@@ -199,6 +199,13 @@ async def test_chat_client_calls_ai_gateway_with_workspace_auth(gateway, workspa
     assert not [m for m in sent if "name" in m]
 
 
+def test_llm_spans_keep_the_openai_completions_name(workspace):
+    from databricks_agentkit.microsoft_agent_framework.models import gateway_client
+
+    # MLflow's OpenAI autolog names LLM spans after the completions class.
+    assert type(gateway_client(workspace).chat.completions).__name__ == "AsyncCompletions"
+
+
 @pytest.mark.asyncio
 async def test_no_argument_tool_call_goes_back_as_json_without_names(gateway):
     from agent_framework import tool

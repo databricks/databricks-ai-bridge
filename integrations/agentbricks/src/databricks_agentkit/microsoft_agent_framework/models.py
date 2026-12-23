@@ -106,6 +106,11 @@ class _GatewayCompletions(AsyncCompletions):
         return response
 
 
+# MLflow's OpenAI autolog names each LLM span after this class; keep the SDK's name, as in the
+# other templates' traces.
+_GatewayCompletions.__name__ = _GatewayCompletions.__qualname__ = AsyncCompletions.__name__
+
+
 class _GatewayChat(AsyncChat):
     @property
     def completions(self) -> AsyncCompletions:
