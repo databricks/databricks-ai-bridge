@@ -4,6 +4,8 @@ A team lets an async parent delegate work to one or more agents in the same proc
 The parent decides what to launch and what to publish. Child messages stay inside the team.
 No additional HTTP requests, workspace resources or model dependencies are required.
 
+To try a native runner, [compare solo and team mode in a generated app](teams-app.md).
+
 ## Start with Team
 
 With the [editable SDK](../CONTRIBUTING.md#editable-install-cli--templates) installed,
