@@ -1,7 +1,7 @@
 """Real PostgreSQL claims, FIFO promotion, fencing, and upgrade coverage.
 
 Set AGENTKIT_TEST_POSTGRES_URL to a disposable database using a
-postgresql+psycopg:// URL. Each test creates and removes its own schema.
+postgresql+asyncpg:// URL. Each test creates and removes its own schema.
 """
 
 import asyncio

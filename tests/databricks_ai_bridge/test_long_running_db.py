@@ -11,7 +11,8 @@ import pytest
 if __import__("sys").version_info < (3, 11):
     pytest.skip("long_running requires Python 3.11+", allow_module_level=True)
 pytest.importorskip("sqlalchemy")
-pytest.importorskip("psycopg")
+pytest.importorskip("asyncpg")
+pytest.importorskip("greenlet")
 
 import databricks_ai_bridge.long_running.db as db_mod
 from databricks_ai_bridge.long_running.db import dispose_db, init_db, session_scope
