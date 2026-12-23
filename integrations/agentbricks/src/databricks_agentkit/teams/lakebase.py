@@ -56,7 +56,7 @@ class LakebaseCommunication:
                         run_id TEXT NOT NULL,
                         attempt_id TEXT NOT NULL,
                         message_id TEXT NOT NULL,
-                        envelope JSONB NOT NULL,
+                        envelope TEXT NOT NULL,
                         delivered BOOLEAN NOT NULL DEFAULT FALSE,
                         PRIMARY KEY (recipient, position),
                         UNIQUE (run_id, attempt_id, message_id)
@@ -79,7 +79,10 @@ class LakebaseCommunication:
             "run": envelope.run_id,
             "attempt": envelope.attempt_id,
             "message": envelope.id,
-            "payload": json.dumps(asdict(envelope), allow_nan=False),
+            # JSONB normalizes floating-point exponents and rejects escaped null characters.
+            "payload": json.dumps(
+                asdict(envelope), ensure_ascii=True, sort_keys=True, allow_nan=False
+            ),
         }
         async with self._transaction(recipient) as connection:
             if self._signals.get(recipient) is not signal:
@@ -89,7 +92,7 @@ class LakebaseCommunication:
                     text(f"""
                     SELECT owner_id, run_id, attempt_id,
                            count(*) FILTER (WHERE NOT delivered) AS pending,
-                           bool_or(message_id = :message AND envelope = CAST(:payload AS JSONB)) AS duplicate
+                           bool_or(message_id = :message AND envelope = :payload) AS duplicate
                     FROM {self._table}
                     WHERE recipient = :recipient
                     GROUP BY owner_id, run_id, attempt_id
@@ -108,7 +111,7 @@ class LakebaseCommunication:
                 text(f"""
                     INSERT INTO {self._table}
                         (recipient, owner_id, run_id, attempt_id, message_id, envelope)
-                    VALUES (:recipient, :owner, :run, :attempt, :message, CAST(:payload AS JSONB))
+                    VALUES (:recipient, :owner, :run, :attempt, :message, :payload)
                     ON CONFLICT (run_id, attempt_id, message_id) DO NOTHING
                     RETURNING position
                 """),
@@ -138,14 +141,15 @@ class LakebaseCommunication:
                     """),
                     {"recipient": recipient, "owner": self._owner},
                 )
-                data = row.scalar_one_or_none()
-                if data is not None:
+                payload = row.scalar_one_or_none()
+                if payload is not None:
+                    data = json.loads(payload)
                     message = Envelope(
                         sender=AgentRef(**data.pop("sender")),
                         recipient=AgentRef(**data.pop("recipient")),
                         **data,
                     )
-            if data is not None:
+            if payload is not None:
                 return message
             await signal.wait()
         raise TeamError("Inbox closed")
