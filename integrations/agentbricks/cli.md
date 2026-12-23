@@ -122,6 +122,8 @@ stderr hint, enabled by default when a coding-agent environment is detected. Ord
 invocations do not emit this hint. Set `AGENTBRICKS_DISABLE_AGENT_HINT=1` to disable hints without
 disabling skill installation or discovery.
 
+`agentbricks init my-agent --framework claude` creates a managed Claude Agent SDK app with a streaming UI and a Session Store. Use isolated Linux, request-user auth and a Databricks Claude model service. Only `tools add uc-function <catalog.schema.function> --auth user` is supported. Custom servers, memory stores, approvals, resume and recovery are unsupported. See the [Claude contract](src/databricks_agentbricks/templates/agent-claude/AGENTKIT_CONTRACT.md).
+
 `--server agentbricks` selects the managed server, which supports foreground, streaming, and background invocations through one HTTP contract and Runtime Store. This existing server value is recorded in `agent.toml`. Pass `--server custom` for a minimal foreground-only FastAPI server.
 
 ```
@@ -139,7 +141,7 @@ _Options_
 
 | Option | Values | Default | Required | Description |
 | --- | --- | --- | --- | --- |
-| `--framework <langgraph|openai>` | `langgraph` \| `openai` | `langgraph` | no | Agent framework: langgraph (LangGraph, default) or openai (OpenAI Agents SDK). |
+| `--framework <langgraph|openai|claude>` | `langgraph` \| `openai` \| `claude` | `langgraph` | no | Agent framework: langgraph (LangGraph, default), openai (OpenAI Agents SDK), or claude (Claude Agent SDK). |
 | `--server <agentbricks|custom>` | `agentbricks` \| `custom` | `agentbricks` | no | Use the managed invocation server (`agentbricks` is the existing `agent.toml` value) or a minimal custom FastAPI server. |
 | `--profile <PROFILE>` | string | - | no | Seed a local .env with this DATABRICKS_CONFIG_PROFILE so `agentbricks dev` works immediately (defaults to the profile from -p / `agentbricks login`). |
 | `--disable-chat-app` | flag | - | no | Scaffold the API-only backend, without the browser chat app. |

@@ -33,7 +33,7 @@ from databricks_agentbricks.services.deployment.names import (
     fit_base_name,
 )
 
-_SUPPORTED_FRAMEWORKS = ("langgraph", "openai")
+_SUPPORTED_FRAMEWORKS = ("langgraph", "openai", "claude")
 _MAX_CONFIG_BYTES = 512 * 1024
 _MAX_SOURCE_BYTES = 256 * 1024
 _MAX_SOURCE_FILES = 1_000
@@ -73,6 +73,7 @@ _FRAMEWORK_ADAPTER_CALLS = {
             "databricks_agentkit.langgraph.thread_config",
         }
     ),
+    "claude": frozenset({"databricks_agentkit.claude.run_turn"}),
     "openai": frozenset(
         {
             "databricks_agentkit.openai.configure_tracing",
@@ -231,7 +232,7 @@ def _agent_manifest(
         )
     framework = _framework(agent.get("framework"))
     if framework is None:
-        detail = f"{path} must declare agent.framework as langgraph or openai."
+        detail = f"{path} must declare agent.framework as langgraph, openai, or claude."
         return (
             _check("agent_manifest", False, detail),
             _check(
@@ -327,7 +328,9 @@ def _project_metadata(
         ), framework
     if framework is None:
         return _check(
-            "project_metadata", False, f"{path} must declare framework as langgraph or openai."
+            "project_metadata",
+            False,
+            f"{path} must declare framework as langgraph, openai, or claude.",
         ), None
     template = result.data.get("template")
     if not isinstance(template, str) or not template.strip():
@@ -378,6 +381,8 @@ def _project_dependencies(
         normalized = canonicalize_name(requirement.name)
         if normalized in {"langgraph", "databricks-langchain"}:
             inferred.add("langgraph")
+        if normalized == "claude-agent-sdk":
+            inferred.add("claude")
         if normalized == "openai-agents":
             inferred.add("openai")
         if normalized == "databricks-agentbricks":
@@ -1073,7 +1078,7 @@ def inspect_project(directory: pathlib.Path) -> dict[str, Any]:
         # Only the name is wrong: deploying under a name that fits records it, no migration needed.
         next_step = name_fix
     elif not onboarded:
-        framework_option = framework or "<langgraph|openai>"
+        framework_option = framework or "<langgraph|openai|claude>"
         next_step = f"agentbricks init --framework {framework_option} --existing <directory>"
     return {
         "directory": str(root),

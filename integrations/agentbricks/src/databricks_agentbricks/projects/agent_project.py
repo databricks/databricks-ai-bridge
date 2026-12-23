@@ -538,6 +538,15 @@ def _tool_fields(spec: ToolSpec) -> dict[str, str]:
     return {key: "none" if value is None else value for key, value in values.items()}
 
 
+def _validate_claude_tool(tool: ToolSpec) -> None:
+    try:
+        tool_manifest.validate_claude_tool(
+            tool.id, tool.source.kind, tool.auth, tool.source.function
+        )
+    except tool_manifest.ToolManifestError as exc:
+        raise AgentCliError(str(exc)) from exc
+
+
 def _tool_conflict(existing: ToolSpec, requested: ToolSpec) -> AgentCliError:
     old, new = _tool_fields(existing), _tool_fields(requested)
     fields = [key for key in old if old[key] != new[key]]
@@ -653,6 +662,13 @@ class AgentProject:
         if not isinstance(raw_tools, list):
             raise AgentCliError("agent.toml tools must be an array of tables.")
         tools = [_tool_from_manifest(item) for item in raw_tools]
+        if framework == AgentFramework.CLAUDE:
+            if not user_auth.required or "ai-gateway" not in user_auth.additional_api_scopes:
+                raise AgentCliError(
+                    "Claude requires request-user authentication with ai-gateway scope."
+                )
+            for tool in tools:
+                _validate_claude_tool(tool)
         ids = [tool.id for tool in tools]
         if len(ids) != len(set(ids)):
             raise AgentCliError("agent.toml tool ids must be unique.")
@@ -721,12 +737,17 @@ class AgentProject:
         agent.add("framework", selected_framework.value)
         agent.add("server", selected_server.value)
         document.add("agent", agent)
+        if selected_framework == AgentFramework.CLAUDE:
+            document.add(
+                "auth", {"user": {"required": True, "additional_api_scopes": ["ai-gateway"]}}
+            )
         project = cls(
             project_root,
             document,
             selected_framework,
             selected_server,
             [],
+            user_auth=tool_manifest.parse_user_auth(document),
         )
         if memory_store:
             project.bind_memory_store(memory_store)
@@ -763,6 +784,8 @@ class AgentProject:
         return True
 
     def add_tool(self, spec: ToolSpec) -> bool:
+        if self.framework == AgentFramework.CLAUDE:
+            _validate_claude_tool(spec)
         for existing in self.tools:
             if existing.id != spec.id:
                 continue

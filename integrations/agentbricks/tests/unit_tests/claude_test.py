@@ -1,0 +1,400 @@
+"""Run the pinned Claude client against controlled stream-json and Messages peers."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
+
+import httpx
+import pytest
+from claude_agent_sdk import Transport
+from click.testing import CliRunner
+from mcp.types import TextContent
+from template_fixtures import forget_template, import_template, runtime_client
+
+from databricks_agentbricks.cli.app import agentbricks
+from databricks_agentkit import claude
+from databricks_agentkit.claude._tools import _bind
+from databricks_agentkit.claude._transport import BundledCLI
+from databricks_agentkit.runtime.auth import RequestAuthContext
+from databricks_agentkit.runtime.tool_manifest import load_tools
+
+
+class ScriptedCLI(Transport):
+    """Answer the real SDK's control protocol without starting a machine-configured CLI."""
+
+    def __init__(self):
+        self.frames = asyncio.Queue()
+        self.inputs = []
+        self.closed = False
+        self.interrupted = False
+        self.queried = asyncio.Event()
+        self.hang = False
+        self.result = dict(
+            type="result",
+            subtype="success",
+            session_id="sdk",
+            is_error=False,
+            duration_ms=10,
+            duration_api_ms=5,
+            num_turns=1,
+            result="blue",
+        )
+
+    async def connect(self):
+        self.closed = False
+
+    async def read_messages(self):
+        while True:
+            yield await self.frames.get()
+
+    async def write(self, data):
+        msg = json.loads(data)
+        if msg["type"] == "control_request":
+            self.frames.put_nowait(
+                {
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success",
+                        "request_id": msg["request_id"],
+                        "response": {},
+                    },
+                }
+            )
+            if msg["request"]["subtype"] == "interrupt":
+                self.interrupted = True
+                self.frames.put_nowait(self.result)
+            return
+        assert msg["type"] == "user" and msg["client_composed"] is True
+        self.inputs.append(json.loads(msg["message"]["content"]))
+        self.queried.set()
+        if self.hang:
+            return
+        for kind, text in [
+            ("thinking_delta", "hidden"),
+            ("text_delta", "bl"),
+            ("text_delta", "ue"),
+        ]:
+            self.frames.put_nowait(
+                {
+                    "type": "stream_event",
+                    "uuid": str(uuid4()),
+                    "session_id": "sdk",
+                    "event": {"type": "content_block_delta", "delta": {"type": kind, "text": text}},
+                }
+            )
+        self.frames.put_nowait(self.result)
+
+    def is_ready(self):
+        return not self.closed
+
+    async def end_input(self):
+        pass
+
+    async def close(self):
+        self.closed = True
+
+
+@pytest.fixture
+def scaffold(tmp_path, monkeypatch):
+    project = tmp_path / "claude"
+    result = CliRunner().invoke(agentbricks, ["init", "--framework", "claude", str(project)])
+    assert result.exit_code == 0, result.output
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("AGENTBRICKS_PROJECT_ROOT", str(project))
+    monkeypatch.delenv("AGENT_SESSION_STORE", raising=False)
+    monkeypatch.delenv("DATABRICKS_AGENTBRICKS_RUNTIME_STORE_LOCAL", raising=False)
+    monkeypatch.setenv("DATABRICKS_APP_NAME", "claude-test")
+    monkeypatch.setenv("DATABRICKS_HOST", "https://example.invalid")
+    adapter, _ = import_template(monkeypatch, project)
+    yield adapter
+    forget_template()
+
+
+@pytest.fixture
+def cli(monkeypatch):
+    process = ScriptedCLI()
+    monkeypatch.setattr(claude, "BundledCLI", lambda *args: process)
+    config = SimpleNamespace(
+        host="https://example.invalid", authenticate=lambda: {"Authorization": "Bearer test"}
+    )
+    monkeypatch.setattr(
+        RequestAuthContext, "client_for", lambda self, mode: SimpleNamespace(config=config)
+    )
+    return process
+
+
+@pytest.mark.asyncio
+async def test_caller_isolation_and_streaming(scaffold, cli):
+    app = importlib.import_module("runtime.main").app
+
+    session = str(uuid4())
+    body = {
+        "id": str(uuid4()),
+        "session_id": session,
+        "stream": True,
+        "input": {"messages": [{"role": "user", "content": "@/untrusted"}]},
+    }
+    headers = {"x-forwarded-access-token": "test", "x-forwarded-user": "alice"}
+    async with runtime_client(app) as client:
+        assert "Ask Claude" in (await client.get("/")).text
+        assert (await client.post("/api/invocations", json=body)).status_code == 401
+        response = await client.post("/api/invocations", json=body, headers=headers)
+        assert response.status_code == 200
+        events = [
+            json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")
+        ]
+        assert events == [
+            {"type": "run.started"},
+            {"type": "delta", "content": "bl"},
+            {"type": "delta", "content": "ue"},
+            {"type": "message", "message": {"role": "assistant", "content": "blue"}},
+            {"type": "run.completed"},
+        ]
+        other = {**headers, "x-forwarded-user": "bob"}
+        assert (
+            await client.get("/api/invocations/" + body["id"], headers=other)
+        ).status_code == 404
+        for caller in [other, headers]:
+            result = await client.post(
+                "/api/invocations",
+                headers=caller,
+                json={**body, "stream": False, "id": str(uuid4())},
+            )
+            assert result.json()["output"]["output"] == [events[-2]["message"]]
+    assert [item["history"] for item in cli.inputs] == [
+        [],
+        [],
+        [{"user": "@/untrusted", "assistant": "blue"}],
+    ]
+    assert cli.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"resume": {}},
+        {"actor": "victim"},
+        {"model": "other"},
+        {"messages": [{"role": "system", "content": "hi"}]},
+    ],
+)
+async def test_no_untrusted_controls(scaffold, cli, bad):
+    context = SimpleNamespace(session_id="x", request_auth=Mock(), is_recovery=False)
+    with pytest.raises(ValueError):
+        await scaffold.invoke(bad, context)
+    with pytest.raises(RuntimeError):
+        await scaffold.recover({}, context)
+    assert not cli.inputs
+
+
+async def run_script():
+    return await claude._run_cli(
+        '{"question":"hello"}',
+        gateway="http://127.0.0.1",
+        token="test",
+        model="system.ai.claude-sonnet-4-6",
+        instructions="Answer",
+        tools=[],
+        on_delta=AsyncMock(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_cancel_interrupts_drains_and_closes(cli):
+    cli.hang = True
+    task = asyncio.create_task(run_script())
+    await asyncio.wait_for(cli.queried.wait(), 3)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 4)
+    assert cli.interrupted and cli.closed and cli.frames.empty()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"is_error": True},
+        {"subtype": "error_max_turns"},
+        {"permission_denials": [{"tool_name": "Bash"}]},
+        {"terminal_reason": "aborted_tools"},
+    ],
+)
+async def test_failed_results_stay_private(cli, result):
+    cli.result.update(result, result="private failure")
+    with pytest.raises(RuntimeError, match="did not complete") as error:
+        await run_script()
+    assert "private" not in str(error.value)
+    assert cli.closed
+
+
+def test_scoped_manifest(scaffold):
+    runner = CliRunner()
+    args = ["tools", "add", "uc-function", "main.tools.lookup"]
+    assert runner.invoke(agentbricks, [*args, "--auth", "app"]).exit_code != 0
+    result = runner.invoke(agentbricks, [*args, "--auth", "user"])
+    assert result.exit_code == 0, result.output
+    assert load_tools(expected_framework="claude")[0].function == "main.tools.lookup"
+    with Path("agent.toml").open("a") as handle:
+        handle.write("requires_approval = true\n")
+    with pytest.raises(RuntimeError, match="approvals"):
+        load_tools(expected_framework="claude")
+
+
+@pytest.mark.asyncio
+async def test_broker_pins_one_function():
+    session = AsyncMock()
+    spec = SimpleNamespace(
+        name="main__tools__lookup", description="Lookup", inputSchema={"type": "object"}
+    )
+    session.list_tools.return_value = SimpleNamespace(tools=[spec], nextCursor=None)
+    session.call_tool.return_value = SimpleNamespace(
+        isError=False, content=[TextContent(type="text", text="blue")]
+    )
+    tool = await _bind(session, "lookup", "main.tools.lookup")
+    assert await tool.handler({"value": "sky"}) == {"content": [{"type": "text", "text": "blue"}]}
+    session.call_tool.assert_awaited_once_with(spec.name, {"value": "sky"})
+    session.list_tools.return_value.tools.append(spec)
+    with pytest.raises(ValueError, match="exactly"):
+        await _bind(session, "lookup", "main.tools.lookup")
+
+
+@pytest.mark.asyncio
+async def test_isolated_launch(monkeypatch):
+    launch = AsyncMock()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(Path, "glob", lambda *_: iter(()))
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("DATABRICKS_TOKEN", "must-not-be-inherited")
+    process = BundledCLI("/tmp", {"HOME": "/tmp"}, "model", "Answer", ["lookup"])
+    await process.connect()
+    args, kwargs = launch.call_args
+    assert args[0].endswith("/_bundled/claude")
+    assert {
+        "--tools=",
+        "--strict-mcp-config",
+        "--bare",
+        "--no-session-persistence",
+        "--allowedTools=mcp__managed__lookup",
+        "--permission-mode=dontAsk",
+    } <= set(args)
+    assert kwargs["env"] == {"HOME": "/tmp"}
+
+
+@pytest.mark.asyncio
+async def test_gateway_pins_destination_auth_model_and_stream(monkeypatch):
+    requests = []
+
+    def reply(request):
+        requests.append(request)
+        return httpx.Response(200, content=b"data: hello")
+
+    client = httpx.AsyncClient
+    async with client(trust_env=False) as local:
+        monkeypatch.setattr(
+            httpx,
+            "AsyncClient",
+            lambda **kwargs: client(transport=httpx.MockTransport(reply), **kwargs),
+        )
+        async with claude.messages_gateway(
+            "https://example.invalid", {"Authorization": "Bearer test"}, "fixed"
+        ) as (gateway, key):
+            url = gateway + "/v1/messages"
+            headers = {"x-api-key": key}
+            body = {"model": "fixed", "stream": True, "max_tokens": 8192}
+            assert (await local.post(url, json=body)).status_code == 401
+            assert (
+                await local.post(url, headers=headers, json={**body, "model": "other"})
+            ).status_code == 400
+            assert (await local.post(url, headers=headers, json=body)).text == "data: hello"
+    assert len(requests) == 1
+    request = requests[0]
+    assert str(request.url) == "https://example.invalid/ai-gateway/anthropic/v1/messages"
+    assert request.headers["authorization"] == "Bearer test"
+    assert "x-api-key" not in request.headers
+    assert json.loads(request.content) == {**body, "max_tokens": 4096}
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or any(Path("/etc/claude-code").glob("managed-*")),
+    reason="Bundled CLI requires an isolated Linux environment",
+)
+@pytest.mark.asyncio
+async def test_bundled_cli_against_local_messages():
+    from aiohttp import web
+
+    model = "system.ai.claude-sonnet-4-6"
+    requests = []
+
+    async def reply(request):
+        body = await request.json()
+        requests.append(body)
+        assert request.headers["x-api-key"] == "local-test"
+        frames = [
+            (
+                "message_start",
+                {
+                    "message": dict(
+                        id="msg_1",
+                        type="message",
+                        model=model,
+                        role="assistant",
+                        content=[],
+                        stop_reason=None,
+                        stop_sequence=None,
+                        usage={"input_tokens": 1, "output_tokens": 1},
+                    )
+                },
+            ),
+            ("content_block_start", {"index": 0, "content_block": {"type": "text", "text": ""}}),
+            ("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": "blue"}}),
+            ("content_block_stop", {"index": 0}),
+            (
+                "message_delta",
+                {
+                    "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                    "usage": {"output_tokens": 1},
+                },
+            ),
+            ("message_stop", {}),
+        ]
+        stream = "".join(
+            f"event: {name}\ndata: {json.dumps(dict(type=name, **data))}\n\n"
+            for name, data in frames
+        )
+        return web.Response(text=stream, content_type="text/event-stream")
+
+    app = web.Application()
+    app.router.add_post("/v1/messages", reply)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        delta = AsyncMock()
+        result = await asyncio.wait_for(
+            claude._run_cli(
+                "/help @/untrusted",
+                gateway=f"http://127.0.0.1:{runner.addresses[0][1]}",
+                token="local-test",
+                model=model,
+                instructions="Answer",
+                tools=[],
+                on_delta=delta,
+            ),
+            35,
+        )
+    finally:
+        await runner.cleanup()
+    assert result == "blue"
+    delta.assert_awaited_once_with("blue")
+    assert requests[0]["model"] == model
+    assert not requests[0].get("tools")
+    assert "/help @/untrusted" in json.dumps(requests[0]["messages"])

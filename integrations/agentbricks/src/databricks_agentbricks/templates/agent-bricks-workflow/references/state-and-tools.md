@@ -1,5 +1,12 @@
 # State, tools, and diagnostics
 
+## Claude Agent SDK
+
+Keep request-user auth and the AI Gateway scope. Use only explicitly named, user-authorized
+UC functions safe to execute without approval. The Claude template has session history but no
+long-term memory, approval checkpoints, automatic replay or native tools. Follow its
+`AGENTKIT_CONTRACT.md` for the supported subset of the guidance below.
+
 ## Bindings and resource identity
 
 Inspect the project's `agent.toml` before listing workspace resources or creating new ones.
