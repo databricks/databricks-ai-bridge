@@ -1,6 +1,7 @@
 """Exercise the public Teams API without a model or workspace."""
 
 import asyncio
+from contextvars import ContextVar
 from dataclasses import replace
 
 import pytest
@@ -375,3 +376,166 @@ async def test_run_deadline_cancels_waiting_agents() -> None:
         with pytest.raises(asyncio.TimeoutError, match="deadline"):
             await team.run(main=main, prompt="go")
         assert [e.status for e in team.outcomes] == ["cancelled"]
+
+
+@pytest.mark.asyncio
+async def test_child_and_inbox_do_not_inherit_the_senders_context() -> None:
+    local = ContextVar[str | None]("local", default=None)
+    observations = []
+
+    class Transport(InMemoryCommunication):
+        async def receive(self, recipient):
+            observations.append(("receive", local.get()))
+            return await super().receive(recipient)
+
+    async def child(ctx, turn):
+        observations.append(("child", local.get()))
+        local.set("previous turn")
+
+    async def main(ctx, turn):
+        assert local.get() == "parent"
+        ref = await ctx.spawn("worker", "first")
+        assert (await ctx.wait(timeout=1)).status == "completed"
+        local.set("sender")
+        await ctx.send(ref, "follow-up")
+        assert (await ctx.wait(timeout=1)).status == "completed"
+
+    runtime = TeamRuntime(
+        personas={"worker": Persona("", lambda _: child)}, communication=Transport(), timeout=3
+    )
+    token = local.set("parent")
+    try:
+        async with runtime.open() as team:
+            await team.run(main=main, prompt="go")
+    finally:
+        local.reset(token)
+    assert observations == [("child", None), ("receive", None), ("child", None)]
+
+
+@pytest.mark.asyncio
+async def test_immediate_child_can_accept_followups_with_eager_tasks() -> None:
+    eager = getattr(asyncio, "eager_task_factory", None)
+    if eager is None:
+        pytest.skip("Eager task factories require Python 3.12")
+
+    async def child(ctx, turn):
+        return turn.task or turn.messages[0].body
+
+    async def main(ctx, turn):
+        ref = await ctx.spawn("worker", "one")
+        for value in ("one", "two", "three"):
+            if value != "one":
+                await ctx.send(ref, value)
+            event = await ctx.wait(timeout=1)
+            assert isinstance(event, TurnFinished) and event.result == value
+
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    loop.set_task_factory(eager)
+    try:
+        async with TeamRuntime(
+            personas={"worker": Persona("", lambda _: child)}, timeout=4
+        ).open() as team:
+            await team.run(main=main, prompt="go")
+            assert not team.delivery_failures
+    finally:
+        loop.set_task_factory(previous)
+
+
+@pytest.mark.asyncio
+async def test_external_cancellation_during_shutdown_waits_for_all_cleanup() -> None:
+    started = asyncio.Event()
+    stopping = asyncio.Event()
+    release = asyncio.Event()
+    stopped = asyncio.Event()
+    closed = []
+
+    class Backend(InMemoryCommunication):
+        async def close_member(self, recipient):
+            await super().close_member(recipient)
+            closed.append(recipient)
+
+    async def child(ctx, turn):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopping.set()
+            await release.wait()
+            stopped.set()
+
+    async def main(ctx, turn):
+        ref = await ctx.spawn("worker", "one")
+        await started.wait()
+        await ctx.send(ref, "unread")
+
+    backend = Backend()
+    runtime = TeamRuntime(
+        personas={"worker": Persona("", lambda _: child)}, communication=backend, timeout=3
+    )
+    async with runtime.open() as team:
+        running = asyncio.create_task(team.run(main=main, prompt="go"))
+        await asyncio.wait_for(stopping.wait(), 1)
+        await asyncio.sleep(0)
+        running.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+        assert stopped.is_set()
+        assert len(set(closed)) == 2
+        assert not backend._queues
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parent_fails", [True, False])
+async def test_cleanup_finishes_all_hooks_and_preserves_the_primary_error(parent_fails) -> None:
+    first = asyncio.Event()
+    second = asyncio.Event()
+
+    class Backend(InMemoryCommunication):
+        async def close_member(self, recipient):
+            if not first.is_set():
+                first.set()
+                raise OSError("cleanup")
+            await asyncio.sleep(0.01)
+            second.set()
+
+    async def main(ctx, turn):
+        await ctx.spawn("worker", "one")
+        if parent_fails:
+            raise ValueError("parent")
+
+    runtime = TeamRuntime(personas={"worker": Persona("", lambda _: main)}, communication=Backend())
+    async with runtime.open() as team:
+        with pytest.raises(ValueError if parent_fails else OSError):
+            await team.run(main=main, prompt="go")
+        assert second.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrong_receipt", [True, False])
+async def test_parent_inbox_failure_is_an_application_error(wrong_receipt) -> None:
+    class Backend(InMemoryCommunication):
+        async def send(self, envelope):
+            if wrong_receipt:
+                return Receipt("wrong")
+            return await super().send(envelope)
+
+        async def receive(self, recipient):
+            raise OSError("transport unavailable")
+
+    async def child(ctx, turn):
+        await ctx.send(ctx.main, "progress")
+        await ctx.wait(timeout=10)
+
+    async def main(ctx, turn):
+        await ctx.spawn("worker", "one")
+        await ctx.wait(timeout=10)
+
+    runtime = TeamRuntime(
+        personas={"worker": Persona("", lambda _: child)}, communication=Backend(), timeout=2
+    )
+    async with runtime.open() as team:
+        with pytest.raises(TeamError, match="Transport"):
+            await team.run(main=main, prompt="go")
