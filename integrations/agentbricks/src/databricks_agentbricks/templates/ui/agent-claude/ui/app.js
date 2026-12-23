@@ -50,7 +50,9 @@ async function streamTurn(text, reply) {
         const data = frame.split(/\r?\n/).find(line => line.startsWith("data:"));
         if (!data) continue;
         const event = JSON.parse(data.slice(5));
-        if (event.type === "run.failed") throw new Error();
+        if (event.type === "run.failed") {
+          throw new Error("Turn failed", {cause: event.error?.type});
+        }
         if (event.type === "delta") reply.textContent += event.content;
         if (event.type === "message") {
           reply.textContent = event.message.content;
@@ -64,6 +66,16 @@ async function streamTurn(text, reply) {
   } finally {
     await reader.cancel();
   }
+}
+
+function failureMessage(type) {
+  if (type === "databricks_agentkit.claude.ConversationTooLong") {
+    return "This conversation is too long. Select New chat to start a new session.";
+  }
+  if (type === "databricks_agentkit.claude.UnsupportedRuntime") {
+    return "Use an isolated Linux runtime without system Claude configuration.";
+  }
+  return "The turn could not finish. Check access and the app configuration.";
 }
 
 promptBox.onkeydown = event => {
@@ -86,9 +98,10 @@ form.onsubmit = async event => {
   try {
     await streamTurn(text, reply);
     statusLine.textContent = "Ready";
-  } catch {
-    reply.textContent = "The turn could not finish. Check access and the app configuration.";
+  } catch (error) {
+    reply.textContent = failureMessage(error?.cause);
     statusLine.textContent = "Failed";
+    window.scrollTo(0, document.body.scrollHeight);
   } finally {
     send.disabled = newChat.disabled = false;
     promptBox.focus();

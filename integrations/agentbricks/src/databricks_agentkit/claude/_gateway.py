@@ -15,6 +15,20 @@ from aiohttp import web
 from databricks_agentkit.runtime.errors import InvocationError, InvocationFailure, describe_failure
 
 
+class ConversationTooLong(ValueError):
+    """The host cannot send another turn with the current history."""
+
+
+class UnsupportedRuntime(RuntimeError):
+    """The bundled CLI cannot run in this environment."""
+
+
+_HOST_MESSAGES: dict[type[Exception], str] = {
+    ConversationTooLong: "Conversation is too long. Start a new session.",
+    UnsupportedRuntime: "Use an isolated Linux runtime without system Claude configuration.",
+}
+
+
 def log_failure(
     stage: Literal["gateway", "mcp_discovery", "mcp_tool"], failure: InvocationFailure | None
 ) -> None:
@@ -37,7 +51,9 @@ def turn_error(exc: Exception) -> InvocationError:
         for key, value in failure.error.items()
         if key in {"code", "type", "upstream_status", "retry_after"}
     }
-    safe["message"] = "Claude turn failed. Check the model, tool access and session configuration."
+    safe["message"] = _HOST_MESSAGES.get(
+        type(exc), "Claude turn failed. Check the model, tool access and session configuration."
+    )
     return InvocationError(InvocationFailure(error=safe, status_code=failure.status_code))
 
 

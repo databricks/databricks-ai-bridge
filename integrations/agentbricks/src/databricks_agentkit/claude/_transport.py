@@ -13,6 +13,8 @@ from typing import Any
 
 from claude_agent_sdk import Transport
 
+from databricks_agentkit.claude._gateway import UnsupportedRuntime
+
 
 class BundledCLI(Transport):
     """The default SDK transport merges os.environ. Apps must start with a clean environment."""
@@ -56,7 +58,7 @@ class BundledCLI(Transport):
         # Managed policy can still inject hooks, credentials and plugins under --bare.
         policy = Path("/etc/claude-code")
         if sys.platform != "linux" or any(policy.glob("managed-*")):
-            raise RuntimeError("Use an isolated Linux runtime without system Claude configuration.")
+            raise UnsupportedRuntime()
         self.process = await asyncio.create_subprocess_exec(
             *self.args,
             cwd=self.directory,

@@ -222,6 +222,53 @@ async def run_script():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case,message",
+    [
+        ("history", "Conversation is too long. Start a new session."),
+        ("runtime", "Use an isolated Linux runtime without system Claude configuration."),
+        ("cli", "Claude turn failed. Check the model, tool access and session configuration."),
+    ],
+)
+async def test_only_known_host_errors_explain_recovery(
+    scaffold, cli, monkeypatch, caplog, case, message
+):
+    app = importlib.import_module("runtime.main").app
+    if case == "history":
+        history = [{"user": "private" * 20_000, "assistant": "ok"}]
+        monkeypatch.setattr(claude.Conversation, "history", AsyncMock(return_value=history))
+    elif case == "runtime":
+        monkeypatch.setattr(claude, "BundledCLI", BundledCLI)
+        monkeypatch.setattr(Path, "glob", lambda *_: iter([Path("managed-test")]))
+    else:
+        cli.connect = AsyncMock(side_effect=RuntimeError("private CLI output"))
+    body = {
+        "id": str(uuid4()),
+        "session_id": str(uuid4()),
+        "input": [{"role": "user", "content": "hello"}],
+    }
+    headers = {"x-forwarded-access-token": "test", "x-forwarded-user": "alice"}
+    async with runtime_client(app) as api:
+        result = await api.post("/api/invocations", headers=headers, json=body)
+        assert result.status_code == 500
+        error = result.json()["error"]
+        assert error["code"] == "AGENT_ERROR" and error["message"] == message
+        if case != "cli":
+            kind = "ConversationTooLong" if case == "history" else "UnsupportedRuntime"
+            assert error["type"] == f"databricks_agentkit.claude.{kind}"
+        url = "/api/invocations/" + body["id"]
+        assert (await api.get(url, headers=headers)).json()["error"] == error
+        events = await api.get(url + "/events", headers=headers)
+        frames = [
+            json.loads(line[6:]) for line in events.text.splitlines() if line.startswith("data: ")
+        ]
+        assert frames[-1] == {"type": "run.failed", "error": error}
+        assert message in caplog.text
+        assert "private" not in result.text + events.text + caplog.text
+        assert not cli.inputs
+
+
+@pytest.mark.asyncio
 async def test_slow_cli_exit_keeps_completed_turn(scaffold, cli, monkeypatch):
     app = importlib.import_module("runtime.main").app
     session = str(uuid4())
@@ -524,6 +571,17 @@ function run(...events) {
 await assert.rejects(run(message));
 await assert.rejects(run(completed));
 await assert.rejects(run(message, {type: "run.failed"}));
+for (const [name, hint] of [
+  ["ConversationTooLong", "Select New chat"],
+  ["UnsupportedRuntime", "isolated Linux"],
+  ["RuntimeError", "Check access"],
+]) {
+  const error = {type: "databricks_agentkit.claude." + name, message: "private"};
+  await assert.rejects(run({type: "run.failed", error}), failure => {
+    const text = failureMessage(failure.cause);
+    return text.includes(hint) && !text.includes("private");
+  });
+}
 await run(message, completed);
 """
     )

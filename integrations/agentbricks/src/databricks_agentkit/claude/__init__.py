@@ -21,7 +21,7 @@ from claude_agent_sdk import (
 )
 from databricks.sdk import WorkspaceClient
 
-from databricks_agentkit.claude._gateway import messages_gateway
+from databricks_agentkit.claude._gateway import ConversationTooLong, messages_gateway
 from databricks_agentkit.claude._gateway import turn_error as turn_error
 from databricks_agentkit.claude._sessions import Conversation as Conversation
 from databricks_agentkit.claude._tools import managed_tools
@@ -132,7 +132,7 @@ async def run_turn(
     history = await conversation.history()
     prompt = json.dumps({"history": history, "question": question}, ensure_ascii=False)
     if len(prompt.encode()) > 128_000:
-        raise ValueError("Conversation is too long. Start a new session.")
+        raise ConversationTooLong()
     async with messages_gateway(host, headers, model) as (gateway, key, failed):
         async with managed_tools(host, headers) as tools:
             cli = asyncio.create_task(
