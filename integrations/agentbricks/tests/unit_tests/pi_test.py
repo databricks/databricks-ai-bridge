@@ -164,6 +164,7 @@ async def test_gateway_lines_bound_the_entire_response():
 @pytest.mark.parametrize(
     "case,stage",
     [
+        ("malformed_tool", "tool request"),
         ("transport", "model transport"),
         ("event", "SSE parsing"),
         ("call", "tool assembly"),
@@ -198,10 +199,11 @@ async def test_relay_failure_logs_only_fixed_stage(case, stage, caplog):
             messages.append({"role": "tool", "content": private})
         data = {"model": MODEL, "stream": True, "messages": messages}
         # A mocked downstream writer lets us inspect failures after SSE headers were sent.
-        payload = Mock(readany=AsyncMock(side_effect=[json.dumps(data).encode(), b""]))
+        body = private.encode() if case == "malformed_tool" else json.dumps(data).encode()
+        payload = Mock(readany=AsyncMock(side_effect=[body, b""]))
         request = test_utils.make_mocked_request(
             "POST",
-            "/chat/completions",
+            "/tool" if case == "malformed_tool" else "/chat/completions",
             headers={"Authorization": "Bearer " + broker.token, "Content-Type": "application/json"},
             payload=payload,
         )

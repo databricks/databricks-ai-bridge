@@ -186,16 +186,19 @@ class _Broker:
             raise web.HTTPUnauthorized()
         self.remaining -= 1
         reply = _GatewayReply()
+        is_tool = request.path == "/tool"
+        if is_tool:
+            reply.stage = "tool request"
         try:
             if self.remaining < 0 or self.failure:
                 raise ValueError
             data = await request.json()
-            if request.path == "/tool":
-                reply.stage = "tool execution"
+            if is_tool:
                 fn = self.functions[data["name"]]
                 args = data["args"]
                 if not isinstance(args, dict):
                     raise ValueError
+                reply.stage = "tool execution"
                 result = await fn.client.acall_tool(fn.remote_name, args)
                 if result.isError or any(item.type != "text" for item in result.content):
                     raise ValueError
