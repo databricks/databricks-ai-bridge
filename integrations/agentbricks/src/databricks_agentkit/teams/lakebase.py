@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -11,9 +12,10 @@ from dataclasses import asdict
 from uuid import uuid4
 
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from ._communication import _CommittedSend
+from ._communication import _CommittedSend, _UncertainSend
 from ._types import AgentId, AgentRef, Envelope, Receipt, TeamError
 
 
@@ -22,18 +24,29 @@ class LakebaseCommunication:
 
     A receipt follows commit. Dequeue commits before returning and provides no
     redelivery. The runtime must stop using a recipient before closing its inbox.
+
+    commit_timeout bounds send commit and connection release in seconds, independent
+    of the team deadline. Cancellation is cooperative and waits for cleanup. Configure
+    PostgreSQL lock and statement timeouts and driver network timeouts on the engine.
+    If commit cannot be confirmed, the runtime closes that recipient to preserve FIFO.
     """
 
-    def __init__(self, engine: AsyncEngine, *, schema: str, max_inbox: int = 64) -> None:
+    def __init__(
+        self, engine: AsyncEngine, *, schema: str, max_inbox: int = 64, commit_timeout: float = 5
+    ) -> None:
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", schema):
             raise ValueError("Invalid mailbox schema name")
         if max_inbox < 1:
             raise ValueError("max_inbox must be positive")
+        if commit_timeout <= 0 or not math.isfinite(commit_timeout):
+            raise ValueError("commit_timeout must be positive and finite")
+        self._commit_timeout = commit_timeout
         self._engine = engine
         self._table = f'"{schema}".team_messages'
         self._owner = uuid4().hex
         self._max_inbox = max_inbox
         self._signals: dict[AgentId, asyncio.Event] = {}
+        self._closing: set[asyncio.Event] = set()
 
     @asynccontextmanager
     async def _transaction(self, key: str) -> AsyncIterator[AsyncConnection]:
@@ -64,6 +77,21 @@ class LakebaseCommunication:
                     )
                 """)
             )
+            await connection.execute(
+                text(f"""
+                    CREATE INDEX IF NOT EXISTS team_messages_pending
+                    ON {self._table} (recipient, position) WHERE NOT delivered
+                """)
+            )
+
+    async def _commit(self, transaction: AsyncExitStack) -> None:
+        try:
+            await asyncio.wait_for(transaction.aclose(), timeout=self._commit_timeout)
+        except IntegrityError:
+            # A deferred constraint violation is a definite rejection.
+            raise
+        except Exception as exc:
+            raise _UncertainSend(str(exc) or "Send outcome unknown") from exc
 
     async def send(self, envelope: Envelope) -> Receipt:
         """Admit once per attempt and message ID, including retries after dequeue."""
@@ -87,17 +115,21 @@ class LakebaseCommunication:
         }
         async with AsyncExitStack() as transaction:
             connection = await transaction.enter_async_context(self._transaction(recipient))
-            if self._signals.get(recipient) is not signal:
+            if self._signals.get(recipient) is not signal or signal in self._closing:
                 raise TeamError("Inbox closed")
             row = (
                 await connection.execute(
                     text(f"""
                     SELECT owner_id, run_id, attempt_id,
-                           count(*) FILTER (WHERE NOT delivered) AS pending,
-                           bool_or(message_id = :message AND envelope = :payload) AS duplicate
+                           (SELECT count(*) FROM {self._table}
+                            WHERE recipient = :recipient AND NOT delivered) AS pending,
+                           EXISTS (SELECT 1 FROM {self._table}
+                                   WHERE run_id = :run AND attempt_id = :attempt
+                                     AND message_id = :message AND recipient = :recipient
+                                     AND envelope = :payload) AS duplicate
                     FROM {self._table}
                     WHERE recipient = :recipient
-                    GROUP BY owner_id, run_id, attempt_id
+                    ORDER BY position LIMIT 1
                 """),
                     params,
                 )
@@ -121,7 +153,7 @@ class LakebaseCommunication:
                 if inserted.scalar_one_or_none() is None:
                     raise TeamError("Message ID conflict")
             # Shield only commit and release so a blocked lock or statement remains cancellable.
-            commit = asyncio.create_task(transaction.pop_all().aclose())
+            commit = asyncio.create_task(self._commit(transaction.pop_all()))
         cancellation = None
         try:
             while not commit.done():
@@ -179,12 +211,20 @@ class LakebaseCommunication:
         signal = self._signals.get(recipient)
         if signal is None:
             return
-        async with self._transaction(recipient) as connection:
-            await connection.execute(
-                text(
-                    f"DELETE FROM {self._table} WHERE recipient = :recipient AND owner_id = :owner"
-                ),
-                {"recipient": recipient, "owner": self._owner},
-            )
-        self._signals.pop(recipient, None)
-        signal.set()
+        try:
+            async with self._transaction(recipient) as connection:
+                if self._signals.get(recipient) is not signal:
+                    return
+                # The database releases its lock before the connection returns to the pool.
+                self._closing.add(signal)
+                await connection.execute(
+                    text(f"""
+                        DELETE FROM {self._table}
+                        WHERE recipient = :recipient AND owner_id = :owner
+                    """),
+                    {"recipient": recipient, "owner": self._owner},
+                )
+            self._signals.pop(recipient, None)
+            signal.set()
+        finally:
+            self._closing.discard(signal)

@@ -6,6 +6,10 @@ from typing import Protocol
 from ._types import AgentId, Envelope, Receipt, TeamError
 
 
+class _UncertainSend(ConnectionError):
+    """A send may have committed without a receipt. Further admissions risk breaking FIFO."""
+
+
 class _CommittedSend(Exception):
     """Carry a confirmed receipt without changing the type of the original cancellation."""
 
