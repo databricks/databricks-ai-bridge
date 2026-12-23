@@ -90,6 +90,9 @@ class BundledCLI(Transport):
             await self.end_input()
             try:
                 await asyncio.wait_for(process.wait(), 1)
+            except asyncio.TimeoutError:
+                # Expiring the grace period requests a kill. Only failed cleanup should lose a result.
+                pass
             finally:
                 if process.returncode is None:
                     with suppress(ProcessLookupError):

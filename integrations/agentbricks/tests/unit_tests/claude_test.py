@@ -222,6 +222,68 @@ async def run_script():
 
 
 @pytest.mark.asyncio
+async def test_slow_cli_exit_keeps_completed_turn(scaffold, cli, monkeypatch):
+    app = importlib.import_module("runtime.main").app
+    session = str(uuid4())
+    headers = {"x-forwarded-access-token": "test", "x-forwarded-user": "alice"}
+    # Keep the scripted SDK protocol, but let SDK disconnect close a real slow child.
+    transport = BundledCLI(".", {}, "model", "Answer", [])
+    child = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-I",
+        "-c",
+        "import sys, time; sys.stdin.read(); time.sleep(30)",
+        stdin=asyncio.subprocess.PIPE,
+    )
+    transport.process = child
+    monkeypatch.setattr(cli, "close", transport.close)
+    try:
+        async with runtime_client(app) as client:
+            for question in ("first", "next"):
+                body = {
+                    "id": str(uuid4()),
+                    "session_id": session,
+                    "input": [{"role": "user", "content": question}],
+                }
+                response = await asyncio.wait_for(
+                    client.post("/api/invocations", headers=headers, json=body), timeout=8
+                )
+                assert child.returncode not in (None, 0)
+                assert response.status_code == 200, response.text
+                assert response.json()["output"]["output"] == [
+                    {"role": "assistant", "content": "blue"}
+                ]
+                replay = await client.get("/api/invocations/" + body["id"], headers=headers)
+                assert replay.json() == response.json()
+        assert len(cli.inputs) == 2
+        assert cli.inputs[1]["history"] == [{"user": "first", "assistant": "blue"}]
+    finally:
+        if child.returncode is None:
+            child.kill()
+            await child.wait()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first,second,error",
+    [
+        (asyncio.CancelledError(), -9, asyncio.CancelledError),
+        (asyncio.TimeoutError(), OSError(), OSError),
+        (asyncio.TimeoutError(), asyncio.TimeoutError(), asyncio.TimeoutError),
+    ],
+)
+async def test_close_propagates_cancellation_and_reap_errors(first, second, error):
+    transport = BundledCLI(".", {}, "model", "Answer", [])
+    child = Mock(returncode=None, wait=AsyncMock(side_effect=[first, second]))
+    transport.process = child
+    with pytest.raises(error) as caught:
+        await transport.close()
+    assert type(caught.value) is error
+    child.kill.assert_called_once()
+    assert child.wait.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_cancel_interrupts_drains_and_closes(cli):
     cli.hang = True
     task = asyncio.create_task(run_script())
