@@ -264,7 +264,7 @@ def test_init_rejects_unknown_framework(tmp_path: pathlib.Path):
 def test_init_help_keeps_lowercase_selection_values():
     result = CliRunner().invoke(init_mod.init, ["--help"], obj=_Ctx())
     assert result.exit_code == 0, result.output
-    assert "[langgraph|openai]" in result.output
+    assert "[langgraph|openai|pi]" in result.output
     assert "[agentbricks|custom]" in result.output
     assert "AgentFramework" not in result.output
     assert "AgentServer" not in result.output
@@ -280,10 +280,36 @@ def test_init_json_keeps_lowercase_framework_and_server(
         ["--framework", framework.value, "--server", server.value, str(tmp_path / "proj")],
         obj=_Ctx(output="json"),
     )
+    if framework == AgentFramework.PI and server == AgentServer.CUSTOM:
+        assert result.exit_code == 2
+        assert "Pi requires a new project" in result.output
+        return
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
     assert payload["framework"] == framework.value
     assert payload["server"] == server.value
+
+
+def test_pi_scaffolds_private_sessions_and_chat(tmp_path, monkeypatch):
+    monkeypatch.setattr(init_mod, "_copy_packaged_template", _REAL_COPY)
+    dest = tmp_path / "chat"
+    result = CliRunner().invoke(init_mod.init, ["--framework", "pi", str(dest)], obj=_Ctx())
+    assert result.exit_code == 0, result.output
+    manifest = tomli.loads((dest / "agent.toml").read_text())
+    assert manifest["auth"]["user"] == {"required": True, "additional_api_scopes": ["ai-gateway"]}
+    assert "memory_store" not in manifest and "session_store" in manifest
+    assert "/api/invocations" in (dest / "ui/index.html").read_text()
+    assert "npm ci" in result.output
+    assert (dest / "package-lock.json").is_file()
+
+
+@pytest.mark.parametrize("options", [["--existing"], ["--memory-store", "memory"]])
+def test_pi_rejects_unsupported_options(tmp_path, options):
+    result = CliRunner().invoke(
+        init_mod.init, ["--framework", "pi", *options, str(tmp_path)], obj=_Ctx()
+    )
+    assert result.exit_code == 2
+    assert not list(tmp_path.iterdir())
 
 
 def test_write_env_seeds_profile_from_example(tmp_path: pathlib.Path):

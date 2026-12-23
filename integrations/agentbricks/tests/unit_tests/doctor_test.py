@@ -86,7 +86,7 @@ def test_fully_onboarded_framework_reports_success(tmp_path: pathlib.Path, frame
     assert "[fail]" not in result.output
 
 
-@pytest.mark.parametrize("framework", ["langgraph", "openai"])
+@pytest.mark.parametrize("framework", ["langgraph", "openai", "pi"])
 def test_fresh_generated_project_reports_success(tmp_path: pathlib.Path, framework: str):
     project = tmp_path / framework
     init_result = CliRunner().invoke(

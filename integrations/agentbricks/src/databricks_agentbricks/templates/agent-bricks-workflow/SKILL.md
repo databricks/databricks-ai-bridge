@@ -14,6 +14,9 @@ Skill discovery does not authorize provisioning, deployment, live calls, or dele
 - **New agent:** `agentbricks init <directory>` scaffolds a project and installs this workflow skill.
   Use `agentbricks init --help` for supported frameworks and defaults; honor the user's selection.
   Inspect `agent.toml` and the generated project instructions before changing integration points.
+- **Pi:** choose a new managed project, preserve request-user auth and use only explicitly bound
+  user-authorized UC functions. Follow its README for the pinned npm dependencies and Linux x64
+  requirement. Do not add native tools, approval flows or automatic replay.
 - **Existing agent adoption:** inspect its framework, then use
   `agentbricks init --existing --framework <framework> <directory>` when migration is requested.
   Read the generated `agent-bricks-migrate/SKILL.md` and its references. Migration remains a separate

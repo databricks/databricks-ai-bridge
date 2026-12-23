@@ -39,6 +39,10 @@ loadtest = [
     "locust>=2.31",
 ]
 # Framework adapters are optional; the CLI, store SDK, and HTTP runtime install by default.
+pi = [
+    "aiohttp>=3.12,<4",
+    "databricks-mcp>=0.9.2",
+]
 langgraph = [
     "databricks-langchain==0.21.0",
     "langgraph>=1.1.0",

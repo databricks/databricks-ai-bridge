@@ -110,7 +110,7 @@ def _infer_legacy_framework(project: pathlib.Path) -> ProjectMetadata:
         )
         raise AgentCliError(
             f"Could not determine the Agent Bricks framework for {project}: {detail}.",
-            hint="Pass `--framework openai` or `--framework langgraph`.",
+            hint="Pass `--framework openai`, `--framework langgraph`, or `--framework pi`.",
         )
     return ProjectMetadata(framework=candidates.pop(), template=None)
 

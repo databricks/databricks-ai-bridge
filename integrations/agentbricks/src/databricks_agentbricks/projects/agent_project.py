@@ -721,12 +721,18 @@ class AgentProject:
         agent.add("framework", selected_framework.value)
         agent.add("server", selected_server.value)
         document.add("agent", agent)
+        if selected_framework == AgentFramework.PI:
+            # Request-user auth namespaces both session and invocation IDs before submission.
+            document.add(
+                "auth", {"user": {"required": True, "additional_api_scopes": ["ai-gateway"]}}
+            )
         project = cls(
             project_root,
             document,
             selected_framework,
             selected_server,
             [],
+            user_auth=tool_manifest.parse_user_auth(document),
         )
         if memory_store:
             project.bind_memory_store(memory_store)
@@ -763,6 +769,10 @@ class AgentProject:
         return True
 
     def add_tool(self, spec: ToolSpec) -> bool:
+        if self.framework == AgentFramework.PI and (
+            spec.source.kind != "uc_function" or spec.auth != "user"
+        ):
+            raise AgentCliError("Pi supports only UC functions with --auth user.")
         for existing in self.tools:
             if existing.id != spec.id:
                 continue

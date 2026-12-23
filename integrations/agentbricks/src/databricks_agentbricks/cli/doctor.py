@@ -33,7 +33,7 @@ from databricks_agentbricks.services.deployment.names import (
     fit_base_name,
 )
 
-_SUPPORTED_FRAMEWORKS = ("langgraph", "openai")
+_SUPPORTED_FRAMEWORKS = ("langgraph", "openai", "pi")
 _MAX_CONFIG_BYTES = 512 * 1024
 _MAX_SOURCE_BYTES = 256 * 1024
 _MAX_SOURCE_FILES = 1_000
@@ -62,6 +62,7 @@ _TEST_DIRECTORIES = frozenset({"test", "tests", "testdata"})
 # Keep this synchronized with the public adapter calls exercised by the generated framework
 # templates. Prefix matching is intentionally forbidden: a made-up symbol is not migration proof.
 _FRAMEWORK_ADAPTER_CALLS = {
+    "pi": frozenset({"databricks_agentkit.pi.run_pi"}),
     "langgraph": frozenset(
         {
             "databricks_agentkit.langgraph.checkpointer",
@@ -231,7 +232,7 @@ def _agent_manifest(
         )
     framework = _framework(agent.get("framework"))
     if framework is None:
-        detail = f"{path} must declare agent.framework as langgraph or openai."
+        detail = f"{path} must declare agent.framework as langgraph, openai, or pi."
         return (
             _check("agent_manifest", False, detail),
             _check(
@@ -327,7 +328,7 @@ def _project_metadata(
         ), framework
     if framework is None:
         return _check(
-            "project_metadata", False, f"{path} must declare framework as langgraph or openai."
+            "project_metadata", False, f"{path} must declare framework as langgraph, openai, or pi."
         ), None
     template = result.data.get("template")
     if not isinstance(template, str) or not template.strip():
@@ -1074,7 +1075,11 @@ def inspect_project(directory: pathlib.Path) -> dict[str, Any]:
         next_step = name_fix
     elif not onboarded:
         framework_option = framework or "<langgraph|openai>"
-        next_step = f"agentbricks init --framework {framework_option} --existing <directory>"
+        next_step = (
+            "agentbricks init --framework pi <new-directory>"
+            if framework == "pi"
+            else f"agentbricks init --framework {framework_option} --existing <directory>"
+        )
     return {
         "directory": str(root),
         "framework": framework,

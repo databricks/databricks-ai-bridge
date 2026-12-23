@@ -767,6 +767,8 @@ def add_sandbox(
         )
 
     metadata = load_project_metadata(project, framework_override=framework)
+    if metadata.framework not in _SANDBOX_ADAPTERS:
+        raise AgentCliError("This framework does not support the sandbox adapter.")
     adapter = _SANDBOX_ADAPTERS[metadata.framework]
     target, effective_policy, changed = adapter.apply(project, policy)
     effective_scopes, effective_permission = _policy_cli_values(effective_policy)
