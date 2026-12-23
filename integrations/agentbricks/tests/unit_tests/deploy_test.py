@@ -96,7 +96,13 @@ class _DeployApi:
 
     host = "https://workspace.example"
     current_user = "me@example.com"
-    workspace_client = object()
+    # Source sync reconciles uv.lock through the SDK workspace API.
+    workspace_client = types.SimpleNamespace(
+        workspace=types.SimpleNamespace(
+            delete=lambda path: None,
+            upload=lambda *args, **kwargs: None,
+        )
+    )
 
     def __init__(self, events: list[tuple], *, fail_memory_grant: bool = False):
         self.events = events
@@ -1284,9 +1290,18 @@ def test_apps_client_sync_source_excludes_uv_lock_by_default_and_includes_on_req
         "--exclude",
         ".agentbricks",
     ]
-    # Opt-in: the lock ships so `uv run --frozen` can install the locked versions;
-    # local state is still never source.
-    assert calls[1] == ["sync", str(tmp_path), "/Workspace/demo", "--exclude", ".agentbricks"]
+    # Opt-in: the lock ships so `uv run --frozen` can install the locked versions.
+    # `--include` is explicit because sync honours `.gitignore`; local state is
+    # still never source.
+    assert calls[1] == [
+        "sync",
+        str(tmp_path),
+        "/Workspace/demo",
+        "--include",
+        "uv.lock",
+        "--exclude",
+        ".agentbricks",
+    ]
 
 
 def test_background_argv_forwards_include_lock(tmp_path):
