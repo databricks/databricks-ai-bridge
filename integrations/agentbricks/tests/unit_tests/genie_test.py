@@ -297,3 +297,62 @@ async def test_blank_question_rejected_before_api(client):
     with pytest.raises(ValueError, match="question"):
         await genie.GenieAgent(SPACE).ask("   ")
     client.genie.start_conversation.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_poll_schedule_initial_delay_is_1s(client, monkeypatch):
+    """First sleep is 1 s — not the previous 2 s — so fast Genie answers are caught sooner."""
+    from unittest.mock import AsyncMock
+
+    sleep = AsyncMock()
+    monkeypatch.setattr(genie.asyncio, "sleep", sleep)
+    client.genie.get_message.side_effect = [
+        _response(status="EXECUTING_QUERY"),
+        _response(status="COMPLETED"),
+    ]
+    await genie.GenieAgent(SPACE).poll(CONVERSATION, MESSAGE)
+    assert sleep.call_args.args[0] == pytest.approx(1.0)
+
+
+@pytest.mark.asyncio
+async def test_poll_schedule_holds_1s_then_backs_off(client, monkeypatch):
+    """Delay stays 1 s for the first 30 s of elapsed wait, then doubles capped at 10 s."""
+    from types import SimpleNamespace
+
+    now = [0.0]
+    sleep_values: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleep_values.append(delay)
+        now[0] += delay
+
+    async def fake_wait_for(coro, timeout):
+        return await coro
+
+    monkeypatch.setattr(genie, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(
+        genie,
+        "asyncio",
+        SimpleNamespace(
+            CancelledError=asyncio.CancelledError,
+            create_task=asyncio.create_task,
+            shield=asyncio.shield,
+            to_thread=asyncio.to_thread,
+            wait_for=fake_wait_for,
+            sleep=fake_sleep,
+            TimeoutError=asyncio.TimeoutError,
+        ),
+    )
+
+    responses = iter([_response(status="EXECUTING_QUERY")] * 35 + [_response(status="COMPLETED")])
+    client.genie.get_message.side_effect = lambda *_: next(responses)
+
+    answer = await genie.GenieAgent(SPACE, wait_seconds=500.0).poll(CONVERSATION, MESSAGE)
+    assert answer["status"] == "COMPLETED"
+
+    assert sleep_values[:30] == [pytest.approx(1.0)] * 30, "first 30 s: 1 s poll"
+    assert sleep_values[30] == pytest.approx(2.0), "backs off to 2 s after 30 s elapsed"
+    assert sleep_values[31] == pytest.approx(4.0)
+    assert sleep_values[32] == pytest.approx(8.0)
+    assert sleep_values[33] == pytest.approx(10.0), "cap at 10 s"
+    assert sleep_values[34] == pytest.approx(10.0), "stays at 10 s cap"
