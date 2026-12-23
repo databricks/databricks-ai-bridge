@@ -17,8 +17,13 @@ def _question(value) -> str:
         raise ValueError("Send one user message per invocation.")
     message = messages[0]
     text = message.get("content")
-    if (set(message) != {"role", "content"} or message["role"] != "user"
-            or not isinstance(text, str) or not text.strip() or len(text) > 16_384):
+    if (
+        set(message) != {"role", "content"}
+        or message["role"] != "user"
+        or not isinstance(text, str)
+        or not text.strip()
+        or len(text) > 16_384
+    ):
         raise ValueError("Expected a nonempty user text message of at most 16384 characters.")
     return text
 
@@ -32,16 +37,20 @@ async def invoke(value, context: InvocationContext) -> dict:
         await context.emit({"type": "delta", "content": text})
 
     try:
-        async with asyncio.timeout(120):
-            answer = await run_agent(
+        answer = await asyncio.wait_for(
+            run_agent(
                 question,
                 session_id=context.session_id,
                 actor_id=context.request_auth.namespace("actor", "claude"),
                 workspace=context.request_auth.client_for("user"),
                 on_delta=emit_delta,
-            )
+            ),
+            timeout=120,
+        )
     except Exception:
-        raise RuntimeError("Claude turn failed. Check the model, tool access and session configuration.") from None
+        raise RuntimeError(
+            "Claude turn failed. Check the model, tool access and session configuration."
+        ) from None
     message = {"role": "assistant", "content": answer}
     await context.emit({"type": "message", "message": message})
     return {"status": "completed", "output": [message]}

@@ -21,3 +21,8 @@ label { display: block; font-weight: 600; font-size: 14px; }
 .composer:focus-within { outline: 2px solid #127299; }
 textarea { flex: 1; min-width: 0; border: none; resize: vertical; outline: none; font: inherit; max-height: 30vh; }
 #send { background: #115e7d; color: white; border: none; }
+@media (max-width: 420px) {
+  header { font-size: 13px; }
+  header strong { display: block; }
+  header span { display: none; }
+}

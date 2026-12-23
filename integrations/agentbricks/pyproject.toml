@@ -43,7 +43,7 @@ claude = [
     "aiohttp==3.14.5",
     "claude-agent-sdk==0.2.200",
     "httpx>=0.28.1",
-    "mcp>=1.23.0,<2",
+    "mcp>=1.30.0,<2",
 ]
 langgraph = [
     "databricks-langchain==0.21.0",
@@ -82,6 +82,7 @@ dev = [
 tests = [
     "aiohttp==3.14.5",
     "claude-agent-sdk==0.2.200",
+    "mcp>=1.30.0,<2",
     "databricks-ai-bridge[memory]>=0.22.0",
     "fastapi>=0.129.0",
     # The model-upgrade optimizer's tests (tests/unit_tests/model_upgrades) need the `upgrade` extra.

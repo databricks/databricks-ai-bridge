@@ -37,6 +37,7 @@ async function streamTurn(text, reply) {
   if (!response.ok || !response.body) throw new Error();
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = "";
+  let receivedMessage = false;
   let completed = false;
   try {
     while (true) {
@@ -53,8 +54,9 @@ async function streamTurn(text, reply) {
         if (event.type === "delta") reply.textContent += event.content;
         if (event.type === "message") {
           reply.textContent = event.message.content;
-          completed = true;
+          receivedMessage = true;
         }
+        if (event.type === "run.completed" && receivedMessage) completed = true;
       }
       window.scrollTo(0, document.body.scrollHeight);
     }

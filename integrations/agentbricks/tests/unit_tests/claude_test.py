@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,8 +17,9 @@ import httpx
 import pytest
 from claude_agent_sdk import Transport
 from click.testing import CliRunner
+from mcp.shared.memory import create_connected_server_and_client_session
 from mcp.types import TextContent
-from template_fixtures import forget_template, import_template, runtime_client
+from template_fixtures import TEMPLATES, forget_template, import_template, runtime_client
 
 from databricks_agentbricks.cli.app import agentbricks
 from databricks_agentkit import claude
@@ -253,7 +256,9 @@ def test_scoped_manifest(scaffold):
 async def test_broker_pins_one_function():
     session = AsyncMock()
     spec = SimpleNamespace(
-        name="main__tools__lookup", description="Lookup", inputSchema={"type": "object"}
+        name="main__tools__lookup",
+        description="Lookup",
+        inputSchema={"type": "object", "properties": {"value": {"type": "string"}}},
     )
     session.list_tools.return_value = SimpleNamespace(tools=[spec], nextCursor=None)
     session.call_tool.return_value = SimpleNamespace(
@@ -262,6 +267,12 @@ async def test_broker_pins_one_function():
     tool = await _bind(session, "lookup", "main.tools.lookup")
     assert await tool.handler({"value": "sky"}) == {"content": [{"type": "text", "text": "blue"}]}
     session.call_tool.assert_awaited_once_with(spec.name, {"value": "sky"})
+    server = claude.create_sdk_mcp_server("managed", tools=[tool])
+    session.call_tool.side_effect = RuntimeError("private workspace details")
+    async with create_connected_server_and_client_session(server["instance"]) as client:
+        failure = await client.call_tool("lookup", {"value": "sky"})
+    assert failure.isError
+    assert failure.content == [TextContent(type="text", text="UC function failed.")]
     session.list_tools.return_value.tools.append(spec)
     with pytest.raises(ValueError, match="exactly"):
         await _bind(session, "lookup", "main.tools.lookup")
@@ -398,3 +409,35 @@ async def test_bundled_cli_against_local_messages():
     assert requests[0]["model"] == model
     assert not requests[0].get("tools")
     assert "/help @/untrusted" in json.dumps(requests[0]["messages"])
+
+
+def test_chat_requires_message_and_terminal_success():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise the shipped JavaScript")
+    source = (TEMPLATES / "ui/agent-claude/ui/app.js").read_text()
+    stream_turn = source[
+        source.index("async function streamTurn") : source.index("promptBox.onkeydown")
+    ]
+    program = (
+        stream_turn
+        + r"""
+import assert from 'node:assert/strict';
+import {webcrypto as crypto} from 'node:crypto';
+const session = "test";
+const window = {scrollTo() {}};
+const document = {body: {scrollHeight: 0}};
+const message = {type: "message", message: {content: "blue"}};
+const completed = {type: "run.completed"};
+function run(...events) {
+  const frames = events.map(event => "data: " + JSON.stringify(event) + "\n\n");
+  globalThis.fetch = async () => new Response(frames.join(""));
+  return streamTurn("question", {});
+}
+await assert.rejects(run(message));
+await assert.rejects(run(completed));
+await assert.rejects(run(message, {type: "run.failed"}));
+await run(message, completed);
+"""
+    )
+    subprocess.run([node, "--input-type=module", "-"], input=program, text=True, check=True)

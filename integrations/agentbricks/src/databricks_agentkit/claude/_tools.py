@@ -33,9 +33,11 @@ async def _bind(session: ClientSession, name: str, function: str) -> SdkMcpTool[
                     return {"content": [{"type": "text", "text": text}]}
         except Exception:  # Never include workspace exceptions in the model context.
             pass
-        return {"isError": True, "content": [{"type": "text", "text": "UC function failed."}]}
+        return {"is_error": True, "content": [{"type": "text", "text": "UC function failed."}]}
 
-    return SdkMcpTool(name, spec.description or name, spec.inputSchema, call)
+    # The SDK treats a schema without properties as a map of Python argument types.
+    schema = {"properties": {}, **spec.inputSchema}
+    return SdkMcpTool(name, spec.description or name, schema, call)
 
 
 async def managed_tools(
