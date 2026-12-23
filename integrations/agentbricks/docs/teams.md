@@ -153,7 +153,8 @@ application because it contains private message bodies.
 
 ### Delivery and cleanup
 
-- The sender commits a JSON envelope before returning a receipt. A transaction-level
+- The sender commits a JSON envelope as text before returning a receipt. This preserves
+  floating-point values and escaped null characters. A transaction-level
   lock serializes capacity checks and FIFO order for each recipient. The backend bounds
   queued rows. The runtime separately bounds all outstanding mail, including input already
   fetched from PostgreSQL. Set both limits to the same value for a common bound.

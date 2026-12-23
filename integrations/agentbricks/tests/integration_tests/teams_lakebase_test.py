@@ -135,3 +135,33 @@ async def test_runtime_cleans_up_queued_and_delivered_mail(mailbox, postgres_run
     async with postgres_runtime_store.engine.connect() as conn:
         table = f"{postgres_runtime_store.schema}.team_messages"
         assert (await conn.execute(text(f"SELECT count(*) FROM {table}"))).scalar_one() == 0
+
+
+@pytest.mark.parametrize("value", [6.02214076e23, 1e23, "before\x00after"])
+async def test_json_roundtrip_and_retry_preserve_exact_message_values(mailbox, value):
+    original = replace(message("one"), body={"value": value, "count": 1})
+    await mailbox.send(original)
+    assert await mailbox.receive("child") == original
+    reordered = replace(original, body={"count": 1, "value": value})
+    assert await mailbox.send(reordered) == Receipt("one")
+    with pytest.raises(TeamError, match="conflict"):
+        await mailbox.send(replace(original, body={"value": value, "count": True}))
+
+
+@pytest.mark.parametrize("value", [6.02214076e23, 1e23, "before\x00after"])
+async def test_runtime_can_deliver_all_json_values(mailbox, value):
+    async def child(ctx, turn):
+        event = await ctx.wait(timeout=2)
+        return event.body
+
+    async def main(ctx, turn):
+        ref = await ctx.spawn("worker", "check")
+        await ctx.send(ref, value)
+        assert await ctx.wait(timeout=2) == TurnFinished(ref, ref.turn_id, "completed", value)
+
+    runtime = TeamRuntime(
+        personas={"worker": Persona("", lambda _: child)}, communication=mailbox, timeout=5
+    )
+    async with runtime.open() as team:
+        await team.run(main=main, prompt="origin")
+        assert not team.delivery_failures
