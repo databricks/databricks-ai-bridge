@@ -37,11 +37,12 @@ async def test_tools_resolve_live_recipients_and_correlate_replies():
         await team.run(main=main, prompt="start")
 
 
-def test_factory_import_needs_no_framework(monkeypatch):
+@pytest.mark.parametrize("framework", ["langgraph", "openai"])
+def test_factory_import_needs_no_framework(monkeypatch, framework):
     import importlib
     import sys
 
     for package in ("langgraph", "langchain", "langchain_core", "agents"):
         monkeypatch.setitem(sys.modules, package, None)
-    monkeypatch.delitem(sys.modules, "databricks_agentkit.teams.langgraph", raising=False)
-    assert callable(importlib.import_module("databricks_agentkit.teams.langgraph").create_runner)
+    monkeypatch.delitem(sys.modules, f"databricks_agentkit.teams.{framework}", raising=False)
+    assert callable(importlib.import_module(f"databricks_agentkit.teams.{framework}").create_runner)
