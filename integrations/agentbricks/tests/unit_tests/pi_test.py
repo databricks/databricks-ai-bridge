@@ -390,3 +390,90 @@ async def test_cancelled_append_cannot_publish_uncommitted_turn(
     next_turn.invocation_id = "next"
     await pi.run_pi(MESSAGE, next_turn, model=MODEL, runtime_store=_store(status, attempt))
     assert complete.await_args_list[-1].args[-1] == []
+
+
+@pytest.mark.asyncio
+async def test_generated_app_fails_orphan_without_replay_and_releases_session(project, monkeypatch):
+    """An abandoned turn must not block a new request with fresh credentials."""
+    import runpy
+    from datetime import datetime, timedelta, timezone
+    from importlib.resources import files
+
+    from runtime_engine_test import MemoryDurableRuntimeStore
+
+    from databricks_agentkit.runtime import store as runtime_store
+
+    monkeypatch.setenv("DATABRICKS_AGENTBRICKS_RUNTIME_STORE_LOCAL", "true")
+    monkeypatch.setattr(RequestAuthContext, "client_for", lambda self, mode: object())
+    store = MemoryDurableRuntimeStore()
+    monkeypatch.setattr(runtime_store, "runtime_store_from_environment", lambda: store)
+    complete = AsyncMock(return_value="fresh")
+    monkeypatch.setattr(pi, "complete", complete)
+    auth = RequestAuthContext.from_headers({})
+    store.seed_active(
+        "abandoned",
+        {"input": MESSAGE, "invocation_id": str(uuid4())},
+        heartbeat_at=datetime.now(timezone.utc) - timedelta(minutes=1),
+        session_id=auth.namespace("session", "chat"),
+        session_sequence_number=1,
+    )
+    template = files("databricks_agentbricks").joinpath("templates/agent-pi/runtime/main.py")
+    app = runpy.run_path(str(template))["app"]
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://testserver"
+        ) as client,
+    ):
+        response = await asyncio.wait_for(
+            client.post(
+                "/api/invocations",
+                json={"id": str(uuid4()), "session_id": "chat", "input": MESSAGE},
+            ),
+            6,
+        )
+    orphan = store.states["abandoned"]
+    assert orphan.status == InvocationStatus.FAILED and orphan.attempt == 2
+    assert isinstance(orphan.response, dict)
+    error = orphan.response["error"]
+    assert isinstance(error, dict)
+    assert error["code"] == "MCP_USER_AUTH_RECOVERY_UNSUPPORTED"
+    assert response.status_code == 200, response.text
+    assert response.json()["output"]["output"][0]["content"] == "fresh"
+    complete.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["store", "discovery"])
+@pytest.mark.parametrize("status,upstream", [(429, 429), (502, 403)])
+async def test_sdk_failure_retains_safe_status_only(project, monkeypatch, source, status, upstream):
+    from databricks.sdk.errors import PermissionDenied, TooManyRequests
+
+    from databricks_agentkit.runtime.errors import describe_failure
+
+    error_type = TooManyRequests if status == 429 else PermissionDenied
+    error = error_type("private server diagnostics", error_code="PRIVATE", retry_after_secs=7)
+    if source == "store":
+        store = Mock()
+        store.get_session.side_effect = error
+        monkeypatch.setenv("AGENT_SESSION_STORE", "store")
+        monkeypatch.setattr(
+            pi, "SessionStoreClient", lambda: SimpleNamespace(set_session_store=lambda name: store)
+        )
+    else:
+        project.write_text(MANIFEST + TOOL)
+        monkeypatch.setattr(
+            RequestAuthContext,
+            "client_for",
+            lambda self, mode: SimpleNamespace(config=SimpleNamespace(host="https://testserver")),
+        )
+        mcp = Mock(alist_tools=AsyncMock(side_effect=error))
+        monkeypatch.setattr(_broker, "DatabricksMCPClient", Mock(return_value=mcp))
+    with pytest.raises(RuntimeError) as exc:
+        await pi.run_pi(MESSAGE, _context(), model=MODEL, runtime_store=_store())
+    failure = describe_failure(exc.value)
+    assert failure.status_code == status
+    assert failure.error["upstream_status"] == upstream
+    assert failure.retry_after == (7 if status == 429 else None)
+    assert "private server diagnostics" not in str(failure.error)
+    assert "upstream_code" not in failure.error

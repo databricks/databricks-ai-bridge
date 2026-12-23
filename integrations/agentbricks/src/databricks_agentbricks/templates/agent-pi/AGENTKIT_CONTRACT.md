@@ -15,7 +15,9 @@ session ID for replica affinity.
 Supply one user text message (up to 16,384 characters). The server chooses the model. Streaming
 clients receive `delta` events and a final `message` through the normal invocation event stream.
 Only `run.completed` confirms success. With `stream: false`, read the assistant message from
-`output.output[0]`. Recovery, approval resumes, actor overrides and model changes are rejected.
+`output.output[0]`. Approval resumes, actor overrides and model changes are rejected.
+After a worker loss the runtime fails the abandoned turn so the next queued turn can proceed.
+It never replays a Pi turn or its tool calls.
 
 Keep `[auth.user].required` enabled. The runtime partitions invocation and session IDs by caller.
 The adapter reads up to eight completed text turns from the latest 16 saved attempts. It checks

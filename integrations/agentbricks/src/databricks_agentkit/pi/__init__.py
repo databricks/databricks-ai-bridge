@@ -11,7 +11,7 @@ from typing import Any
 from databricks.sdk.errors import NotFound
 
 from databricks_agentkit import InvocationContext
-from databricks_agentkit.pi._broker import GatewayError, complete
+from databricks_agentkit.pi._broker import complete, safe_failure
 from databricks_agentkit.runtime.session_store_client import SessionStoreClient
 from databricks_agentkit.runtime.store import RuntimeStore
 from databricks_agentkit.runtime.tool_manifest import resolve_session_store
@@ -117,12 +117,5 @@ async def run_pi(
     async with _slots:
         try:
             return await asyncio.wait_for(_run(prompt, context, model, runtime_store), 120)
-        except GatewayError:
-            raise
-        except asyncio.TimeoutError:
-            raise GatewayError(504) from None
-        except Exception:
-            # SDK exceptions and Pi diagnostics may include credentials, prompts or tool output.
-            raise RuntimeError(
-                "Pi turn failed. Check the runtime installation, model and tool permissions."
-            ) from None
+        except Exception as exc:
+            raise safe_failure(exc) from None

@@ -27,6 +27,13 @@ async def invoke(value: Any, context: InvocationContext) -> dict:
     return await run_pi(value, context, model=MODEL, runtime_store=store)
 
 
+@app.recover
+async def recover(value: Any, context: InvocationContext) -> dict:
+    # Register for stale-work scans so an orphan cannot block the session. Request-user
+    # recovery normally fails before this hook because the original credentials are gone.
+    raise RuntimeError("Pi cannot replay an interrupted turn.")
+
+
 if (root / "ui/index.html").is_file():
 
     @app.get("/")

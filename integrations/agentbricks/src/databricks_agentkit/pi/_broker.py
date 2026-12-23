@@ -14,6 +14,7 @@ from databricks_mcp import DatabricksMCPClient
 
 from databricks_agentkit import InvocationContext
 from databricks_agentkit.pi._rpc import run_process
+from databricks_agentkit.runtime.errors import InvocationError, InvocationFailure, describe_failure
 from databricks_agentkit.runtime.pi_manifest import validate_pi_manifest
 from databricks_agentkit.runtime.tool_manifest import parse_tools, project_root, tomllib
 from databricks_agentkit.runtime.workspace import workspace_headers
@@ -66,6 +67,21 @@ class GatewayError(RuntimeError):
         )
 
 
+def safe_failure(exc: Exception) -> InvocationError:
+    """Keep runtime status classification without retaining upstream bodies or diagnostics."""
+    failure = describe_failure(GatewayError(504) if isinstance(exc, asyncio.TimeoutError) else exc)
+    details = {
+        key: failure.error[key]
+        for key in ("code", "retry_after", "upstream_status")
+        if key in failure.error
+    }
+    details["type"] = "InvocationError"
+    details["message"] = (
+        "Pi turn failed. Check the runtime installation, model and tool permissions."
+    )
+    return InvocationError(InvocationFailure(details, failure.status_code))
+
+
 class _Broker:
     def __init__(
         self,
@@ -79,8 +95,7 @@ class _Broker:
         self.history = history
         self.functions = functions
         self.token = secrets.token_hex(32)
-        self.gateway_error: GatewayError | None = None
-        self.failed = False
+        self.failure: InvocationError | None = None
         self.remaining = 12
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
@@ -90,7 +105,7 @@ class _Broker:
             raise web.HTTPUnauthorized()
         self.remaining -= 1
         try:
-            if self.remaining < 0 or self.failed:
+            if self.remaining < 0 or self.failure:
                 raise ValueError
             data = await request.json()
             if request.path == "/tool":
@@ -106,12 +121,8 @@ class _Broker:
                     raise ValueError
                 return web.Response(text=text)
             return await self._chat(request, data)
-        except (GatewayError, asyncio.TimeoutError) as exc:
-            self.gateway_error = exc if isinstance(exc, GatewayError) else GatewayError(504)
-            self.failed = True
-            raise web.HTTPBadRequest(text="Gateway request failed.") from None
-        except Exception:
-            self.failed = True
+        except Exception as exc:
+            self.failure = self.failure or safe_failure(exc)
             raise web.HTTPBadRequest(text="Pi request failed.") from None
 
     async def _chat(self, request: web.Request, data: dict[str, Any]) -> web.StreamResponse:
@@ -180,12 +191,12 @@ async def complete(
                 prompt, context, model, url, broker.token, [fn.schema for fn in functions.values()]
             )
         except Exception:
-            if broker.gateway_error:
-                raise broker.gateway_error from None
+            if broker.failure:
+                raise broker.failure from None
             raise
-        if broker.gateway_error:
-            raise broker.gateway_error
-        if broker.failed or broker.remaining == 12:
+        if broker.failure:
+            raise broker.failure
+        if broker.remaining == 12:
             raise RuntimeError("Pi did not complete through the configured gateway.")
         return answer
     finally:
