@@ -103,22 +103,22 @@ class LakebaseCommunication:
             if row is not None:
                 if (row.owner_id, row.run_id, row.attempt_id) != (self._owner, *scope):
                     raise TeamError("Inbox belongs to another owner or attempt")
-                if row.duplicate:
-                    return Receipt(envelope.id)
-                if row.pending >= self._max_inbox:
+            if row is None or not row.duplicate:
+                if row is not None and row.pending >= self._max_inbox:
                     raise TeamError("Inbox full")
-            inserted = await connection.execute(
-                text(f"""
-                    INSERT INTO {self._table}
-                        (recipient, owner_id, run_id, attempt_id, message_id, envelope)
-                    VALUES (:recipient, :owner, :run, :attempt, :message, :payload)
-                    ON CONFLICT (run_id, attempt_id, message_id) DO NOTHING
-                    RETURNING position
-                """),
-                params,
-            )
-            if inserted.scalar_one_or_none() is None:
-                raise TeamError("Message ID conflict")
+                inserted = await connection.execute(
+                    text(f"""
+                        INSERT INTO {self._table}
+                            (recipient, owner_id, run_id, attempt_id, message_id, envelope)
+                        VALUES (:recipient, :owner, :run, :attempt, :message, :payload)
+                        ON CONFLICT (run_id, attempt_id, message_id) DO NOTHING
+                        RETURNING position
+                    """),
+                    params,
+                )
+                if inserted.scalar_one_or_none() is None:
+                    raise TeamError("Message ID conflict")
+        # A previous send may have committed but lost its acknowledgement before signaling.
         signal.set()
         return Receipt(envelope.id)
 

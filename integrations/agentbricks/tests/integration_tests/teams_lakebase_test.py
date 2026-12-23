@@ -1,6 +1,7 @@
 """Exercise the team transport with real PostgreSQL transactions in a disposable schema."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import replace
 
 import pytest
@@ -43,6 +44,7 @@ async def test_fifo_and_deduplication_through_dequeue(mailbox):
     receipts = await asyncio.gather(mailbox.send(first), mailbox.send(first))
     assert receipts == [Receipt("one")] * 2
     await mailbox.send(second)
+    assert await mailbox.send(first) == Receipt("one")
     assert await mailbox.receive("child") == first
     assert await mailbox.send(first) == Receipt("one")
     with pytest.raises(TeamError, match="conflict"):
@@ -50,6 +52,32 @@ async def test_fifo_and_deduplication_through_dequeue(mailbox):
     await mailbox.send(message("three"))
     assert await mailbox.receive("child") == second
     assert await mailbox.receive("child") == message("three")
+
+
+async def test_retry_wakes_waiting_receiver_after_lost_commit_ack(mailbox, monkeypatch):
+    transaction = mailbox._transaction
+    empty_read = asyncio.Event()
+
+    @asynccontextmanager
+    async def lose_send_ack(key):
+        async with transaction(key) as connection:
+            yield connection
+        if empty_read.is_set():
+            raise ConnectionError("Lost commit acknowledgement")
+        empty_read.set()
+
+    first, second = message("one"), message("two")
+    with monkeypatch.context() as patch:
+        patch.setattr(mailbox, "_transaction", lose_send_ack)
+        waiting = asyncio.create_task(mailbox.receive("child"))
+        await asyncio.wait_for(empty_read.wait(), 2)
+        with pytest.raises(ConnectionError, match="Lost commit acknowledgement"):
+            await mailbox.send(first)
+
+    assert await mailbox.send(first) == Receipt("one")
+    assert await asyncio.wait_for(waiting, 2) == first
+    await mailbox.send(second)
+    assert await asyncio.wait_for(mailbox.receive("child"), 2) == second
 
 
 async def test_competing_transactions_cannot_exceed_capacity(mailbox):
