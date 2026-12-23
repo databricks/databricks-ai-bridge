@@ -17,3 +17,11 @@ def test_mailbox_capacity_must_be_positive():
         LakebaseCommunication(
             create_async_engine("postgresql+psycopg://"), schema="public", max_inbox=0
         )
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan")])
+def test_commit_timeout_must_be_positive_and_finite(timeout):
+    with pytest.raises(ValueError, match="commit_timeout"):
+        LakebaseCommunication(
+            create_async_engine("postgresql+psycopg://"), schema="public", commit_timeout=timeout
+        )

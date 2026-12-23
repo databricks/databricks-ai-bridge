@@ -148,8 +148,8 @@ async def run_with_lakebase(endpoint, invocation, personas, parent, prompt):
 Applications can initialize once at startup, reuse the backend on one event loop and
 dispose the engine at shutdown. Use a transactional, read-committed async engine.
 The schema name must be one ASCII identifier up to 63 characters. Initialization needs
-permission to create `team_messages` in the selected schema. Restrict table access to the
-application because it contains private message bodies.
+permission to create `team_messages` and its pending-message index in the selected schema.
+Restrict table access to the application because it contains private message bodies.
 
 ### Delivery and cleanup
 
@@ -169,7 +169,7 @@ application because it contains private message bodies.
 - The send commit and connection release share a `commit_timeout` budget (five seconds by
   default), independent of the team deadline. Set server lock and statement timeouts
   and driver network timeouts as well. Cleanup relies on cooperative driver cancellation.
-  An unknown outcome closes the recipient to further runtime sends.
+  An unknown send outcome closes the recipient to further runtime sends.
 - One receiver per member reads from the database. A local signal wakes it on new input.
   Cancelling an empty wait leaves future mail untouched. Dequeue marks a message delivered
   before handing it to the runner. Cancellation or connection loss around commit can leave
