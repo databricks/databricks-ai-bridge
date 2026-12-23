@@ -11,6 +11,35 @@ from databricks_agentkit.teams._native import team_tools
 
 
 @pytest.mark.asyncio
+async def test_cancelling_a_queued_wait_at_handoff_preserves_the_next_message():
+    release = asyncio.Event()
+    follow_up = asyncio.Event()
+
+    async def worker(ctx, turn):
+        await release.wait()
+        await ctx.send(ctx.main, "first")
+        await follow_up.wait()
+        await ctx.send(ctx.main, "second")
+
+    async def main(ctx, turn):
+        wait = next(f for f in team_tools(ctx) if isfunction(f) and f.__name__ == "team_wait")
+        await ctx.spawn("worker", "start")
+        first = asyncio.create_task(wait(5))
+        second = asyncio.create_task(wait(5))
+        first.add_done_callback(lambda _: second.cancel())
+        await asyncio.sleep(0)
+        release.set()
+        assert json.loads(await first)["body"] == "first"
+        follow_up.set()
+        with pytest.raises(asyncio.CancelledError):
+            await second
+        assert json.loads(await wait(5))["body"] == "second"
+
+    async with TeamRuntime(personas={"worker": Persona("", lambda _: worker)}).open() as team:
+        await team.run(main=main, prompt="start")
+
+
+@pytest.mark.asyncio
 async def test_parallel_tool_waits_share_the_reader_without_extending_timeouts():
     release = asyncio.Event()
 
