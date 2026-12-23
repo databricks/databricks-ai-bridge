@@ -99,6 +99,10 @@ def test_create_experiment_idempotent_creates_parent_dir_for_nested_path():
     )
     # the intermediate workspace folder is created before the experiment (mlflow won't make it)
     client.ensure_workspace_dir.assert_called_once_with("/Shared/agentbricks_traces")
+    # tagged as a GenAI experiment so the MLflow UI doesn't have to infer its kind
+    mlflow.create_experiment.assert_called_once_with(
+        "/Shared/agentbricks_traces/demo", tags={"mlflow.experimentKind": "genai_development"}
+    )
 
 
 def test_create_experiment_idempotent_reuses_existing_without_mkdir():
