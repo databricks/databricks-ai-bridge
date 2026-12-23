@@ -162,6 +162,10 @@ application because it contains private message bodies.
   original receipt even after dequeue. Reusing that ID for different input in the same
   run and attempt is rejected. The first send binds a recipient to one backend instance,
   run and attempt. Do not share recipient IDs across live runs.
+- An identical retry wakes a waiting receiver even when the inbox is full. If a sender
+  is cancelled during commit, it waits for commit and connection cleanup. The runtime
+  counts confirmed mail before propagating cancellation. If the database rejects the
+  commit, the original cancellation carries the database error as its cause.
 - One receiver per member reads from the database. A local signal wakes it on new input.
   Cancelling an empty wait leaves future mail untouched. Dequeue marks a message delivered
   before handing it to the runner. Cancellation or connection loss around commit can leave

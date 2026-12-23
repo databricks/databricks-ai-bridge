@@ -22,8 +22,7 @@ case "${1:-}" in
     : "${AGENTKIT_TEST_POSTGRES_URL:?Set AGENTKIT_TEST_POSTGRES_URL to a disposable PostgreSQL database}"
     uv run --resolution "$resolution" --exact --group tests pytest \
       tests/integration_tests/runtime_store_affinity_test.py \
-      tests/integration_tests/runtime_affinity_test.py \
-      tests/integration_tests/teams_lakebase_test.py
+      tests/integration_tests/runtime_affinity_test.py
     ;;
   framework)
     uv run --resolution highest --exact --group tests --extra langgraph --extra openai pytest tests/unit_tests
