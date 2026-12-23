@@ -4,6 +4,7 @@ import asyncio
 import http.server
 import json
 import os
+import select
 import threading
 from importlib.metadata import requires
 from pathlib import Path
@@ -14,6 +15,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from aiohttp import test_utils, web
+from mcp.types import TextContent
 from packaging.requirements import Requirement
 
 from databricks_agentkit import DurableAgentServer, pi
@@ -63,29 +65,63 @@ def project(tmp_path, monkeypatch):
 def test_pi_extra_requires_compatible_mcp():
     # The test group can mask a missing bound in a generated app's wheel dependencies.
     dependencies = [Requirement(raw) for raw in requires("databricks-agentbricks") or []]
-    (mcp,) = [
-        dep
-        for dep in dependencies
-        if dep.name == "mcp" and dep.marker and dep.marker.evaluate({"extra": "pi"})
-    ]
+    extra = {
+        dep.name: dep for dep in dependencies if dep.marker and dep.marker.evaluate({"extra": "pi"})
+    }
+    assert {"httpx", "anyio"} <= extra.keys()
+    mcp = extra["mcp"]
     assert "1.30.0" in mcp.specifier
     assert "2.0.0" not in mcp.specifier
     assert "2.4.0" not in mcp.specifier
 
 
-@pytest.mark.asyncio
-async def test_pi_discovers_and_calls_uc_with_installed_mcp_client(project, monkeypatch):
-    """Exercise OAuth provider construction and MCP negotiation with the resolved Pi extra."""
+@pytest.fixture
+def uc_server(project, monkeypatch):
+    """A separate thread can observe disconnects even if a client blocks the event loop."""
     project.write_text(MANIFEST + TOOL)
+    monkeypatch.setenv("DATABRICKS_WORKSPACE_ID", "1234")
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
-    calls = []
+    state = SimpleNamespace(
+        calls=[], fail_method=None, status=None, entered=threading.Event(), closed=threading.Event()
+    )
     name = "main__tools__lookup"
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             method = body["method"]
-            calls.append((self.path, self.headers.get("Authorization"), method, body.get("params")))
+            auth = self.headers.get("Authorization")
+            state.calls.append(
+                (
+                    self.path,
+                    auth,
+                    self.headers.get("X-Databricks-Org-Id"),
+                    method,
+                    body.get("params"),
+                )
+            )
+            if method == state.fail_method and auth == "Bearer fake-user":
+                state.entered.set()
+                if state.status:
+                    self.send_response(state.status)
+                    self.send_header("Retry-After", "7")
+                    self.end_headers()
+                    self.wfile.write(b"private-diagnostics")
+                else:
+                    # Keep the HTTP read active. Only the overall deadline can stop the stream.
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    try:
+                        for _ in range(60):
+                            self.wfile.write(b": keepalive\n\n")
+                            if select.select([self.connection], [], [], 0.05)[0]:
+                                if not self.connection.recv(1):
+                                    state.closed.set()
+                                break
+                    except ConnectionError:
+                        state.closed.set()
+                return
             if method == "notifications/initialized":
                 self.send_response(202)
                 self.end_headers()
@@ -111,26 +147,123 @@ async def test_pi_discovers_and_calls_uc_with_installed_mcp_client(project, monk
             self.wfile.write(data)
 
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
         thread.start()
-        try:
-            config = SimpleNamespace(
-                host=f"http://127.0.0.1:{server.server_port}",
-                authenticate=lambda: {"Authorization": "Bearer fake-user"},
+
+        def client(user="fake-user"):
+            return Mock(
+                config=SimpleNamespace(
+                    host=f"http://127.0.0.1:{server.server_port}",
+                    authenticate=lambda: {"Authorization": "Bearer " + user},
+                )
             )
-            functions = await _broker._functions(Mock(config=config))
-            fn = functions["managed_lookup"]
-            result = await fn.client.acall_tool(fn.remote_name, {"value": "one"})
+
+        state.client = client
+        try:
+            yield state
         finally:
             server.shutdown()
             thread.join()
-    assert not result.isError and result.content[0].text == "marker"
     assert all(
-        path == "/api/2.0/mcp/functions/main/tools/lookup" and auth == "Bearer fake-user"
-        for path, auth, _, _ in calls
+        path == "/api/2.0/mcp/functions/main/tools/lookup" and org == "1234"
+        for path, _, org, _, _ in state.calls
     )
-    assert any(method == "tools/list" for _, _, method, _ in calls)
-    assert [params["name"] for _, _, method, params in calls if method == "tools/call"] == [name]
+
+
+async def _lookup(client):
+    functions = await _broker._functions(client)
+    fn = functions["managed_lookup"]
+    result = await fn.client.acall_tool(fn.remote_name, {"value": "one"})
+    assert not result.isError
+    assert isinstance(result.content[0], TextContent) and result.content[0].text == "marker"
+
+
+@pytest.mark.asyncio
+async def test_pi_discovers_and_calls_uc_with_installed_mcp_client(uc_server):
+    await _lookup(uc_server.client())
+    assert all(auth == "Bearer fake-user" for _, auth, _, _, _ in uc_server.calls)
+    assert any(method == "tools/list" for _, _, _, method, _ in uc_server.calls)
+    assert [
+        params["name"] for _, _, _, method, params in uc_server.calls if method == "tools/call"
+    ] == ["main__tools__lookup"]
+
+
+@pytest.mark.asyncio
+async def test_uc_requires_caller_bearer_before_discovery(uc_server):
+    client = uc_server.client()
+    client.config.authenticate = lambda: {}
+    with pytest.raises(ValueError, match="request-user"):
+        await _broker._functions(client)
+    assert not uc_server.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["tools/list", "tools/call"])
+@pytest.mark.parametrize("outcome", [403, 429, "timeout", "cancel"])
+async def test_uc_failure_is_bounded_and_caller_scoped(
+    uc_server, monkeypatch, method, outcome, caplog
+):
+    uc_server.fail_method = method
+    uc_server.status = outcome if isinstance(outcome, int) else None
+    monkeypatch.setattr(_broker, "_MCP_TIMEOUT", 1.0)
+    caller = uc_server.client()
+    monkeypatch.setattr(
+        RequestAuthContext, "client_for", lambda self, mode: caller if mode == "user" else None
+    )
+    before = asyncio.all_tasks()
+
+    async def invoke():
+        if method == "tools/list":
+            with pytest.raises(_broker.InvocationError) as caught:
+                await pi.run_pi(MESSAGE, _context(), model=MODEL, runtime_store=_store())
+            return caught.value.failure
+        broker = _broker._Broker(caller, MODEL, [], await _broker._functions(caller))
+        body = json.dumps({"name": "managed_lookup", "args": {"value": "private-input"}}).encode()
+        request = test_utils.make_mocked_request(
+            "POST",
+            "/tool",
+            headers={"Authorization": "Bearer " + broker.token, "Content-Type": "application/json"},
+            payload=Mock(readany=AsyncMock(side_effect=[body, b""])),
+        )
+        with pytest.raises(web.HTTPBadRequest, match="Bad Request") as bad:
+            await broker.handle(request)
+        assert bad.value.text == "Pi request failed."
+        assert broker.failure is not None
+        return broker.failure.failure
+
+    task = asyncio.create_task(invoke())
+    if not uc_server.status:
+        assert await asyncio.to_thread(uc_server.entered.wait, 2)
+        # Another invocation must finish before the stalled operation reaches its deadline.
+        await _lookup(uc_server.client("other-user"))
+        assert not task.done()
+    if outcome == "cancel":
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+    else:
+        failure = await asyncio.wait_for(task, 2)
+        assert failure.status_code == {403: 502, 429: 429, "timeout": 504}[outcome]
+        assert failure.retry_after == (7 if outcome == 429 else None)
+        if uc_server.status:
+            assert failure.error["upstream_status"] == outcome
+        assert not any(
+            secret in str(failure.error)
+            for secret in ("private-diagnostics", "private-input", "fake-user")
+        )
+    if not uc_server.status:
+        assert await asyncio.to_thread(uc_server.closed.wait, 1)
+        assert any(
+            auth == "Bearer other-user" and m == "tools/call"
+            for _, auth, _, m, _ in uc_server.calls
+        )
+    methods = [m for _, auth, _, m, _ in uc_server.calls if auth == "Bearer fake-user"]
+    assert methods.count("initialize") == (1 if method == "tools/list" else 2)
+    assert methods.count(method) == 1
+    assert not any(
+        secret in caplog.text for secret in ("private-diagnostics", "private-input", "fake-user")
+    )
+    assert not asyncio.all_tasks() - before
 
 
 def _reasoning(text, signature):
@@ -399,10 +532,10 @@ async def test_real_pi_with_local_gateway(
         )
         mcp.acall_tool = AsyncMock(
             return_value=SimpleNamespace(
-                isError=False, content=[SimpleNamespace(type="text", text="marker")]
+                isError=False, content=[TextContent(type="text", text="marker")]
             )
         )
-        monkeypatch.setattr(_broker, "DatabricksMCPClient", Mock(return_value=mcp))
+        monkeypatch.setattr(_broker, "_UCClient", Mock(return_value=mcp))
     store = InMemoryRuntimeStore()
     app = DurableAgentServer(runtime_store=store)
     monkeypatch.setenv("DATABRICKS_AGENTBRICKS_RUNTIME_STORE_LOCAL", "true")
@@ -747,7 +880,7 @@ async def test_sdk_failure_retains_safe_status_only(project, monkeypatch, source
             lambda self, mode: SimpleNamespace(config=SimpleNamespace(host="https://testserver")),
         )
         mcp = Mock(alist_tools=AsyncMock(side_effect=error))
-        monkeypatch.setattr(_broker, "DatabricksMCPClient", Mock(return_value=mcp))
+        monkeypatch.setattr(_broker, "_UCClient", Mock(return_value=mcp))
     with pytest.raises(RuntimeError) as exc:
         await pi.run_pi(MESSAGE, _context(), model=MODEL, runtime_store=_store())
     failure = describe_failure(exc.value)

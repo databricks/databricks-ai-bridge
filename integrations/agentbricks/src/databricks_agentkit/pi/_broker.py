@@ -8,12 +8,17 @@ import json
 import logging
 import secrets
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
+import httpx
 from aiohttp import ClientSession, ClientTimeout, StreamReader, web
+from anyio import fail_after
 from databricks.sdk import WorkspaceClient
-from databricks_mcp import DatabricksMCPClient
+from mcp import ClientSession as MCPSession
+from mcp.client.streamable_http import streamable_http_client
+from mcp.types import CallToolResult, TextContent, Tool
 
 from databricks_agentkit import InvocationContext
 from databricks_agentkit.pi._rpc import run_process
@@ -23,11 +28,51 @@ from databricks_agentkit.runtime.tool_manifest import parse_tools, project_root,
 from databricks_agentkit.runtime.workspace import workspace_headers
 
 _logger = logging.getLogger(__name__)
+_MCP_TIMEOUT = 20.0
+
+
+async def _caller_headers(client: WorkspaceClient) -> dict[str, str]:
+    return {**workspace_headers(), **await asyncio.to_thread(client.config.authenticate)}
+
+
+@dataclass(frozen=True)
+class _UCClient:
+    """Use MCP directly to avoid databricks-mcp 0.9.2's blocking diagnostic POST."""
+
+    server_url: str
+    workspace_client: WorkspaceClient
+
+    @asynccontextmanager
+    async def _session(self) -> AsyncIterator[MCPSession]:
+        # Bound the whole exchange, even if the server keeps a stream open with heartbeats.
+        with fail_after(_MCP_TIMEOUT):
+            headers = await _caller_headers(self.workspace_client)
+            authorization = headers.get("Authorization", "")
+            if not authorization.startswith("Bearer ") or not authorization[7:].strip():
+                raise ValueError("UC functions require request-user bearer authentication.")
+            async with (
+                httpx.AsyncClient(headers=headers, trust_env=False, timeout=_MCP_TIMEOUT) as http,
+                streamable_http_client(self.server_url, http_client=http) as (reader, writer, _),
+                MCPSession(reader, writer) as session,
+            ):
+                await session.initialize()
+                yield session
+
+    async def alist_tools(self) -> list[Tool]:
+        async with self._session() as session:
+            listing = await session.list_tools()
+            if listing.nextCursor:
+                raise ValueError("Expected a single UC function.")
+            return listing.tools
+
+    async def acall_tool(self, name: str, arguments: dict[str, Any]) -> CallToolResult:
+        async with self._session() as session:
+            return await session.call_tool(name, arguments)
 
 
 @dataclass(frozen=True)
 class _Function:
-    client: DatabricksMCPClient
+    client: _UCClient
     remote_name: str
     schema: dict[str, Any]
 
@@ -42,7 +87,7 @@ async def _functions(client: WorkspaceClient) -> dict[str, _Function]:
         assert binding.function
         path = binding.function.replace(".", "/")
         url = f"{client.config.host.rstrip('/')}/api/2.0/mcp/functions/{path}"
-        mcp = DatabricksMCPClient(server_url=url, workspace_client=client)
+        mcp = _UCClient(server_url=url, workspace_client=client)
         (tool,) = await mcp.alist_tools()
         if tool.name != binding.function.replace(".", "__"):
             raise ValueError("Unexpected UC function returned by discovery.")
@@ -74,7 +119,9 @@ class GatewayError(RuntimeError):
 
 def safe_failure(exc: Exception) -> InvocationError:
     """Keep runtime status classification without retaining upstream bodies or diagnostics."""
-    failure = describe_failure(GatewayError(504) if isinstance(exc, asyncio.TimeoutError) else exc)
+    failure = describe_failure(
+        GatewayError(504) if isinstance(exc, (asyncio.TimeoutError, TimeoutError)) else exc
+    )
     details = {
         key: failure.error[key]
         for key in ("code", "retry_after", "upstream_status")
@@ -217,9 +264,14 @@ class _Broker:
                     raise ValueError
                 reply.stage = "tool execution"
                 result = await fn.client.acall_tool(fn.remote_name, args)
-                if result.isError or any(item.type != "text" for item in result.content):
+                if result.isError:
                     raise ValueError
-                text = "\n".join(item.text for item in result.content if item.type == "text")
+                parts = []
+                for item in result.content:
+                    if not isinstance(item, TextContent):
+                        raise ValueError
+                    parts.append(item.text)
+                text = "\n".join(parts)
                 if len(text) > 32768:
                     raise ValueError
                 return web.Response(text=text)
@@ -265,10 +317,7 @@ class _Broker:
             raise ValueError
         reply.stage = "model authentication"
         url = self.client.config.host.rstrip("/") + "/ai-gateway/mlflow/v1/chat/completions"
-        headers = {
-            **workspace_headers(),
-            **await asyncio.to_thread(self.client.config.authenticate),
-        }
+        headers = await _caller_headers(self.client)
         reply.stage = "model transport"
         async with ClientSession(timeout=ClientTimeout(total=75)) as session:
             async with session.post(
