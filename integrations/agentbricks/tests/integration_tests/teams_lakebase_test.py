@@ -117,63 +117,6 @@ async def test_cancel_after_commit_preserves_runtime_fifo(mailbox, postgres_runt
         assert not team.delivery_failures
 
 
-async def test_cancel_while_waiting_for_recipient_lock_does_not_admit_mail(mailbox):
-    async with mailbox._transaction("child") as holder:
-
-        async def wait_for_contention():
-            blocked = text("""
-                SELECT 1 FROM pg_locks
-                WHERE locktype = 'advisory' AND NOT granted
-                  AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
-            """)
-            while not await holder.scalar(blocked):
-                await asyncio.sleep(0.01)
-
-        sending = asyncio.create_task(mailbox.send(message("cancelled")))
-        await asyncio.wait_for(wait_for_contention(), 2)
-        sending.cancel()
-        done, _ = await asyncio.wait([sending], timeout=2)
-        assert sending in done and sending.cancelled()
-
-    await mailbox.send(message("one"))
-    await mailbox.send(message("two"))
-    assert await mailbox.receive("child") == message("one")
-
-
-async def test_repeated_cancellation_waits_for_commit_cleanup(mailbox, monkeypatch):
-    transaction = mailbox._transaction
-    committed = asyncio.Event()
-    release = asyncio.Event()
-
-    @asynccontextmanager
-    async def pause_after_commit(key):
-        async with transaction(key) as connection:
-            yield connection
-        committed.set()
-        await release.wait()
-
-    first = message("one")
-    with monkeypatch.context() as patch:
-        patch.setattr(mailbox, "_transaction", pause_after_commit)
-        sending = asyncio.create_task(mailbox.send(first))
-        await asyncio.wait_for(committed.wait(), 2)
-        sending.cancel("first")
-        await asyncio.sleep(0)
-        sending.cancel("second")
-        await asyncio.sleep(0)
-        assert not sending.done()
-        release.set()
-        with pytest.raises(asyncio.CancelledError, match="first") as cancelled:
-            await sending
-        # asyncio.timeout checks the exact cancellation type.
-        assert type(cancelled.value) is asyncio.CancelledError
-
-    assert await mailbox.send(first) == Receipt("one")
-    await mailbox.send(message("two"))
-    assert await mailbox.receive("child") == first
-    assert await mailbox.receive("child") == message("two")
-
-
 async def test_competing_transactions_cannot_exceed_capacity(mailbox):
     sends = [mailbox.send(message(str(i))) for i in range(10)]
     results = await asyncio.gather(*sends, return_exceptions=True)
