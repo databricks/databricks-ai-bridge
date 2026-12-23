@@ -109,7 +109,7 @@ async def _gateway_lines(content: StreamReader) -> AsyncIterator[bytes]:
 class _GatewayReply:
     """Translate one streamed gateway response to the text deltas Pi understands."""
 
-    def __init__(self) -> None:
+    def __init__(self, model: str) -> None:
         # Request-local diagnostics must never include values supplied by Pi or the gateway.
         self.stage = "model request"
         self.follow_up = False
@@ -117,6 +117,16 @@ class _GatewayReply:
         self.call_id: str | None = None
         self.signed: list[dict[str, Any]] = []
         self._summary: list[str] = []
+        self._claude = "claude" in model.lower()
+
+    def restore_content(self, message: dict[str, Any]) -> None:
+        content = message.get("content")
+        if self.signed:
+            parts = [{"type": "text", "text": content}] if content else []
+            message["content"] = [*self.signed, *parts]
+        elif self._claude and not content:
+            # Claude rejects an empty assistant message even when it calls a tool.
+            message["content"] = " "
 
     def _text(self, parts: list[Any]) -> str:
         text = []
@@ -148,6 +158,9 @@ class _GatewayReply:
             return line
         self.stage = "SSE parsing"
         event = json.loads(line[5:])
+        # A service alias can be repointed. Prefer the model served for this particular reply.
+        if isinstance(model := event.get("model"), str) and model:
+            self._claude = "claude" in model.lower()
         changed = False
         choices = event.get("choices") or []
         if len(choices) > 1:
@@ -181,7 +194,7 @@ class _Broker:
         self.remaining = 12
         # Claude requires signed blocks on tool follow-ups. Keep them in this relay only,
         # keyed by the first tool call of each assistant message, never in Pi or history.
-        self._signed: dict[str, list[dict[str, Any]]] = {}
+        self._tool_replies: dict[str, _GatewayReply] = {}
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
         if not hmac.compare_digest(
@@ -189,7 +202,7 @@ class _Broker:
         ):
             raise web.HTTPUnauthorized()
         self.remaining -= 1
-        reply = _GatewayReply()
+        reply = _GatewayReply(self.model)
         is_tool = request.path == "/tool"
         if is_tool:
             reply.stage = "tool request"
@@ -231,13 +244,8 @@ class _Broker:
             if message.get("role") != "assistant" or not (calls := message.get("tool_calls")):
                 continue
             reply.stage = "tool replay"
-            content = message.get("content")
-            if signed := self._signed.get(calls[0]["id"]):
-                parts = [{"type": "text", "text": content}] if content else []
-                message["content"] = [*signed, *parts]
-            elif not content and "claude" in self.model.lower():
-                # Claude rejects an empty assistant message even when it calls a tool.
-                message["content"] = " "
+            if previous := self._tool_replies.get(calls[0]["id"]):
+                previous.restore_content(message)
             reply.follow_up = True
         reply.stage = "tool validation"
         offset = int(messages[0]["role"] in {"system", "developer"})
@@ -276,9 +284,9 @@ class _Broker:
                 reply.stage = "SSE read"
                 async for line in _gateway_lines(response.content):
                     translated = reply.translate(line)
-                    if reply.call_id and reply.signed:
+                    if reply.call_id:
                         reply.stage = "tool assembly"
-                        self._signed[reply.call_id] = reply.signed
+                        self._tool_replies[reply.call_id] = reply
                     reply.stage = "SSE delivery"
                     if reply.done:
                         # Pi closes its reader at [DONE]. Finish in the same write so a late

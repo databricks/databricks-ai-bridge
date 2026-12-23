@@ -250,7 +250,7 @@ async def test_relay_failure_logs_only_fixed_stage(case, stage, caplog):
 
 
 def test_gateway_reply_keeps_signed_content_out_of_pi():
-    reply = _broker._GatewayReply()
+    reply = _broker._GatewayReply("system.ai.claude-sonnet-4-5")
 
     def frame(content):
         event = {"choices": [{"delta": {"content": content}}]}
@@ -261,31 +261,61 @@ def test_gateway_reply_keeps_signed_content_out_of_pi():
         frame([_reasoning("", "sig"), {"type": "text", "text": "visible"}])
     ) == frame("visible")
     assert reply.signed == [_reasoning("private", "sig")]
+    message = {"role": "assistant", "content": None, "tool_calls": [{"id": "call_a"}]}
+    reply.restore_content(message)
+    assert message["content"] == [_reasoning("private", "sig")]
     assert reply.translate(frame("ordinary")) == frame("ordinary")
     assert reply.translate(b"data: [DONE]\n") == b"data: [DONE]\n"
-    assert not _broker._GatewayReply().signed
+    assert not _broker._GatewayReply(MODEL).signed
+
+
+@pytest.mark.parametrize(
+    "requested,served,content,expected",
+    [
+        ("main.demo.writer", "claude-sonnet-4-5", None, " "),
+        ("main.demo.writer", "claude-sonnet-4-5", "checking", "checking"),
+        ("main.demo.writer", "gpt-5", None, None),
+        ("main.demo.claude_writer", "gpt-5", None, None),
+        ("main.demo.writer", None, None, None),
+        ("system.ai.claude-sonnet-4-5", None, None, " "),
+    ],
+)
+def test_tool_replay_uses_served_model(requested, served, content, expected):
+    reply = _broker._GatewayReply(requested)
+    # The resolved model can arrive before the tool call, in a different chunk.
+    for event in [
+        {"model": served, "choices": [{"delta": {"role": "assistant"}}]},
+        {"choices": [{"delta": {"tool_calls": [{"id": "call_a"}]}}]},
+    ]:
+        reply.translate(b"data: " + json.dumps(event).encode() + b"\n")
+    message = {"role": "assistant", "content": content, "tool_calls": [{"id": "call_a"}]}
+    reply.restore_content(message)
+    assert message["content"] == expected
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "use_tool,status,structured",
+    "use_tool,status,structured,served",
     [
-        (False, 200, False),
-        (True, 200, False),
-        (False, 429, False),
-        (False, 504, False),
-        (True, 200, True),
-        (False, 200, True),
+        (False, 200, False, MODEL),
+        (True, 200, False, MODEL),
+        (False, 429, False, MODEL),
+        (False, 504, False, MODEL),
+        (True, 200, True, MODEL),
+        (False, 200, True, MODEL),
+        (True, 200, False, "claude-sonnet-4-5"),
+        (True, 200, True, "claude-sonnet-4-5"),
     ],
 )
 async def test_real_pi_with_local_gateway(
-    project, monkeypatch, use_tool, status, structured, caplog
+    project, monkeypatch, use_tool, status, structured, served, caplog
 ):
     """Set PI_TEST_PROJECT to a generated app with npm ci dependencies for a real RPC turn."""
     if not (installed := os.getenv("PI_TEST_PROJECT")):
         pytest.skip("Requires the generated project's pinned Pi and Node packages")
     (project.parent / "node_modules").symlink_to(Path(installed) / "node_modules")
     calls = []
+    requested = "main.demo.writer" if served != MODEL else MODEL
     signature = "opaque-signature" + "s" * (160 * 1024)
 
     async def chat(request):
@@ -327,7 +357,7 @@ async def test_real_pi_with_local_gateway(
             finish = None if content else reason
             chunk = {
                 "id": "chatcmpl-test",
-                "model": MODEL,
+                "model": served,
                 "object": "chat.completion.chunk",
                 "created": 1,
                 "choices": [{"index": 0, "delta": content, "finish_reason": finish}],
@@ -379,7 +409,7 @@ async def test_real_pi_with_local_gateway(
 
     @app.invoke
     async def invoke(value, context):
-        return await pi.run_pi(value, context, model=MODEL, runtime_store=store)
+        return await pi.run_pi(value, context, model=requested, runtime_store=store)
 
     async def send(client):
         return await client.post(
@@ -414,7 +444,7 @@ async def test_real_pi_with_local_gateway(
                 assert calls[1]["messages"][1:3] == [*MESSAGE, *result["output"]]
     finally:
         await runner.cleanup()
-    assert calls[0]["model"] == MODEL
+    assert all(call["model"] == requested for call in calls)
     if structured:
         for private in ("opaque-signature", "private summary", "[object Object]"):
             assert private not in str(store.persisted_events)
@@ -432,6 +462,8 @@ async def test_real_pi_with_local_gateway(
         assert [t["function"]["name"] for t in calls[0]["tools"]] == ["managed_lookup"]
         mcp.acall_tool.assert_awaited_once_with("main__tools__lookup", {"value": "one"})
         assert calls[1]["messages"][-1]["content"] == "marker"
+        if not structured:
+            assert calls[1]["messages"][-2]["content"] == (" " if served != MODEL else None)
     else:
         assert not calls[0].get("tools")
 
