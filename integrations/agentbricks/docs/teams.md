@@ -164,8 +164,8 @@ Restrict table access to the application because it contains private message bod
   run and attempt. Do not share recipient IDs across live runs.
 - An identical retry wakes a waiting receiver even when the inbox is full. If a sender
   is cancelled during commit, it waits for commit and connection cleanup. The runtime
-  counts confirmed mail before propagating cancellation. If the database rejects the
-  commit, the original cancellation carries the database error as its cause.
+  counts confirmed mail before propagating cancellation. If a deferred constraint rejects
+  the commit, the original cancellation carries the database error as its cause.
 - The send commit and connection release share a `commit_timeout` budget (five seconds by
   default), independent of the team deadline. Set server lock and statement timeouts
   and driver network timeouts as well. Cleanup relies on cooperative driver cancellation.
