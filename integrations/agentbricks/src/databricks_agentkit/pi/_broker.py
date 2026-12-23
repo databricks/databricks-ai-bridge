@@ -113,6 +113,7 @@ class _GatewayReply:
         # Request-local diagnostics must never include values supplied by Pi or the gateway.
         self.stage = "model request"
         self.follow_up = False
+        self.done = False
         self.call_id: str | None = None
         self.signed: list[dict[str, Any]] = []
         self._summary: list[str] = []
@@ -140,7 +141,10 @@ class _GatewayReply:
         return "".join(text)
 
     def translate(self, line: bytes) -> bytes:
-        if not line.startswith(b"data:") or line[5:].strip() == b"[DONE]":
+        if not line.startswith(b"data:"):
+            return line
+        if line[5:].strip() == b"[DONE]":
+            self.done = True
             return line
         self.stage = "SSE parsing"
         event = json.loads(line[5:])
@@ -276,6 +280,11 @@ class _Broker:
                         reply.stage = "tool assembly"
                         self._signed[reply.call_id] = reply.signed
                     reply.stage = "SSE delivery"
+                    if reply.done:
+                        # Pi closes its reader at [DONE]. Finish in the same write so a late
+                        # gateway keepalive cannot turn a completed response into a failure.
+                        await stream.write_eof(b"data: [DONE]\n\n")
+                        return stream
                     await stream.write(translated)
                     reply.stage = "SSE read"
                 reply.stage = "SSE delivery"

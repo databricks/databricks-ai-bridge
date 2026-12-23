@@ -161,6 +161,36 @@ async def test_gateway_lines_bound_the_entire_response():
 
 
 @pytest.mark.asyncio
+async def test_relay_ends_at_fragmented_done_before_late_keepalive():
+    # Split [DONE] across the relay's 8192-byte reads.
+    prefix = b'data: {"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}\n\n:'
+    prefix = prefix.ljust(8192 - len(b"\n\ndata: [DO"), b"x") + b"\n\n"
+
+    async def chat(request):
+        return web.Response(
+            body=prefix + b"data: [DONE]\r\n\r\n: late keepalive\n\n",
+            content_type="text/event-stream",
+        )
+
+    gateway = web.Application()
+    gateway.router.add_post("/ai-gateway/mlflow/v1/chat/completions", chat)
+    async with test_utils.TestServer(gateway) as server:
+        config = SimpleNamespace(host=str(server.make_url("/")), authenticate=lambda: {})
+        broker = _broker._Broker(Mock(config=config), MODEL, [], {})
+        app = web.Application()
+        app.router.add_post("/chat/completions", broker.handle)
+        async with test_utils.TestClient(test_utils.TestServer(app)) as client:
+            async with client.post(
+                "/chat/completions",
+                headers={"Authorization": "Bearer " + broker.token},
+                json={"model": MODEL, "stream": True, "messages": MESSAGE},
+            ) as response:
+                assert response.status == 200
+                assert await response.read() == prefix + b"data: [DONE]\n\n"
+    assert broker.failure is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case,stage",
     [
@@ -177,7 +207,9 @@ async def test_relay_failure_logs_only_fixed_stage(case, stage, caplog):
 
     async def chat(request):
         if case == "event":
-            return web.Response(text="data: " + private + "\n\n", content_type="text/event-stream")
+            return web.Response(
+                text="data: " + private + "\n\ndata: [DONE]\n\n", content_type="text/event-stream"
+            )
         if case == "call":
             event = {"choices": [{"delta": {"tool_calls": [private]}}]}
             return web.Response(
@@ -301,8 +333,10 @@ async def test_real_pi_with_local_gateway(
                 "choices": [{"index": 0, "delta": content, "finish_reason": finish}],
             }
             rows.append(f"data: {json.dumps(chunk)}\n\n")
+        # Pi closes its reader at [DONE]. Bytes after the marker are outside its stream.
+        trailer = "data: invalid-after-done\n\n" if structured else ""
         return web.Response(
-            text="".join(rows) + "data: [DONE]\n\n", content_type="text/event-stream"
+            text="".join(rows) + "data: [DONE]\n\n" + trailer, content_type="text/event-stream"
         )
 
     gateway = web.Application()
