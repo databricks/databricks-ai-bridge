@@ -28,8 +28,7 @@ invocation protocol to design yourself. Bring your own agent, or start from a te
 
 - **Agent project** - `agentbricks init` scaffolds a deployable project from a framework template
   (LangGraph, OpenAI Agents, or Google ADK) with the runtime, tests, and an optional chat UI wired
-  up; you edit
-  the application code (model, tools, prompts).
+  up; you edit the application code (model, tools, prompts).
 - **`agent.toml`** - the declarative source of truth for the Databricks-managed infrastructure your
   agent depends on: tool bindings (data sandbox, managed MCP services, Unity Catalog functions),
   memory, session, and durability resources, and the model services and Prompt Registry prompts
@@ -437,7 +436,7 @@ work differently there:
 - `user:` and `app:` session state stay in one session; they are not shared across sessions.
 - MLflow traces have the root, LLM (LiteLLM autolog), and tool spans; ADK's own OpenTelemetry agent
   spans are not forwarded.
-- Claude reasoning signatures are not sent back on the next turn.
+- Claude reasoning is sent back only on tool-calling turns.
 - Sandbox tools open one MCP session per call.
 
 Each managed run is an **invocation**. Send a client-generated UUID `id` and your agent's `input`:

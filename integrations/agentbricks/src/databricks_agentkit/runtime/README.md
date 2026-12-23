@@ -41,8 +41,7 @@ agentbricks --profile <profile> deploy my-agent
 ```
 
 Use `--framework openai` for OpenAI Agents or `--framework google-adk` for Google ADK. Managed-server
-templates include a chat UI and tests;
-pass `--disable-chat-app` for an API-only project.
+templates include a chat UI and tests; pass `--disable-chat-app` for an API-only project.
 
 1. **Initialize:** `agentbricks init` generates the agent code and runtime adapter separately. It records
    the server choice and default `my-agent-memory` / `my-agent-session` bindings in `agent.toml`.

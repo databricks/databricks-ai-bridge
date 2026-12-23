@@ -208,8 +208,8 @@ User-policy invocations use the existing Runtime for synchronous, streaming, and
 including status polling, event replay, and invocation-ID idempotency. The Runtime Store persists no
 credential; request-user authentication remains process-local for the active first attempt. A
 replacement attempt fails with `MCP_USER_AUTH_RECOVERY_UNSUPPORTED` before agent code runs.
-Interactive approvals use new authenticated invocations and the ADK session's events. Existing namespaced memory and conversation-store behavior is unchanged; OBO does not add
-another saver.
+Interactive approvals use new authenticated invocations and the ADK session's events. Existing
+namespaced memory and conversation-store behavior is unchanged; OBO does not add another saver.
 
 Existing generated projects must update their copies of `agent/agent.py` and `runtime/adapter.py`
 to remove the OBO pause/resume rejection guards and translate malformed decisions to
