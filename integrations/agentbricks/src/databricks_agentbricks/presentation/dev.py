@@ -10,7 +10,7 @@ from databricks_agentbricks.presentation import render
 from databricks_agentbricks.presentation.endpoint import agent_invoke_step
 from databricks_agentbricks.projects.types import AgentServer
 from databricks_agentbricks.reporting import format_elapsed
-from databricks_agentbricks.services.dev_service import DevPreview
+from databricks_agentbricks.services.dev_service import DevPreview, detect_chat_ui
 
 
 def local_trace_label(preview: DevPreview) -> str | None:
@@ -82,7 +82,7 @@ def announce_local_url(
     base = f"http://localhost:{port}"
     deploy_name = source_dir.resolve().name
     if has_chat_ui is None:
-        has_chat_ui = (source_dir / "runtime" / "ui.py").is_file()
+        has_chat_ui = detect_chat_ui(source_dir, server)
     tool_step: str | tuple[str, str] = (
         "Edit agent/agent.py to give the agent a tool"
         if server == AgentServer.CUSTOM
