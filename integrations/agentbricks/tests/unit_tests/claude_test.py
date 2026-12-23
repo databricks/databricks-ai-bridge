@@ -8,6 +8,7 @@ import json
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -22,10 +23,13 @@ from mcp.types import TextContent
 from template_fixtures import TEMPLATES, forget_template, import_template, runtime_client
 
 from databricks_agentbricks.cli.app import agentbricks
+from databricks_agentbricks.errors import AgentCliError
+from databricks_agentbricks.projects.agent_project import AgentProject, ToolSpec
 from databricks_agentkit import claude
 from databricks_agentkit.claude._tools import _bind
 from databricks_agentkit.claude._transport import BundledCLI
 from databricks_agentkit.runtime.auth import RequestAuthContext
+from databricks_agentkit.runtime.store import InMemoryRuntimeStore
 from databricks_agentkit.runtime.tool_manifest import load_tools
 
 
@@ -192,7 +196,7 @@ async def test_caller_isolation_and_streaming(scaffold, cli):
 async def test_no_untrusted_controls(scaffold, cli, bad):
     context = SimpleNamespace(session_id="x", request_auth=Mock(), is_recovery=False)
     with pytest.raises(ValueError):
-        await scaffold.invoke(bad, context)
+        await scaffold.invoke(bad, context, runtime_store=InMemoryRuntimeStore())
     with pytest.raises(RuntimeError):
         await scaffold.recover({}, context)
     assert not cli.inputs
@@ -248,6 +252,8 @@ def test_scoped_manifest(scaffold):
     assert load_tools(expected_framework="claude")[0].function == "main.tools.lookup"
     with Path("agent.toml").open("a") as handle:
         handle.write("requires_approval = true\n")
+    with pytest.raises(AgentCliError, match="approvals"):
+        AgentProject.load()
     with pytest.raises(RuntimeError, match="approvals"):
         load_tools(expected_framework="claude")
 
@@ -317,7 +323,7 @@ async def test_gateway_pins_destination_auth_model_and_stream(monkeypatch):
         )
         async with claude.messages_gateway(
             "https://example.invalid", {"Authorization": "Bearer test"}, "fixed"
-        ) as (gateway, key):
+        ) as (gateway, key, failed):
             url = gateway + "/v1/messages"
             headers = {"x-api-key": key}
             body = {"model": "fixed", "stream": True, "max_tokens": 8192}
@@ -326,6 +332,7 @@ async def test_gateway_pins_destination_auth_model_and_stream(monkeypatch):
                 await local.post(url, headers=headers, json={**body, "model": "other"})
             ).status_code == 400
             assert (await local.post(url, headers=headers, json=body)).text == "data: hello"
+    assert not failed.done()
     assert len(requests) == 1
     request = requests[0]
     assert str(request.url) == "https://example.invalid/ai-gateway/anthropic/v1/messages"
@@ -441,3 +448,171 @@ await run(message, completed);
 """
     )
     subprocess.run([node, "--input-type=module", "-"], input=program, text=True, check=True)
+
+
+def test_tool_count_is_checked_before_writing(scaffold):
+    project = AgentProject.load()
+    for index in range(8):
+        tool = ToolSpec.uc_function(f"f{index}", function=f"main.tools.f{index}", auth="user")
+        assert project.add_tool(tool)
+    assert not project.add_tool(project.tools[-1])
+    project.write()
+    before = Path("agent.toml").read_text()
+    result = CliRunner().invoke(
+        agentbricks, ["tools", "add", "uc-function", "main.tools.f8", "--auth", "user"]
+    )
+    assert result.exit_code != 0 and "eight" in result.output
+    assert Path("agent.toml").read_text() == before
+    with Path("agent.toml").open("a") as handle:
+        handle.write(
+            '\n[[tools]]\nid="f8"\nauth="user"\nsource={kind="uc_function", function="main.tools.f8"}\n'
+        )
+    with pytest.raises(AgentCliError, match="eight"):
+        AgentProject.load()
+    with pytest.raises(RuntimeError, match="eight"):
+        load_tools(expected_framework="claude")
+
+
+def test_no_unused_memory_binding(scaffold):
+    before = Path("agent.toml").read_text()
+    result = CliRunner().invoke(agentbricks, ["memory", "bind", "unused"])
+    assert result.exit_code != 0 and "memory" in result.output
+    assert Path("agent.toml").read_text() == before
+    Path("agent.toml").write_text(before + '\n[memory_store]\nname = "unused"\n')
+    with pytest.raises(AgentCliError, match="memory"):
+        AgentProject.load()
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_session_append(scaffold, cli, monkeypatch):
+    # A cancelled to_thread can finish appending even after the runtime failed the turn.
+    from databricks_agentkit.claude import _sessions
+
+    monkeypatch.setenv("AGENT_SESSION_STORE", "sessions")
+    rows = []
+    writing, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def append(session, *, items):
+        if items[0]["user"] == "discard":
+            writing.set()
+            assert release.wait(5)
+        rows.extend(SimpleNamespace(data=item) for item in items)
+        finished.set()
+
+    client = Mock()
+    client.get_session.return_value = SimpleNamespace(session_id="session", actor_id="actor")
+    client.list_items.side_effect = lambda *args, **kwargs: reversed(rows)
+    client.append_items.side_effect = append
+    monkeypatch.setattr(
+        _sessions, "SessionStoreClient", lambda: Mock(set_session_store=lambda _: client)
+    )
+    auth = Mock()
+    auth.namespace.side_effect = lambda kind, value: "actor" if kind == "actor" else value
+    auth.client_for.return_value = RequestAuthContext.client_for(auth, "user")
+    store = InMemoryRuntimeStore()
+
+    async def invoke(question):
+        invocation_id = str(uuid4())
+        await store.accept(invocation_id, {}, session_id="session")
+        await store.claim(invocation_id)
+        context = SimpleNamespace(
+            invocation_id=invocation_id,
+            session_id="session",
+            request_auth=auth,
+            is_recovery=False,
+            emit=AsyncMock(),
+        )
+        try:
+            result = await scaffold.invoke(
+                [{"role": "user", "content": question}], context, runtime_store=store
+            )
+        except asyncio.CancelledError:
+            await store.fail(invocation_id, 1, {})
+            raise
+        await store.complete(invocation_id, 1, result)
+
+    await invoke("keep")
+    finished.clear()
+    task = asyncio.create_task(invoke("discard"))
+    try:
+        assert await asyncio.to_thread(writing.wait, 3)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+    assert await asyncio.to_thread(finished.wait, 3)
+    assert len(rows) == 2
+    await store.accept("other", {}, session_id="unrelated")
+    await store.claim("other")
+    await store.complete("other", 1, {})
+    for invocation_id in ("other", "missing"):
+        rows.append(
+            SimpleNamespace(
+                data={"invocation_id": invocation_id, "user": "skip", "assistant": "skip"}
+            )
+        )
+    await invoke("next")
+    assert cli.inputs[-1]["history"] == [{"user": "keep", "assistant": "blue"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status,expected,code",
+    [
+        (429, 429, "UPSTREAM_RATE_LIMITED"),
+        (403, 502, "UPSTREAM_ERROR"),
+        (504, 504, "UPSTREAM_TIMEOUT"),
+        (None, 504, "UPSTREAM_TIMEOUT"),
+    ],
+)
+async def test_gateway_failure_on_all_invocation_routes(
+    scaffold, cli, monkeypatch, status, expected, code
+):
+    app = importlib.import_module("runtime.main").app
+    headers = {"x-forwarded-access-token": "test", "x-forwarded-user": "alice"}
+    body = {
+        "id": str(uuid4()),
+        "session_id": str(uuid4()),
+        "input": [{"role": "user", "content": "hello"}],
+    }
+    client = httpx.AsyncClient
+
+    def upstream(request):
+        if status is None:
+            raise httpx.ReadTimeout("private details")
+        return httpx.Response(
+            status, headers={"Retry-After": "7"}, json={"error": {"message": "private details"}}
+        )
+
+    async def model(prompt, *, gateway, token, model, **kwargs):
+        async with client(trust_env=False) as local:
+            await local.post(
+                gateway + "/v1/messages",
+                headers={"x-api-key": token},
+                json={"stream": True, "model": model, "max_tokens": 10},
+            )
+        raise RuntimeError("private CLI output")
+
+    monkeypatch.setattr(claude, "_run_cli", model)
+    async with runtime_client(app) as api:
+        monkeypatch.setattr(
+            httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(upstream), **kw)
+        )
+        sync = await api.post("/api/invocations", headers=headers, json=body)
+        assert sync.status_code == expected
+        error = sync.json()["error"]
+        assert error["code"] == code and error.get("upstream_status") == status
+        assert "private" not in sync.text
+        if status == 429:
+            assert sync.headers["Retry-After"] == "7" and error["retry_after"] == 7
+        else:
+            assert "retry_after" not in error
+        url = "/api/invocations/" + body["id"]
+        assert (await api.get(url, headers=headers)).json()["error"] == error
+        events = await api.get(url + "/events", headers=headers)
+        assert "private" not in events.text
+        frames = [
+            json.loads(line[6:]) for line in events.text.splitlines() if line.startswith("data: ")
+        ]
+        assert frames[-1] == {"type": "run.failed", "error": error}

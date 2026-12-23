@@ -22,7 +22,8 @@ from claude_agent_sdk import (
 from databricks.sdk import WorkspaceClient
 
 from databricks_agentkit.claude._gateway import messages_gateway
-from databricks_agentkit.claude._sessions import Conversation
+from databricks_agentkit.claude._gateway import turn_error as turn_error
+from databricks_agentkit.claude._sessions import Conversation as Conversation
 from databricks_agentkit.claude._tools import managed_tools
 from databricks_agentkit.claude._transport import BundledCLI
 from databricks_agentkit.runtime.workspace import workspace_headers
@@ -117,8 +118,7 @@ async def run_turn(
     *,
     model: str,
     instructions: str,
-    session_id: str,
-    actor_id: str,
+    conversation: Conversation,
     workspace: WorkspaceClient,
     on_delta: Callable[[str], Awaitable[None]],
 ) -> str:
@@ -129,22 +129,32 @@ async def run_turn(
     ):
         raise ValueError("Claude requires a workspace and a Claude model service.")
     headers = {**await asyncio.to_thread(workspace.config.authenticate), **workspace_headers()}
-    conversation = Conversation(session_id, actor_id)
-    history = await asyncio.to_thread(conversation.history)
+    history = await conversation.history()
     prompt = json.dumps({"history": history, "question": question}, ensure_ascii=False)
     if len(prompt.encode()) > 128_000:
         raise ValueError("Conversation is too long. Start a new session.")
     async with AsyncExitStack() as stack:
         tools = await managed_tools(stack, host, headers)
-        async with messages_gateway(host, headers, model) as (gateway, key):
-            answer = await _run_cli(
-                prompt,
-                gateway=gateway,
-                token=key,
-                model=model,
-                instructions=instructions,
-                tools=tools,
-                on_delta=on_delta,
+        async with messages_gateway(host, headers, model) as (gateway, key, failed):
+            cli = asyncio.create_task(
+                _run_cli(
+                    prompt,
+                    gateway=gateway,
+                    token=key,
+                    model=model,
+                    instructions=instructions,
+                    tools=tools,
+                    on_delta=on_delta,
+                )
             )
+            try:
+                # Stop before the CLI can retry or replace the upstream error with SDK text.
+                await asyncio.wait((cli, failed), return_when=asyncio.FIRST_COMPLETED)
+                if failed.done():
+                    raise failed.result()
+                answer = cli.result()
+            finally:
+                cli.cancel()
+                await asyncio.gather(cli, return_exceptions=True)
     await asyncio.to_thread(conversation.append, question, answer)
     return answer

@@ -4,6 +4,8 @@ import asyncio
 
 from agent.agent import MODEL, run_agent
 from databricks_agentkit import InvocationContext
+from databricks_agentkit.claude import Conversation, turn_error
+from databricks_agentkit.runtime.store import RuntimeStore
 
 
 def _question(value) -> str:
@@ -28,7 +30,7 @@ def _question(value) -> str:
     return text
 
 
-async def invoke(value, context: InvocationContext) -> dict:
+async def invoke(value, context: InvocationContext, *, runtime_store: RuntimeStore) -> dict:
     if context.is_recovery or not context.request_auth or not context.session_id:
         raise ValueError("Claude requires a new authenticated turn with a session_id.")
     question = _question(value)
@@ -40,17 +42,19 @@ async def invoke(value, context: InvocationContext) -> dict:
         answer = await asyncio.wait_for(
             run_agent(
                 question,
-                session_id=context.session_id,
-                actor_id=context.request_auth.namespace("actor", "claude"),
+                conversation=Conversation(
+                    session_id=context.session_id,
+                    actor_id=context.request_auth.namespace("actor", "claude"),
+                    invocation_id=context.request_auth.namespace("invocation", context.invocation_id),
+                    runtime_store=runtime_store,
+                ),
                 workspace=context.request_auth.client_for("user"),
                 on_delta=emit_delta,
             ),
             timeout=120,
         )
-    except Exception:
-        raise RuntimeError(
-            "Claude turn failed. Check the model, tool access and session configuration."
-        ) from None
+    except Exception as exc:
+        raise turn_error(exc) from None
     message = {"role": "assistant", "content": answer}
     await context.emit({"type": "message", "message": message})
     return {"status": "completed", "output": [message]}

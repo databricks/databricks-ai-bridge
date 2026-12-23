@@ -10,8 +10,8 @@ INSTRUCTIONS = (
 )
 
 
-async def run_agent(question, *, session_id, actor_id, workspace, on_delta):
+async def run_agent(question, *, conversation, workspace, on_delta):
     return await run_turn(
-        question, model=MODEL, instructions=INSTRUCTIONS, session_id=session_id,
-        actor_id=actor_id, workspace=workspace, on_delta=on_delta,
+        question, model=MODEL, instructions=INSTRUCTIONS, conversation=conversation,
+        workspace=workspace, on_delta=on_delta,
     )

@@ -22,11 +22,16 @@ The adapter emits text deltas and one final assistant message through
 `context.emit`. The final message replaces the draft. Non-streaming calls get
 the same message under `output.output`. Failures produce no successful final answer.
 Cancellation attempts a bounded interrupt and drain, then closes the isolated CLI.
-A lost connection does not cancel an invocation.
+A lost connection does not cancel an invocation. Check for `run.completed`
+before accepting the streamed answer. Gateway failures retain the HTTP status
+and numeric retry delay in the runtime error where available. The CLI and
+workspace error text stay out of client responses.
 
-The host gives a fresh CLI process the last eight completed question/answer pairs
-as JSON context. A bound Session Store persists them across workers. Otherwise
-the process retains up to 128 sessions. No native Claude session files are reused.
+The host reads up to eight recent question/answer pairs. Only turns marked
+completed for the same session in the Runtime Store enter the next prompt.
+Interrupted writes or missing completion records are skipped. A bound Session
+Store persists pairs across workers. Without it, the process retains up to
+128 sessions. No native Claude session files are reused.
 The transcript cannot resume partial execution. Approval, deferred tools and
 automatic recovery fail closed. Check any external effects before retrying.
 

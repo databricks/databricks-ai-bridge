@@ -44,8 +44,6 @@ async def managed_tools(
     stack: AsyncExitStack, host: str, headers: dict[str, str]
 ) -> list[SdkMcpTool[Any]]:
     bindings = load_tools(expected_framework="claude")
-    if len(bindings) > 8:
-        raise ValueError("Claude supports at most eight UC functions.")
     tools = []
     for binding in bindings:
         assert binding.function is not None

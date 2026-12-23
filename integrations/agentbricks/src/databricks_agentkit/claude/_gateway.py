@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -9,12 +10,29 @@ from contextlib import asynccontextmanager
 import httpx
 from aiohttp import web
 
+from databricks_agentkit.runtime.errors import InvocationError, InvocationFailure, describe_failure
+
+
+def turn_error(exc: Exception) -> InvocationError:
+    """Keep runtime status and retry metadata, without returning CLI or workspace text."""
+    if isinstance(exc, asyncio.TimeoutError):
+        exc = httpx.TimeoutException("Claude turn timed out.")
+    failure = describe_failure(exc)
+    safe = {
+        key: value
+        for key, value in failure.error.items()
+        if key in {"code", "type", "upstream_status", "retry_after"}
+    }
+    safe["message"] = "Claude turn failed. Check the model, tool access and session configuration."
+    return InvocationError(InvocationFailure(error=safe, status_code=failure.status_code))
+
 
 @asynccontextmanager
 async def messages_gateway(
     host: str, headers: dict[str, str], model: str
-) -> AsyncIterator[tuple[str, str]]:
+) -> AsyncIterator[tuple[str, str, asyncio.Future[InvocationError]]]:
     key = secrets.token_hex(32)
+    failed: asyncio.Future[InvocationError] = asyncio.get_running_loop().create_future()
 
     async def messages(request: web.Request) -> web.StreamResponse:
         if request.headers.get("x-api-key") != key:
@@ -23,6 +41,15 @@ async def messages_gateway(
         if body.get("model") != model or body.get("stream") is not True:
             raise web.HTTPBadRequest()
         body["max_tokens"] = min(body["max_tokens"], 4096)
+        try:
+            return await forward(request, body)
+        except httpx.HTTPError as exc:
+            error = turn_error(exc)
+            if not failed.done():
+                failed.set_result(error)
+            return web.Response(status=error.failure.status_code)
+
+    async def forward(request: web.Request, body: dict) -> web.StreamResponse:
         async with httpx.AsyncClient(trust_env=False, timeout=60) as http:
             async with http.stream(
                 "POST",
@@ -30,6 +57,7 @@ async def messages_gateway(
                 headers={**headers, "anthropic-version": "2023-06-01"},
                 json=body,
             ) as response:
+                response.raise_for_status()
                 if response.status_code != 200:
                     raise web.HTTPBadGateway()
                 stream = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
@@ -44,6 +72,6 @@ async def messages_gateway(
     await runner.setup()
     try:
         await web.TCPSite(runner, "127.0.0.1", 0).start()
-        yield f"http://127.0.0.1:{runner.addresses[0][1]}", key
+        yield f"http://127.0.0.1:{runner.addresses[0][1]}", key, failed
     finally:
         await runner.cleanup()

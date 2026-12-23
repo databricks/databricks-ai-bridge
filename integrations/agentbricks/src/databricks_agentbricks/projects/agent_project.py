@@ -538,8 +538,9 @@ def _tool_fields(spec: ToolSpec) -> dict[str, str]:
     return {key: "none" if value is None else value for key, value in values.items()}
 
 
-def _validate_claude_tool(tool: ToolSpec) -> None:
+def _validate_claude_tool(tool: ToolSpec, count: int) -> None:
     try:
+        tool_manifest.validate_claude_tool_count(count)
         tool_manifest.validate_claude_tool(
             tool.id, tool.source.kind, tool.auth, tool.source.function
         )
@@ -667,8 +668,10 @@ class AgentProject:
                 raise AgentCliError(
                     "Claude requires request-user authentication with ai-gateway scope."
                 )
-            for tool in tools:
-                _validate_claude_tool(tool)
+            try:
+                tool_manifest.parse_tools(document.unwrap(), expected_framework="claude")
+            except RuntimeError as exc:
+                raise AgentCliError(str(exc)) from exc
         ids = [tool.id for tool in tools]
         if len(ids) != len(set(ids)):
             raise AgentCliError("agent.toml tool ids must be unique.")
@@ -784,14 +787,14 @@ class AgentProject:
         return True
 
     def add_tool(self, spec: ToolSpec) -> bool:
-        if self.framework == AgentFramework.CLAUDE:
-            _validate_claude_tool(spec)
         for existing in self.tools:
             if existing.id != spec.id:
                 continue
             if existing == spec:
                 return False
             raise _tool_conflict(existing, spec)
+        if self.framework == AgentFramework.CLAUDE:
+            _validate_claude_tool(spec, len(self.tools) + 1)
         raw_tools = self._document.get("tools")
         if isinstance(raw_tools, Array) and not raw_tools:
             # An empty `tools = []` can't hold a `[[tools]]` table; replace it with one.
@@ -830,6 +833,8 @@ class AgentProject:
         resolves the id fresh and injects it via ``AGENT_MEMORY_STORE``; the field is only recorded for
         legacy/hand-written bindings that pin the id in the manifest.
         """
+        if self.framework == AgentFramework.CLAUDE:
+            raise AgentCliError("Claude does not support memory stores.")
         return self._set_store(MEMORY_STORE_TABLE, name, store_id)
 
     def bind_session_store(self, name: str) -> bool:
