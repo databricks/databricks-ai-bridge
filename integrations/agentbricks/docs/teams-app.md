@@ -178,6 +178,22 @@ FastAPI example does not configure tracing or start a root span.
   or another turn on that member. Leave the follow-up unverified unless you can
   inspect tool events as described above.
 
+### Require a completed follow-up
+
+When a task must finish, use a deterministic controller in the main runner.
+A queued progress message can arrive after you send a follow-up. Neither that
+message nor the send receipt proves completion. Wait for an event with
+`type="turn_finished"`, `status="completed"`, the expected `agent.id` and a new
+top-level `turn_id`. The nested `agent.turn_id` always identifies the initial
+assignment. Handle timeouts, delivery failures and failed or cancelled turns
+explicitly before publishing an answer.
+
+For one result per assignment, send one follow-up at a time to an idle member
+and wait for its new outcome before sending the next. Multiple pending messages
+can share a turn. If several requests must be in flight, require explicit replies
+and match each `sender.id` and `in_reply_to` to the intended member and the
+corresponding receipt ID. Check turn completion separately.
+
 ### Check request boundaries
 
 The generated chat UI sends one new user message on each request. Another prompt
