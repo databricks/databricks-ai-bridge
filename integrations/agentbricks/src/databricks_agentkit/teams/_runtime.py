@@ -47,6 +47,7 @@ class TeamRuntime:
         self,
         *,
         personas: Mapping[str, Persona],
+        main_prompt: str = "",
         state: StateProvider | None = None,
         communication: CommunicationBackend | None = None,
         routes: RoutePolicy | None = None,
@@ -65,6 +66,7 @@ class TeamRuntime:
         if min(max_launches, max_followups, max_messages) < 0:
             raise ValueError("Team budgets must be nonnegative")
         self.personas = dict(personas)
+        self.main_prompt = main_prompt
         self.state = state
         self.communication = (
             communication if communication is not None else InMemoryCommunication(max_inbox)
@@ -123,7 +125,11 @@ class _Context:
         self.me = member.ref
         self.main = team._main.ref
         self.state = state
-        self.prompt = "" if member is team._main else team._config.personas[self.me.persona].prompt
+        self.prompt = (
+            team._config.main_prompt
+            if member is team._main
+            else team._config.personas[self.me.persona].prompt
+        )
         self._holding_slot = True
 
     def _check(self) -> None:

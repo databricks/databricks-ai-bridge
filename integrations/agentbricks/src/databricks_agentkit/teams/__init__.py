@@ -22,6 +22,7 @@ from ._types import (
     Turn,
     TurnFinished,
 )
+from .team import Team
 
 __all__ = [
     "AgentContext",
@@ -40,6 +41,7 @@ __all__ = [
     "Runner",
     "RunnerFactory",
     "StateProvider",
+    "Team",
     "TeamError",
     "TeamRun",
     "TeamRuntime",
