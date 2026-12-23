@@ -150,11 +150,13 @@ async def run_turn(
             try:
                 # Stop before the CLI can retry or replace the upstream error with SDK text.
                 await asyncio.wait((cli, failed), return_when=asyncio.FIRST_COMPLETED)
-                if failed.done():
-                    raise failed.result()
-                answer = cli.result()
             finally:
                 cli.cancel()
                 await asyncio.gather(cli, return_exceptions=True)
+    # MCP task groups wrap errors raised inside the stack in an ExceptionGroup.
+    # Read both results after clean shutdown so runtime status and retry metadata survive.
+    if failed.done():
+        raise failed.result()
+    answer = cli.result()
     await asyncio.to_thread(conversation.append, question, answer)
     return answer

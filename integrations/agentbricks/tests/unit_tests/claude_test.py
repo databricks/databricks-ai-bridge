@@ -18,6 +18,7 @@ import httpx
 import pytest
 from claude_agent_sdk import Transport
 from click.testing import CliRunner
+from databricks.sdk.errors import PermissionDenied, TooManyRequests
 from mcp.shared.memory import create_connected_server_and_client_session
 from mcp.types import TextContent
 from template_fixtures import TEMPLATES, forget_template, import_template, runtime_client
@@ -558,17 +559,41 @@ async def test_cancel_during_session_append(scaffold, cli, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "status,expected,code",
+    "source,status,expected,code",
     [
-        (429, 429, "UPSTREAM_RATE_LIMITED"),
-        (403, 502, "UPSTREAM_ERROR"),
-        (504, 504, "UPSTREAM_TIMEOUT"),
-        (None, 504, "UPSTREAM_TIMEOUT"),
+        ("gateway", 429, 429, "UPSTREAM_RATE_LIMITED"),
+        ("gateway", 403, 502, "UPSTREAM_ERROR"),
+        ("gateway", 504, 504, "UPSTREAM_TIMEOUT"),
+        ("gateway", None, 504, "UPSTREAM_TIMEOUT"),
+        ("gateway_with_tool", 429, 429, "UPSTREAM_RATE_LIMITED"),
+        ("gateway_with_tool", 403, 502, "UPSTREAM_ERROR"),
+        ("gateway_with_tool", 504, 504, "UPSTREAM_TIMEOUT"),
+        ("discovery", 429, 429, "UPSTREAM_RATE_LIMITED"),
+        ("discovery", 403, 502, "UPSTREAM_ERROR"),
+        ("session", 429, 429, "UPSTREAM_RATE_LIMITED"),
+        ("session", 403, 502, "UPSTREAM_ERROR"),
     ],
 )
-async def test_gateway_failure_on_all_invocation_routes(
-    scaffold, cli, monkeypatch, status, expected, code
+async def test_upstream_failure_on_all_invocation_routes(
+    scaffold, cli, monkeypatch, source, status, expected, code
 ):
+    if source == "session":
+        from databricks_agentkit.claude import _sessions
+
+        monkeypatch.setenv("AGENT_SESSION_STORE", "sessions")
+        session = Mock()
+        session.get_session.side_effect = (
+            TooManyRequests("private details", retry_after_secs=7)
+            if status == 429
+            else PermissionDenied("private details")
+        )
+        monkeypatch.setattr(
+            _sessions, "SessionStoreClient", lambda: Mock(set_session_store=lambda _: session)
+        )
+    if source in {"gateway_with_tool", "discovery"}:
+        project = AgentProject.load()
+        project.add_tool(ToolSpec.uc_function("lookup", function="main.tools.lookup", auth="user"))
+        project.write()
     app = importlib.import_module("runtime.main").app
     headers = {"x-forwarded-access-token": "test", "x-forwarded-user": "alice"}
     body = {
@@ -579,6 +604,32 @@ async def test_gateway_failure_on_all_invocation_routes(
     client = httpx.AsyncClient
 
     def upstream(request):
+        if request.url.path == "/api/2.0/mcp/functions/main/tools/lookup":
+            rpc = json.loads(request.content)
+            if rpc["method"] == "notifications/initialized":
+                return httpx.Response(202)
+            if rpc["method"] == "initialize":
+                result = {
+                    "protocolVersion": rpc["params"]["protocolVersion"],
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "uc", "version": "1"},
+                }
+            else:
+                assert rpc["method"] == "tools/list"
+                if source == "discovery":
+                    return httpx.Response(
+                        status, headers={"Retry-After": "7"}, text="private details"
+                    )
+                result = {
+                    "tools": [
+                        {
+                            "name": "main__tools__lookup",
+                            "inputSchema": {"type": "object", "properties": {}},
+                        }
+                    ]
+                }
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": rpc["id"], "result": result})
+        assert source.startswith("gateway")
         if status is None:
             raise httpx.ReadTimeout("private details")
         return httpx.Response(
@@ -586,6 +637,8 @@ async def test_gateway_failure_on_all_invocation_routes(
         )
 
     async def model(prompt, *, gateway, token, model, **kwargs):
+        assert source.startswith("gateway")
+        assert bool(kwargs["tools"]) == (source == "gateway_with_tool")
         async with client(trust_env=False) as local:
             await local.post(
                 gateway + "/v1/messages",
