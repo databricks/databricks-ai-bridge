@@ -341,8 +341,6 @@ projects store local state under `.agentbricks/` and `~/.agentbricks/`, use
 
 ## AgentKit SDK
 
-Use [agent teams](docs/teams.md) to run concurrent children inside one parent invocation.
-
 `AgentKitClient` adds a small resource-oriented layer over AgentKit APIs. Pass it an
 authenticated Databricks `WorkspaceClient`, or omit the argument to use the
 Databricks SDK's default authentication resolution:
