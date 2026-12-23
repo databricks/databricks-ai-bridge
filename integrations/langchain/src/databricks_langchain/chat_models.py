@@ -1154,6 +1154,9 @@ class ChatDatabricks(BaseChatModel):
                 # Ref: https://github.com/langchain-ai/langchain/blob/202d7f6c4a2ca8c7e5949d935bcf0ba9b0c23fb0/libs/partners/openai/langchain_openai/chat_models/base.py#L1098C1-L1101C45
                 if tool_choice == "any":
                     tool_choice = "required"
+            elif isinstance(tool_choice, bool):
+                # Same as langchain-openai: True means a tool must be called.
+                tool_choice = "required"
             elif isinstance(tool_choice, dict):
                 tool_names = [
                     formatted_tool["function"]["name"] for formatted_tool in formatted_tools
