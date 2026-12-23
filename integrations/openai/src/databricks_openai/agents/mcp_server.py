@@ -1,15 +1,24 @@
 from contextlib import AbstractAsyncContextManager
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import mlflow
 from agents.mcp import MCPServerStreamableHttp, MCPServerStreamableHttpParams
-from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from databricks.sdk import WorkspaceClient
 from databricks_mcp import DatabricksOAuthClientProvider
-from mcp.client.streamable_http import GetSessionIdCallback, streamablehttp_client
-from mcp.shared.message import SessionMessage
 from mcp.types import CallToolResult
 from mlflow.entities import SpanType
+
+try:
+    from mcp import Client  # noqa: F401  (present only in mcp >= 2.0.0)
+
+    _MCP_V2 = True
+except ImportError:  # mcp < 2.0.0
+    from mcp.client.streamable_http import streamablehttp_client  # ty: ignore[unresolved-import]
+
+    _MCP_V2 = False
+
+if TYPE_CHECKING:
+    from agents.mcp.server import MCPStreamTransport
 
 
 class McpServer(MCPServerStreamableHttp):
@@ -284,18 +293,16 @@ class McpServer(MCPServerStreamableHttp):
         # override stays signature-compatible across SDK versions.
         return await super().call_tool(tool_name, arguments, **kwargs)
 
-    def create_streams(
-        self,
-    ) -> AbstractAsyncContextManager[
-        tuple[
-            MemoryObjectReceiveStream[SessionMessage | Exception],
-            MemoryObjectSendStream[SessionMessage],
-            GetSessionIdCallback | None,
-        ]
-    ]:
+    def create_streams(self) -> "AbstractAsyncContextManager[MCPStreamTransport]":
+        auth = DatabricksOAuthClientProvider(self.workspace_client)
+        if _MCP_V2:
+            # openai-agents >= 0.20 picks the mcp 2 transport and forwards params["auth"]
+            self.params["auth"] = auth
+            return super().create_streams()
+
+        # mcp < 2.0.0: openai-agents < 0.20 ignores params["auth"], so pass auth directly
         url: str = self.params["url"]
         headers: dict[str, str] | None = self.params.get("headers", None)
-        auth = DatabricksOAuthClientProvider(self.workspace_client)
 
         timeout = self.params.get("timeout", 5)
         sse_read_timeout = self.params.get("sse_read_timeout", 60 * 5)
