@@ -6,6 +6,7 @@ deployment itself, and deleting it can also cover the source folder deploy uploa
 
 from __future__ import annotations
 
+import io
 import shlex
 import time
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ from databricks.sdk.errors import (
     TooManyRequests,
 )
 from databricks.sdk.service.apps import App
+from databricks.sdk.service.workspace import ImportFormat
 
 from databricks_agentbricks.clients.api_client_provider import ApiClientProvider
 from databricks_agentbricks.clients.apps_client import AppsClient, AppState
@@ -302,11 +304,50 @@ class AppProvisioner:
 
         A plain workspace upload: it neither touches the App nor needs ACTIVE compute, so deploy
         runs it while the compute boots, once app.yaml is final.
+
+        The lock is reconciled explicitly after the sync, because sync alone cannot
+        guarantee either direction: it honours ``.gitignore``, so a Git-ignored
+        ``uv.lock`` may not upload even when included, and excluding the lock does not
+        remove a copy an earlier ``--include-lock`` deploy uploaded (a fresh checkout
+        has no sync history to delete it). So with ``include_lock`` the lock file is
+        uploaded directly, and without it any stale workspace lock is deleted.
         """
+        lock_file = ctx.project.source_dir / "uv.lock"
+        if include_lock and not lock_file.is_file():
+            raise AgentCliError(
+                f"--include-lock was set but there is no uv.lock in '{ctx.project.source_dir}'. "
+                "Run `uv lock` there first, or deploy without --include-lock."
+            )
         with self._reporter.progress("Uploading the agent source…"):
             self._apps_client.sync_source(
                 ctx.project.name, ctx.project.source_dir, workspace_path, include_lock=include_lock
             )
+            workspace = self._api_client_provider.get().workspace_client.workspace
+            lock_path = f"{workspace_path.rstrip('/')}/uv.lock"
+            if include_lock:
+                try:
+                    workspace.upload(
+                        lock_path,
+                        io.BytesIO(lock_file.read_bytes()),
+                        format=ImportFormat.RAW,
+                        overwrite=True,
+                    )
+                except Exception as exc:  # noqa: BLE001 - normalized to AgentCliError
+                    raise AgentCliError(
+                        f"Could not upload uv.lock to '{lock_path}': {exc}",
+                        error_code=getattr(exc, "error_code", None),
+                    ) from exc
+            else:
+                try:
+                    workspace.delete(lock_path)
+                except NotFound:
+                    pass  # No stale lock from an earlier --include-lock deploy.
+                except Exception as exc:  # noqa: BLE001 - normalized to AgentCliError
+                    raise AgentCliError(
+                        f"Could not remove the stale uv.lock at '{lock_path}': {exc}. "
+                        "Delete it manually or redeploy with --include-lock.",
+                        error_code=getattr(exc, "error_code", None),
+                    ) from exc
 
     def roll_out(self, ctx: ResourceContext, workspace_path: str) -> None:
         """Activate the synced source as the App's deployment; requires ACTIVE compute.
