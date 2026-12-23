@@ -18,7 +18,8 @@ Only `run.completed` confirms success. With `stream: false`, read the assistant 
 `output.output[0]`. Recovery, approval resumes, actor overrides and model changes are rejected.
 
 Keep `[auth.user].required` enabled. The runtime partitions invocation and session IDs by caller.
-The adapter sends the last eight completed text turns to the model. It keeps up to 64 sessions
+The adapter reads up to eight completed text turns from the latest 16 saved attempts. It checks
+each against the matching Runtime Store record and ignores failed or expired attempts. It keeps up to 64 sessions
 per worker locally and uses the bound Session Store on deployment. Each Pi process gets a fresh
 private directory which is removed after the turn. Pi sees an invocation-local relay token.
 Python retains the Databricks credentials and selects the AI Gateway and function URLs.

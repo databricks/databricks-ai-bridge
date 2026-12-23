@@ -36,7 +36,9 @@ agentbricks tools add uc-function catalog.schema.lookup --auth user
 
 Use a trusted, read-only, idempotent function that returns text. Redeploy and authorize the
 `mcp.functions` scope. Ask Pi to call `managed_lookup`. The name is `managed_` followed by the
-tool ID. Only individually named UC functions with explicit user auth are supported. Adding a
+tool ID. IDs start with a letter and use at most 56 ASCII letters, digits, underscores or hyphens.
+UC names must fit the 64-character MCP limit after replacing dots with double underscores.
+Only individually named UC functions with explicit user auth are supported. Adding a
 function permits automatic execution without approval. Avoid tools with side effects.
 
 No native shell, filesystem, code execution, MCP discovery, arbitrary extensions, sandbox, Genie,

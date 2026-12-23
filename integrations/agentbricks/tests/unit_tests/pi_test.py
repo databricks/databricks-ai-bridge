@@ -3,10 +3,13 @@
 import asyncio
 import json
 import os
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
+import httpx
 import pytest
 
 pytest.importorskip("aiohttp")
@@ -14,13 +17,16 @@ pytest.importorskip("databricks_mcp")
 
 from aiohttp import web
 
-from databricks_agentkit import pi
+from databricks_agentkit import DurableAgentServer, pi
 from databricks_agentkit.pi import _broker, _rpc
 from databricks_agentkit.runtime.auth import RequestAuthContext
+from databricks_agentkit.runtime.store import InMemoryRuntimeStore
+from databricks_agentkit.runtime.tool_manifest import ToolManifestError
+from databricks_agentkit.runtime.types import InvocationStatus
 
 MODEL = "system.ai.test"
 MESSAGE = [{"role": "user", "content": "hello"}]
-MANIFEST = 'schema_version = 1\n[agent]\nframework = "pi"\n'
+MANIFEST = 'schema_version = 1\n[agent]\nframework = "pi"\n[auth.user]\nrequired = true\nadditional_api_scopes = ["ai-gateway"]\n'
 TOOL = """
 [[tools]]
 id = "lookup"
@@ -32,11 +38,17 @@ source = {kind = "uc_function", function = "main.tools.lookup"}
 def _context(user="alice"):
     return SimpleNamespace(
         is_recovery=False,
+        attempt=1,
         invocation_id="turn",
         session_id="shared",
         request_auth=RequestAuthContext(token=None, principal=user, local=True),
         emit=AsyncMock(),
     )
+
+
+def _store(status=InvocationStatus.COMPLETED, attempt=1):
+    state = SimpleNamespace(status=status, session_id="shared", attempt=attempt)
+    return Mock(get=AsyncMock(return_value=state))
 
 
 @pytest.fixture
@@ -50,8 +62,8 @@ def project(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("use_tool", [False, True])
-async def test_real_pi_with_local_gateway(project, monkeypatch, use_tool):
+@pytest.mark.parametrize("use_tool,status", [(False, 200), (True, 200), (False, 429), (False, 504)])
+async def test_real_pi_with_local_gateway(project, monkeypatch, use_tool, status):
     """Set PI_TEST_PROJECT to a generated app with npm ci dependencies for a real RPC turn."""
     if not (installed := os.getenv("PI_TEST_PROJECT")):
         pytest.skip("Requires the generated project's pinned Pi and Node packages")
@@ -60,6 +72,10 @@ async def test_real_pi_with_local_gateway(project, monkeypatch, use_tool):
 
     async def chat(request):
         assert request.headers.get("Authorization") == "Bearer fake-workspace"
+        if status != 200:
+            return web.Response(
+                status=status, text="private server diagnostics", headers={"Retry-After": "7"}
+            )
         body = await request.json()
         calls.append(body)
         delta = {"role": "assistant", "content": "done"}
@@ -125,13 +141,44 @@ async def test_real_pi_with_local_gateway(project, monkeypatch, use_tool):
             )
         )
         monkeypatch.setattr(_broker, "DatabricksMCPClient", Mock(return_value=mcp))
-    context = _context()
+    store = InMemoryRuntimeStore()
+    app = DurableAgentServer(runtime_store=store)
+    monkeypatch.setenv("DATABRICKS_AGENTBRICKS_RUNTIME_STORE_LOCAL", "true")
+
+    @app.invoke
+    async def invoke(value, context):
+        return await pi.run_pi(value, context, model=MODEL, runtime_store=store)
+
+    async def send(client):
+        return await client.post(
+            "/api/invocations", json={"id": str(uuid4()), "session_id": "chat", "input": MESSAGE}
+        )
+
     try:
-        result = await pi.run_pi(MESSAGE, context, model=MODEL)
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="https://testserver"
+            ) as client,
+        ):
+            response = await send(client)
+            assert response.status_code == status, response.text
+            if status != 200:
+                assert response.headers.get("Retry-After") == ("7" if status == 429 else None)
+                assert response.json()["error"]["code"] == (
+                    "UPSTREAM_RATE_LIMITED" if status == 429 else "UPSTREAM_TIMEOUT"
+                )
+                assert "private server diagnostics" not in response.text
+                return
+            result = response.json()["output"]
+            assert result["output"] == [{"role": "assistant", "content": "done"}]
+            events = [e.event["type"] for e in store.persisted_events]
+            assert events == ["run.started", "delta", "message", "run.completed"]
+            if not use_tool:
+                assert (await send(client)).status_code == 200
+                assert calls[1]["messages"][1:3] == [*MESSAGE, *result["output"]]
     finally:
         await runner.cleanup()
-    assert result["output"] == [{"role": "assistant", "content": "done"}]
-    assert [c.args[0]["type"] for c in context.emit.await_args_list] == ["delta", "message"]
     assert calls[0]["model"] == MODEL
     if use_tool:
         assert len(calls) == 2
@@ -148,12 +195,12 @@ async def test_history_is_scoped_to_user_and_only_completed_turns(project, monke
     monkeypatch.setattr(pi, "complete", complete)
     monkeypatch.setattr(RequestAuthContext, "client_for", lambda self, mode: object())
     for user in ["alice", "bob"]:
-        await pi.run_pi(MESSAGE, _context(user), model=MODEL)
+        await pi.run_pi(MESSAGE, _context(user), model=MODEL, runtime_store=_store())
         assert complete.await_args_list[-1].args[-1] == []
     with pytest.raises(RuntimeError, match="Pi turn failed") as exc:
-        await pi.run_pi(MESSAGE, _context(), model=MODEL)
+        await pi.run_pi(MESSAGE, _context(), model=MODEL, runtime_store=_store())
     assert "sensitive" not in str(exc.value)
-    await pi.run_pi(MESSAGE, _context(), model=MODEL)
+    await pi.run_pi(MESSAGE, _context(), model=MODEL, runtime_store=_store())
     assert complete.await_args_list[-1].args[-1] == [
         *MESSAGE,
         {"role": "assistant", "content": "one"},
@@ -173,7 +220,9 @@ async def test_history_is_scoped_to_user_and_only_completed_turns(project, monke
 )
 async def test_invalid_turn_never_starts_pi(extra):
     with pytest.raises(ValueError):
-        await pi.run_pi({"messages": MESSAGE, **extra}, _context(), model=MODEL)
+        await pi.run_pi(
+            {"messages": MESSAGE, **extra}, _context(), model=MODEL, runtime_store=_store()
+        )
 
 
 @pytest.mark.asyncio
@@ -182,7 +231,7 @@ async def test_never_replay_or_use_anonymous_session(field):
     context = _context()
     setattr(context, field, True if field == "is_recovery" else None)
     with pytest.raises(ValueError):
-        await pi.run_pi(MESSAGE, context, model=MODEL)
+        await pi.run_pi(MESSAGE, context, model=MODEL, runtime_store=_store())
 
 
 @pytest.mark.asyncio
@@ -197,7 +246,7 @@ async def test_never_replay_or_use_anonymous_session(field):
 )
 async def test_unsupported_binding_fails_before_discovery(project, binding):
     project.write_text(MANIFEST + binding)
-    with pytest.raises(ValueError):
+    with pytest.raises(ToolManifestError):
         await _broker._functions(Mock())
 
 
@@ -279,3 +328,65 @@ async def test_unresponsive_process_is_aborted_and_reaped(monkeypatch):
     ] == ["clear_queue", "abort"]
     kill.assert_called_once_with(process.pid, _rpc.signal.SIGKILL)
     process.communicate.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_failed_final_emit_does_not_publish_history(project, monkeypatch):
+    monkeypatch.setattr(RequestAuthContext, "client_for", lambda self, mode: object())
+    complete = AsyncMock(return_value="answer")
+    monkeypatch.setattr(pi, "complete", complete)
+    context = _context()
+    context.emit.side_effect = RuntimeError("emit failed")
+    with pytest.raises(RuntimeError, match="Pi turn failed"):
+        await pi.run_pi(MESSAGE, context, model=MODEL, runtime_store=_store())
+    await pi.run_pi(MESSAGE, _context(), model=MODEL, runtime_store=_store())
+    assert complete.await_args_list[-1].args[-1] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status,attempt", [(InvocationStatus.FAILED, 1), (InvocationStatus.COMPLETED, 2)]
+)
+async def test_cancelled_append_cannot_publish_uncommitted_turn(
+    project, monkeypatch, status, attempt
+):
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+    stored = []
+
+    def append(session, *, items):
+        started.set()
+        assert release.wait(5)
+        stored.extend(items)
+        finished.set()
+
+    context = _context()
+    auth = context.request_auth
+    store = Mock()
+    store.get_session.return_value = SimpleNamespace(
+        session_id=auth.namespace("pi", "shared"), actor_id=auth.namespace("pi-actor", "")
+    )
+    store.append_items.side_effect = append
+    store.list_items.side_effect = lambda *a, **kw: [
+        SimpleNamespace(data=item) for item in reversed(stored)
+    ]
+    monkeypatch.setenv("AGENT_SESSION_STORE", "store")
+    monkeypatch.setattr(
+        pi, "SessionStoreClient", lambda: SimpleNamespace(set_session_store=lambda name: store)
+    )
+    monkeypatch.setattr(RequestAuthContext, "client_for", lambda self, mode: object())
+    complete = AsyncMock(return_value="answer")
+    monkeypatch.setattr(pi, "complete", complete)
+    task = asyncio.create_task(pi.run_pi(MESSAGE, context, model=MODEL, runtime_store=_store()))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+    assert await asyncio.to_thread(finished.wait, 5)
+    assert len(stored) == 1
+    next_turn = _context()
+    next_turn.invocation_id = "next"
+    await pi.run_pi(MESSAGE, next_turn, model=MODEL, runtime_store=_store(status, attempt))
+    assert complete.await_args_list[-1].args[-1] == []

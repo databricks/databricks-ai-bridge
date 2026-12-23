@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hmac
-import re
 import secrets
 from dataclasses import dataclass
 from typing import Any
@@ -15,6 +14,7 @@ from databricks_mcp import DatabricksMCPClient
 
 from databricks_agentkit import InvocationContext
 from databricks_agentkit.pi._rpc import run_process
+from databricks_agentkit.runtime.pi_manifest import validate_pi_manifest
 from databricks_agentkit.runtime.tool_manifest import parse_tools, project_root, tomllib
 from databricks_agentkit.runtime.workspace import workspace_headers
 
@@ -29,20 +29,10 @@ class _Function:
 async def _functions(client: WorkspaceClient) -> dict[str, _Function]:
     with (project_root() / "agent.toml").open("rb") as source:
         document = tomllib.load(source)
+    validate_pi_manifest(document)
     bindings = parse_tools(document, expected_framework="pi")
     functions = {}
-    if len(bindings) > 8:
-        raise ValueError("Too many Pi tools.")
-    for binding, raw in zip(bindings, document.get("tools", []), strict=True):
-        if (
-            binding.kind != "uc_function"
-            or binding.auth != "user"
-            or set(raw) != {"source", "auth", "id"}
-            or set(raw["source"]) != {"kind", "function"}
-            or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,55}", binding.id)
-            or not re.fullmatch(r"[\w-]+\.[\w-]+\.[\w-]+", binding.function or "", re.ASCII)
-        ):
-            raise ValueError("Pi accepts only explicitly named user-authorized UC functions.")
+    for binding in bindings:
         assert binding.function
         path = binding.function.replace(".", "/")
         url = f"{client.config.host.rstrip('/')}/api/2.0/mcp/functions/{path}"
@@ -63,6 +53,19 @@ async def _functions(client: WorkspaceClient) -> dict[str, _Function]:
     return functions
 
 
+class GatewayError(RuntimeError):
+    """Only forward numeric status and retry information to the runtime error mapper."""
+
+    def __init__(self, status: int, retry_after: str | None = None):
+        super().__init__("Databricks AI Gateway request failed.")
+        self.status_code = status
+        self.retry_after_secs = (
+            int(retry_after)
+            if retry_after and len(retry_after) <= 9 and retry_after.isdecimal()
+            else None
+        )
+
+
 class _Broker:
     def __init__(
         self,
@@ -76,6 +79,7 @@ class _Broker:
         self.history = history
         self.functions = functions
         self.token = secrets.token_hex(32)
+        self.gateway_error: GatewayError | None = None
         self.failed = False
         self.remaining = 12
 
@@ -102,6 +106,10 @@ class _Broker:
                     raise ValueError
                 return web.Response(text=text)
             return await self._chat(request, data)
+        except (GatewayError, asyncio.TimeoutError) as exc:
+            self.gateway_error = exc if isinstance(exc, GatewayError) else GatewayError(504)
+            self.failed = True
+            raise web.HTTPBadRequest(text="Gateway request failed.") from None
         except Exception:
             self.failed = True
             raise web.HTTPBadRequest(text="Pi request failed.") from None
@@ -134,8 +142,10 @@ class _Broker:
             async with session.post(
                 url, headers=headers, json=body, allow_redirects=False
             ) as response:
-                if response.status != 200 or response.content_type != "text/event-stream":
-                    raise ValueError
+                if response.status != 200:
+                    raise GatewayError(response.status, response.headers.get("Retry-After"))
+                if response.content_type != "text/event-stream":
+                    raise GatewayError(502)
                 stream = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
                 await stream.prepare(request)
                 size = 0
@@ -165,9 +175,16 @@ async def complete(
     try:
         await web.TCPSite(runner, "127.0.0.1", 0).start()
         url = f"http://127.0.0.1:{runner.addresses[0][1]}"
-        answer = await run_process(
-            prompt, context, model, url, broker.token, [fn.schema for fn in functions.values()]
-        )
+        try:
+            answer = await run_process(
+                prompt, context, model, url, broker.token, [fn.schema for fn in functions.values()]
+            )
+        except Exception:
+            if broker.gateway_error:
+                raise broker.gateway_error from None
+            raise
+        if broker.gateway_error:
+            raise broker.gateway_error
         if broker.failed or broker.remaining == 12:
             raise RuntimeError("Pi did not complete through the configured gateway.")
         return answer

@@ -867,3 +867,34 @@ def test_deployment_name_failure_with_other_failures_keeps_migration_step(tmp_pa
 
     assert _deployment_name_check(report)["status"] == "fail"
     assert report["next_step"].startswith("agentbricks init --framework")
+
+
+def _pi_function(tool_id: str) -> str:
+    return f"""
+[[tools]]
+id = "{tool_id}"
+auth = "user"
+source = {{kind = "uc_function", function = "main.tools.lookup"}}
+"""
+
+
+@pytest.mark.parametrize(
+    "binding",
+    [
+        _pi_function("lookup.v2"),
+        "".join(_pi_function(f"lookup{i}") for i in range(9)),
+        _pi_function("lookup") + "policy = {approval = true}",
+        _pi_function("lookup") + "requires_approval = true",
+        '[memory_store]\nname = "unused"',
+    ],
+)
+def test_doctor_rejects_unsupported_pi_bindings(tmp_path, binding):
+    root = tmp_path / "chat"
+    result = CliRunner().invoke(agentbricks, ["init", "--framework", "pi", str(root)])
+    assert result.exit_code == 0, result.output
+    with (root / "agent.toml").open("a") as file:
+        file.write("\n" + binding + "\n")
+    report = doctor_module.inspect_project(root)
+    check = next(c for c in report["checks"] if c["id"] == "agent_manifest")
+    assert check["status"] == "fail"
+    assert "Pi" in check["detail"]

@@ -1050,3 +1050,27 @@ def test_load_without_discoverable_project_uses_cli_error(
 
     with pytest.raises(AgentCliError, match="Could not locate agent.toml"):
         AgentProject.load()
+
+
+def test_pi_rejects_unsupported_bindings_before_editing(tmp_path):
+    project = AgentProject.create(tmp_path, framework="pi", server="agentbricks")
+    with pytest.raises(AgentCliError, match="memory store"):
+        project.bind_memory_store("unused")
+    with pytest.raises(AgentCliError, match="function IDs"):
+        project.add_tool(
+            ToolSpec.uc_function("lookup.v2", function="main.data.lookup", auth="user")
+        )
+    with pytest.raises(AgentCliError, match="auth user"):
+        project.add_tool(ToolSpec.uc_function("lookup", function="main.data.lookup", auth="app"))
+    assert not project.tools and project.memory_store is None
+    for index in range(8):
+        spec = ToolSpec.uc_function(
+            f"lookup{index}", function=f"main.data.lookup{index}", auth="user"
+        )
+        assert project.add_tool(spec)
+    project.write()
+    reloaded = AgentProject.load(tmp_path)
+    assert not reloaded.add_tool(spec)
+    with pytest.raises(AgentCliError, match="eight"):
+        reloaded.add_tool(ToolSpec.uc_function("ninth", function="main.data.ninth", auth="user"))
+    assert reloaded.tools == project.tools

@@ -22,7 +22,7 @@ from databricks_agentbricks.projects.types import (
     parse_framework,
     parse_server,
 )
-from databricks_agentkit.runtime import tool_manifest
+from databricks_agentkit.runtime import pi_manifest, tool_manifest
 from databricks_agentkit.runtime.cors import allowed_origins_from_manifest, validate_allowed_origins
 
 # agent.toml resource-table names, read by the manifest parsing below (and by `agentbricks dev`/`deploy`).
@@ -635,6 +635,8 @@ class AgentProject:
         framework = parse_framework(_required_string(agent.get("framework"), "agent.framework"))
         server = parse_server(_required_string(agent.get("server"), "agent.server"))
         try:
+            if framework == AgentFramework.PI:
+                pi_manifest.validate_pi_manifest(document)
             user_auth = tool_manifest.parse_user_auth(document)
         except tool_manifest.ToolManifestError as exc:
             raise AgentCliError(str(exc)) from exc
@@ -769,16 +771,19 @@ class AgentProject:
         return True
 
     def add_tool(self, spec: ToolSpec) -> bool:
-        if self.framework == AgentFramework.PI and (
-            spec.source.kind != "uc_function" or spec.auth != "user"
-        ):
-            raise AgentCliError("Pi supports only UC functions with --auth user.")
         for existing in self.tools:
             if existing.id != spec.id:
                 continue
             if existing == spec:
                 return False
             raise _tool_conflict(existing, spec)
+        if self.framework == AgentFramework.PI:
+            if len(self.tools) >= pi_manifest.MAX_FUNCTIONS:
+                raise AgentCliError("Pi supports at most eight UC functions.")
+            try:
+                pi_manifest.validate_pi_function(spec.id, _tool_table(spec)["source"], spec.auth)
+            except tool_manifest.ToolManifestError as exc:
+                raise AgentCliError(str(exc)) from exc
         raw_tools = self._document.get("tools")
         if isinstance(raw_tools, Array) and not raw_tools:
             # An empty `tools = []` can't hold a `[[tools]]` table; replace it with one.
@@ -817,6 +822,8 @@ class AgentProject:
         resolves the id fresh and injects it via ``AGENT_MEMORY_STORE``; the field is only recorded for
         legacy/hand-written bindings that pin the id in the manifest.
         """
+        if self.framework == AgentFramework.PI:
+            raise AgentCliError("Pi does not support memory store bindings.")
         return self._set_store(MEMORY_STORE_TABLE, name, store_id)
 
     def bind_session_store(self, name: str) -> bool:
@@ -1005,6 +1012,11 @@ class AgentProject:
         return True
 
     def write(self) -> pathlib.Path:
+        if self.framework == AgentFramework.PI:
+            try:
+                pi_manifest.validate_pi_manifest(self._document)
+            except tool_manifest.ToolManifestError as exc:
+                raise AgentCliError(str(exc)) from exc
         rendered = tomlkit.dumps(self._document)
         try:
             tomlkit.parse(rendered)

@@ -9,20 +9,22 @@ from fastapi.responses import FileResponse
 
 from databricks_agentkit import DurableAgentServer, InvocationContext
 from databricks_agentkit.pi import run_pi
+from databricks_agentkit.runtime.store import runtime_store_from_environment
 from databricks_agentkit.runtime.tool_manifest import project_root, resolve_model_service
 
 root = project_root()
 load_dotenv(root / ".env", override=False)
 MODEL = resolve_model_service() or "system.ai.claude-sonnet-5-5"
 
-app = DurableAgentServer()
+store = runtime_store_from_environment()
+app = DurableAgentServer(runtime_store=store)
 if not app.auth_policy.user_required:
     raise RuntimeError("Pi requires [auth.user] required = true in agent.toml.")
 
 
 @app.invoke
 async def invoke(value: Any, context: InvocationContext) -> dict:
-    return await run_pi(value, context, model=MODEL)
+    return await run_pi(value, context, model=MODEL, runtime_store=store)
 
 
 if (root / "ui/index.html").is_file():
