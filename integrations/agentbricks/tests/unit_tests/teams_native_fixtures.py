@@ -1,13 +1,22 @@
 """Drive the same member lifecycle through both optional framework adapters."""
 
+import threading
+
 from template_history_fixtures import SessionStoreTransport
 
 from databricks_agentkit.teams import MemberState, Persona, TeamRuntime, TurnFinished
 
 
 async def exercise_history(monkeypatch, adapter, factory, durable):
-    transport = SessionStoreTransport()
-    monkeypatch.setattr(adapter, "SessionStoreClient", lambda _: transport)
+    loop_thread = threading.current_thread()
+    clients = []
+
+    def create_client(_):
+        client = SessionStoreTransport()
+        clients.append((threading.current_thread(), client))
+        return client
+
+    monkeypatch.setattr(adapter, "SessionStoreClient", create_client)
     monkeypatch.setenv("AGENT_SESSION_STORE", "unrelated")
     monkeypatch.setenv("AGENT_MEMORY_STORE", "unrelated")
 
@@ -28,6 +37,10 @@ async def exercise_history(monkeypatch, adapter, factory, durable):
     runtime = TeamRuntime(personas={"worker": worker}, state=state)
     async with runtime.open() as team:
         first, second, receipt = await team.run(main=main, prompt="private parent task")
-    assert set(transport.items) == ({first.id, second.id} if durable else set())
-    assert all(s.session_store_name == "explicit" for s in transport.sessions.values())
+    expected = (first, second) if durable else ()
+    for (thread, client), agent in zip(clients, expected, strict=True):
+        assert thread is not loop_thread
+        assert set(client.items) == {agent.id}
+        assert client.sessions[agent.id].actor_id == agent.id
+        assert client.sessions[agent.id].session_store_name == "explicit"
     return receipt

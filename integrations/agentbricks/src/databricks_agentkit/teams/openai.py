@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
@@ -47,13 +48,16 @@ def create_runner(
 
     def build(state: MemberState) -> Runner:
         allowed = member_tools(state, grants, memory_tools)
-        session = (
-            DatabricksSessionStore(state.session_id, state.session_store, actor_id=state.session_id)
-            if state.session_store
-            else None
-        )
+        session_id, store = state.session_id, state.session_store
+        session = None
 
         async def run(ctx: AgentContext, turn: Turn) -> str:
+            nonlocal session
+            if session is None and store:
+                # Workspace authentication can run a blocking CLI subprocess.
+                session = await asyncio.to_thread(
+                    DatabricksSessionStore, session_id, store, actor_id=session_id
+                )
             agent = Agent(
                 name=ctx.me.persona,
                 model=model,

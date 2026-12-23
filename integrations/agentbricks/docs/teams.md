@@ -143,7 +143,14 @@ Logical separation does not isolate files, credentials or Python globals.
 Check both `event.sender == target` and `event.in_reply_to == receipt.id` for an
 `Envelope` reply. A child can report progress and still fail. Collect each `TurnFinished`
 by agent and turn ID. Its status is `completed`, `failed` or `cancelled`. Only completed
-turns publish results. A failed child closes. Timeout leaves work running.
+turns publish results. A failed child closes. The parent sees the failure status without
+private exception details. For diagnostics, record the failing stage and member and turn
+IDs inside your runners and hooks. Keep private inputs and exception text out of replies.
+
+A timeout leaves work running. The timeout bounds the wait for an event. Before the
+runner can resume, it must reacquire a slot, which can take longer. With one slot, a
+child that waits for the parent while holding the slot can stall the run until its
+deadline. Use `ctx.wait` for team events so other runners can make progress.
 
 A runner receives the persona instructions as `ctx.prompt` and its assignment as
 `turn.task`. Call `wait` between safe steps to handle incoming messages during a turn.
@@ -157,7 +164,9 @@ that could not be handed to the runner yield `DeliveryFailed` with the receipt I
 By default one invocation allows four concurrent runners including the parent, 16 launches,
 64 follow-up turns, 256 messages and 64 outstanding messages per recipient. Configure
 `max_concurrency`, `max_launches`, `max_followups`, `max_messages` and `max_inbox` on
-`TeamRuntime`. Invalid operations or exhausted budgets raise `TeamError`. The run deadline
+`TeamRuntime`. Route, capacity and lifecycle violations raise `TeamError`. A message
+that fails JSON serialization raises `TypeError`. A negative or nonfinite wait timeout
+raises `ValueError`. The run deadline
 (`timeout=300` seconds) raises `asyncio.TimeoutError`. Use cooperative async runners and
 transports that propagate cancellation. Shutdown waits for their cleanup. The concurrency
 limit applies to runners, so avoid starting extra model calls in detached tasks.
@@ -220,8 +229,8 @@ async def run_with_lakebase(endpoint, invocation, personas, parent, prompt):
 Applications can initialize once at startup, reuse the backend on one event loop and
 dispose the engine at shutdown. Use a transactional, read-committed async engine.
 The schema name must be one ASCII identifier up to 63 characters. Initialization needs
-permission to create `team_messages` in the selected schema. Restrict table access to the
-application because it contains private message bodies.
+permission to create `team_messages` and its pending-message index in the selected schema.
+Restrict table access to the application because it contains private message bodies.
 
 ### Delivery and cleanup
 
@@ -234,6 +243,14 @@ application because it contains private message bodies.
   original receipt even after dequeue. Reusing that ID for different input in the same
   run and attempt is rejected. The first send binds a recipient to one backend instance,
   run and attempt. Do not share recipient IDs across live runs.
+- An identical retry wakes a waiting receiver even when the inbox is full. If a sender
+  is cancelled during commit, it waits for commit and connection cleanup. The runtime
+  counts confirmed mail before propagating cancellation. If a deferred constraint rejects
+  the commit, the original cancellation carries the database error as its cause.
+- The send commit and connection release share a `commit_timeout` budget (five seconds by
+  default), independent of the team deadline. Set server lock and statement timeouts
+  and driver network timeouts as well. Cleanup relies on cooperative driver cancellation.
+  An unknown send outcome closes the recipient to further runtime sends.
 - One receiver per member reads from the database. A local signal wakes it on new input.
   Cancelling an empty wait leaves future mail untouched. Dequeue marks a message delivered
   before handing it to the runner. Cancellation or connection loss around commit can leave

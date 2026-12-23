@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
@@ -37,6 +38,7 @@ def create_runner(
     memory_store enables memory tools, partitioned by memory_scope.
     """
     from langchain.agents import create_agent
+    from langchain.agents.middleware import wrap_model_call
     from langchain_core.language_models import BaseChatModel
     from langchain_core.messages import AIMessage
     from langchain_core.tools import tool
@@ -53,20 +55,27 @@ def create_runner(
         raise TypeError("Pass a configured LangChain chat model")
     grants = tuple(tools)
 
+    @wrap_model_call
+    async def restore_reasoning(request, handler):
+        # Claude requires the signed reasoning blocks on tool continuations.
+        return await handler(request.override(messages=gateway_messages(request.messages)))
+
     def build(state: MemberState) -> Runner:
         allowed = member_tools(state, grants, memory_tools)
-        saver = (
-            DatabricksSessionStoreSaver(state.session_store)
-            if state.session_store
-            else InMemorySaver()
-        )
+        store = state.session_store
+        saver = None if store else InMemorySaver()
 
         async def run(ctx: AgentContext, turn: Turn) -> str:
+            nonlocal saver
+            if saver is None:
+                # Workspace authentication can run a blocking CLI subprocess.
+                saver = await asyncio.to_thread(DatabricksSessionStoreSaver, store)
             agent = create_agent(
                 model=model,
                 tools=[*allowed, *(tool(fn) for fn in team_tools(ctx))],
                 system_prompt=system_prompt(ctx, instructions),
                 checkpointer=saver,
+                middleware=[restore_reasoning],
             )
             result = await agent.ainvoke(
                 {"messages": [{"role": "user", "content": turn_input(turn)}]},
