@@ -333,6 +333,22 @@ def _tool(value: object) -> ToolRecord:
     return record
 
 
+def validate_claude_tool_count(count: int) -> None:
+    if count > 8:
+        raise ToolManifestError("Claude supports at most eight UC functions.")
+
+
+def validate_claude_tool(name: str, kind: str, auth: str | None, function: str | None) -> None:
+    """A broker binding must be an exact function path and a literal SDK tool name."""
+    if (
+        kind != "uc_function"
+        or auth != "user"
+        or not re.fullmatch(r"[A-Za-z0-9_-]{1,48}", name)
+        or not re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){2}", function or "")
+    ):
+        raise ToolManifestError("Claude supports only individual UC functions with --auth user.")
+
+
 def parse_tools(document: Mapping[str, Any], *, expected_framework: str) -> tuple[ToolRecord, ...]:
     """Parse managed bindings from an already loaded manifest snapshot."""
     if document.get("schema_version") != 1:
@@ -347,6 +363,16 @@ def parse_tools(document: Mapping[str, Any], *, expected_framework: str) -> tupl
     if not isinstance(raw_tools, list):
         raise RuntimeError("agent.toml tools must be an array of tables.")
     tools = tuple(_tool(item) for item in raw_tools)
+    if expected_framework == "claude":
+        validate_claude_tool_count(len(tools))
+        if "memory_store" in document:
+            raise ToolManifestError("Claude does not support memory stores.")
+        for raw, tool in zip(raw_tools, tools, strict=True):
+            validate_claude_tool(tool.id, tool.kind, tool.auth, tool.function)
+            if set(raw) != {"id", "auth", "source"} or set(raw["source"]) != {"kind", "function"}:
+                raise ToolManifestError(
+                    "Claude does not support additional tool policies or approvals."
+                )
     ids = [tool.id for tool in tools]
     if len(ids) != len(set(ids)):
         raise RuntimeError("agent.toml tool ids must be unique.")

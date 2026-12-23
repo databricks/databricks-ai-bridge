@@ -27,7 +27,7 @@ invocation protocol to design yourself. Bring your own agent, or start from a te
 ![Deployment: from a blank directory to a running service](docs/deployment.svg)
 
 - **Agent project** - `agentbricks init` scaffolds a deployable project from a framework template
-  (LangGraph or OpenAI Agents) with the runtime, tests, and an optional chat UI wired up; you edit
+  (LangGraph, OpenAI Agents or Claude Agent SDK) with the runtime, tests, and an optional chat UI wired up; you edit
   the application code (model, tools, prompts).
 - **`agent.toml`** - the declarative source of truth for the Databricks-managed infrastructure your
   agent depends on: tool bindings (data sandbox, managed MCP services, Unity Catalog functions),
@@ -54,7 +54,7 @@ The two ways to run an agent:
   server with no `DurableAgentServer`: you define your own endpoints, request/response shapes, and protocol.
   `agentbricks dev` and `agentbricks deploy` run and ship it the same way.
 
-Both managed framework templates support human approval with request-user (OBO) tools. A new
+The LangGraph and OpenAI Agents templates support human approval with request-user (OBO) tools. A new
 invocation from the same authenticated user resumes the saved state with that request's tool
 credentials; the browser can use its existing valid login session.
 
@@ -62,6 +62,7 @@ credentials; the browser can use its existing valid login session.
 | --- | --- |
 | LangGraph | Approve, edit, or reject according to the middleware policy |
 | OpenAI Agents SDK | Approve or reject, with the pending tool call's `call_id` |
+| Claude Agent SDK | No approvals or resume. Bind only functions safe to run automatically. |
 
 Automatic OBO failure recovery remains unsupported. Existing generated apps need the corresponding
 template source updates; upgrading the installed package does not rewrite their agent or adapter.
@@ -422,8 +423,24 @@ agentbricks --profile <profile> deploy my-agent
 Use the URL `agentbricks dev` prints (port 8000, or `--app-port`). Agents on different ports can run
 side by side. Requests can fail with HTTP 500 for a few seconds while the app starts.
 
-Use `--framework openai` for OpenAI Agents. Templates keep agent code separate from the runtime
-adapter and declare default Session and Memory Store bindings in `agent.toml`.
+Use `--framework openai` for OpenAI Agents. LangGraph and OpenAI Agents declare default
+Session and Memory Store bindings in `agent.toml`.
+
+For Claude Agent SDK, use a Linux environment without system Claude configuration:
+
+```sh
+agentbricks init my-claude --framework claude
+cd my-claude
+agentbricks doctor .
+agentbricks dev
+```
+
+The [Claude project](src/databricks_agentbricks/templates/agent-claude/README.md) includes
+streaming chat and a Session Store binding. It requires the managed server, user authorization
+and access to a Claude model on the Databricks AI Gateway. Only individually named UC functions
+with user auth are supported. See the [Claude contract](src/databricks_agentbricks/templates/agent-claude/AGENTKIT_CONTRACT.md)
+for the input format, limits and unsupported features. During development, use the matching
+Agent Bricks package source as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Each managed run is an **invocation**. Send a client-generated UUID `id` and your agent's `input`:
 
@@ -978,7 +995,7 @@ see [`cli.md`](cli.md). The tree below is a quick overview.
 agentbricks [-p <profile>] [-o text|json]
   login        [--profile P]
   logout
-  init         [--framework openai|langgraph] [--server agentbricks|custom]
+  init         [--framework openai|langgraph|claude] [--server agentbricks|custom]
                [--disable-chat-app]
                [--memory-store NAME] [--session-store NAME]
                [--existing] [--profile P] [directory]
@@ -1238,7 +1255,7 @@ agentbricks sessions items append --help
 For projects with `[agent].server = "agentbricks"` (the default from `agentbricks init`), `agent.toml` is the
 declarative source of truth for Databricks-managed infrastructure: the Runtime Store, sandbox,
 managed MCP, Genie and Unity Catalog function bindings, plus memory and session resources. `agentbricks tools
-add` updates only this file; direct TOML edits have the same behavior. Both managed-server framework
+add` updates only this file; direct TOML edits have the same behavior. The LangGraph and OpenAI Agents
 adapters read the managed bindings at runtime without generating or patching agent source:
 
 ```sh

@@ -264,7 +264,7 @@ def test_init_rejects_unknown_framework(tmp_path: pathlib.Path):
 def test_init_help_keeps_lowercase_selection_values():
     result = CliRunner().invoke(init_mod.init, ["--help"], obj=_Ctx())
     assert result.exit_code == 0, result.output
-    assert "[langgraph|openai]" in result.output
+    assert "[langgraph|openai|claude]" in result.output
     assert "[agentbricks|custom]" in result.output
     assert "AgentFramework" not in result.output
     assert "AgentServer" not in result.output
@@ -280,6 +280,10 @@ def test_init_json_keeps_lowercase_framework_and_server(
         ["--framework", framework.value, "--server", server.value, str(tmp_path / "proj")],
         obj=_Ctx(output="json"),
     )
+    if framework == AgentFramework.CLAUDE and server == AgentServer.CUSTOM:
+        assert result.exit_code != 0 and "requires --server agentbricks" in result.output
+        assert not (tmp_path / "proj").exists()
+        return
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
     assert payload["framework"] == framework.value

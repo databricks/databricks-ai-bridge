@@ -21,7 +21,7 @@ from databricks_agentbricks.errors import AgentCliError
 from databricks_agentbricks.projects.app_manifest import AppManifest
 from databricks_agentbricks.projects.config import require_managed_tool_support
 from databricks_agentbricks.projects.resolver import ProjectResolver
-from databricks_agentbricks.projects.types import AgentServer
+from databricks_agentbricks.projects.types import AgentFramework, AgentServer
 from databricks_agentkit.runtime.cors import CORS_ALLOWED_ORIGINS_ENV
 from databricks_agentkit.runtime.store import RUNTIME_STORE_LOCAL_ENV
 from databricks_agentkit.runtime.tool_manifest import (
@@ -64,6 +64,7 @@ class DevPreview:
     source_dir: pathlib.Path
     port: int
     server: AgentServer | None
+    framework: AgentFramework | None
     tracing_uri: str | None
     local_experiment_name: str | None
     tracing_warning: str | None
@@ -82,6 +83,13 @@ class DevPlan:
     entry_point: pathlib.Path
     prepare_environment: bool
     app_port: int
+
+
+def detect_chat_ui(source_dir: pathlib.Path, server: AgentServer | None) -> bool:
+    """Recognize the Python chat overlay and the managed server's static chat app."""
+    return (source_dir / "runtime" / "ui.py").is_file() or (
+        server == AgentServer.AGENTBRICKS and (source_dir / "ui" / "index.html").is_file()
+    )
 
 
 class DevService:
@@ -170,10 +178,12 @@ class DevService:
                     local_env or None,
                     allowed_origins=project.allowed_origins if project is not None else None,
                 )
+                server = project.server if project else None
                 preview = DevPreview(
                     source_dir=source_dir,
                     port=port,
-                    server=project.server if project else None,
+                    server=server,
+                    framework=project.framework if project else None,
                     tracing_uri=tracing_env.get("MLFLOW_TRACKING_URI"),
                     local_experiment_name=tracing_env.get("MLFLOW_EXPERIMENT_NAME"),
                     tracing_warning=tracing.warning,
@@ -181,7 +191,7 @@ class DevService:
                     memory_store=memory_store,
                     session_store=session_store,
                     trace_experiment=trace_experiment,
-                    has_chat_ui=(source_dir / "runtime" / "ui.py").is_file(),
+                    has_chat_ui=detect_chat_ui(source_dir, server),
                 )
                 app_port = self._free_port()
             yield DevPlan(

@@ -86,7 +86,7 @@ def test_fully_onboarded_framework_reports_success(tmp_path: pathlib.Path, frame
     assert "[fail]" not in result.output
 
 
-@pytest.mark.parametrize("framework", ["langgraph", "openai"])
+@pytest.mark.parametrize("framework", ["langgraph", "openai", "claude"])
 def test_fresh_generated_project_reports_success(tmp_path: pathlib.Path, framework: str):
     project = tmp_path / framework
     init_result = CliRunner().invoke(
@@ -108,7 +108,10 @@ def test_plain_repository_is_a_normal_failed_report(tmp_path: pathlib.Path):
     assert "Framework: unknown" in result.output
     assert "[fail] agent_manifest:" in result.output
     assert "not onboarded" in result.output
-    assert "agentbricks init --framework <langgraph|openai> --existing <directory>" in result.output
+    assert (
+        "agentbricks init --framework <langgraph|openai|claude> --existing <directory>"
+        in result.output
+    )
     assert "Traceback" not in result.output
 
 
@@ -169,7 +172,7 @@ def test_json_report_has_stable_shape_and_failure_exit_code(tmp_path: pathlib.Pa
         "onboarded": False,
         "checks": report["checks"],
         "summary": {"total": 8, "passed": 0, "failed": 8},
-        "next_step": "agentbricks init --framework <langgraph|openai> --existing <directory>",
+        "next_step": "agentbricks init --framework <langgraph|openai|claude> --existing <directory>",
     }
     assert [check["id"] for check in report["checks"]] == [
         "agent_manifest",
@@ -741,7 +744,7 @@ def test_unknown_framework_next_step_requires_explicit_choice(tmp_path: pathlib.
     text_result = CliRunner().invoke(agentbricks, ["doctor", str(tmp_path)])
     json_result = CliRunner().invoke(agentbricks, ["--output", "json", "doctor", str(tmp_path)])
 
-    expected = "agentbricks init --framework <langgraph|openai> --existing <directory>"
+    expected = "agentbricks init --framework <langgraph|openai|claude> --existing <directory>"
     assert text_result.exit_code == 1
     assert expected in text_result.output
     assert json_result.exit_code == 1

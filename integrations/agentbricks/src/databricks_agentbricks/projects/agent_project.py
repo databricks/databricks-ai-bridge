@@ -538,6 +538,16 @@ def _tool_fields(spec: ToolSpec) -> dict[str, str]:
     return {key: "none" if value is None else value for key, value in values.items()}
 
 
+def _validate_claude_tool(tool: ToolSpec, count: int) -> None:
+    try:
+        tool_manifest.validate_claude_tool_count(count)
+        tool_manifest.validate_claude_tool(
+            tool.id, tool.source.kind, tool.auth, tool.source.function
+        )
+    except tool_manifest.ToolManifestError as exc:
+        raise AgentCliError(str(exc)) from exc
+
+
 def _tool_conflict(existing: ToolSpec, requested: ToolSpec) -> AgentCliError:
     old, new = _tool_fields(existing), _tool_fields(requested)
     fields = [key for key in old if old[key] != new[key]]
@@ -653,6 +663,15 @@ class AgentProject:
         if not isinstance(raw_tools, list):
             raise AgentCliError("agent.toml tools must be an array of tables.")
         tools = [_tool_from_manifest(item) for item in raw_tools]
+        if framework == AgentFramework.CLAUDE:
+            if not user_auth.required or "ai-gateway" not in user_auth.additional_api_scopes:
+                raise AgentCliError(
+                    "Claude requires request-user authentication with ai-gateway scope."
+                )
+            try:
+                tool_manifest.parse_tools(document.unwrap(), expected_framework="claude")
+            except RuntimeError as exc:
+                raise AgentCliError(str(exc)) from exc
         ids = [tool.id for tool in tools]
         if len(ids) != len(set(ids)):
             raise AgentCliError("agent.toml tool ids must be unique.")
@@ -721,12 +740,17 @@ class AgentProject:
         agent.add("framework", selected_framework.value)
         agent.add("server", selected_server.value)
         document.add("agent", agent)
+        if selected_framework == AgentFramework.CLAUDE:
+            document.add(
+                "auth", {"user": {"required": True, "additional_api_scopes": ["ai-gateway"]}}
+            )
         project = cls(
             project_root,
             document,
             selected_framework,
             selected_server,
             [],
+            user_auth=tool_manifest.parse_user_auth(document),
         )
         if memory_store:
             project.bind_memory_store(memory_store)
@@ -769,6 +793,8 @@ class AgentProject:
             if existing == spec:
                 return False
             raise _tool_conflict(existing, spec)
+        if self.framework == AgentFramework.CLAUDE:
+            _validate_claude_tool(spec, len(self.tools) + 1)
         raw_tools = self._document.get("tools")
         if isinstance(raw_tools, Array) and not raw_tools:
             # An empty `tools = []` can't hold a `[[tools]]` table; replace it with one.
@@ -807,6 +833,8 @@ class AgentProject:
         resolves the id fresh and injects it via ``AGENT_MEMORY_STORE``; the field is only recorded for
         legacy/hand-written bindings that pin the id in the manifest.
         """
+        if self.framework == AgentFramework.CLAUDE:
+            raise AgentCliError("Claude does not support memory stores.")
         return self._set_store(MEMORY_STORE_TABLE, name, store_id)
 
     def bind_session_store(self, name: str) -> bool:

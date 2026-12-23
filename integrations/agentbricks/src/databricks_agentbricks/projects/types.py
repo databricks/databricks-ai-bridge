@@ -12,6 +12,7 @@ class AgentFramework(str, Enum):
 
     LANGGRAPH = "langgraph"
     OPENAI = "openai"
+    CLAUDE = "claude"
 
     def __str__(self) -> str:
         return self.value
