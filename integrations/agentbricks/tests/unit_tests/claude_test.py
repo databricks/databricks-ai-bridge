@@ -16,6 +16,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+import yaml
 from claude_agent_sdk import Transport
 from click.testing import CliRunner
 from databricks.sdk.errors import PermissionDenied, TooManyRequests
@@ -136,6 +137,11 @@ def cli(monkeypatch):
         RequestAuthContext, "client_for", lambda self, mode: SimpleNamespace(config=config)
     )
     return process
+
+
+def test_app_startup_excludes_development_dependencies(scaffold):
+    manifest = yaml.safe_load(Path("app.yaml").read_text())
+    assert manifest["command"] == ["uv", "run", "--no-dev", "start-server"]
 
 
 @pytest.mark.asyncio
