@@ -81,8 +81,6 @@ class _Gateway(BaseHTTPRequestHandler):
 
     requests: list = []
     claude5 = False
-    # Requests left to reject with the gateway's rate-limit error before answering.
-    throttled = 0
 
     def log_message(self, format, *args):  # keep test output quiet
         pass
@@ -96,16 +94,6 @@ class _Gateway(BaseHTTPRequestHandler):
                 "body": body,
             }
         )
-        if _Gateway.throttled:
-            _Gateway.throttled -= 1
-            payload = json.dumps({"error_code": "REQUEST_LIMIT_EXCEEDED"}).encode()
-            self.send_response(429)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            self.send_header("Retry-After", "0")
-            self.end_headers()
-            self.wfile.write(payload)
-            return
         if self.claude5:
             self._claude5(body)
             return
@@ -221,7 +209,6 @@ class _Gateway(BaseHTTPRequestHandler):
 def _serve(claude5: bool):
     _Gateway.requests = []
     _Gateway.claude5 = claude5
-    _Gateway.throttled = 0
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Gateway)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

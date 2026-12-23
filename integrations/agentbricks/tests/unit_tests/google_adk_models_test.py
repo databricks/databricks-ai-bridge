@@ -72,22 +72,6 @@ async def test_chat_model_calls_the_gateway_with_fresh_auth(gateway, monkeypatch
     assert all(request["body"].get("stream") is True for request in requests)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-async def test_chat_model_retries_the_gateway_rate_limit(gateway, stream):
-    from google_adk_fixtures import _Gateway
-
-    url, requests = gateway
-    # More 429s than the OpenAI client's default 2 retries absorb.
-    _Gateway.throttled = 4
-    model = chat_model(
-        "system.ai.claude-sonnet-5-5", workspace_client=cast(Any, _RotatingAuth(url))
-    )
-
-    assert await _reply(model, stream) == "Hello"
-    assert len(requests) == 5
-
-
 def _get_current_time() -> str:
     """Return the current time."""
     return "12:00"

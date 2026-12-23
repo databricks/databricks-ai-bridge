@@ -20,10 +20,6 @@ from databricks_agentkit.runtime.workspace import workspace_headers
 # The gateway's OpenAI-compatible chat completions route, the same one the other templates call.
 _GATEWAY_PATH = "/ai-gateway/mlflow/v1"
 
-# Retries for 429s, 5xx and dropped connections, with the OpenAI client's backoff (0.5s doubling to
-# 8s, or the gateway's Retry-After). More than its default 2, so a busy gateway's rate limit passes.
-_MAX_RETRIES = 5
-
 _environment_client: WorkspaceClient | None = None
 
 # Claude 5.x on the gateway returns signed reasoning as `reasoning` content parts, which LiteLLM's
@@ -185,7 +181,6 @@ class DatabricksLiteLLMClient(LiteLLMClient):
                 extra_headers["Authorization"] = authorization
             api_key = "databricks"
         return {
-            "max_retries": _MAX_RETRIES,
             **kwargs,
             "api_base": f"{client.config.host.rstrip('/')}{_GATEWAY_PATH}",
             "api_key": api_key,
