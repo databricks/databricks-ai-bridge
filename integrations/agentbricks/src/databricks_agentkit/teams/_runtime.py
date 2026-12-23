@@ -15,7 +15,12 @@ from uuid import uuid4
 from databricks_agentkit.runtime.execution import copy_json_value
 from databricks_agentkit.runtime.types import JsonValue
 
-from ._communication import CommunicationBackend, InMemoryCommunication, _CommittedSend
+from ._communication import (
+    CommunicationBackend,
+    InMemoryCommunication,
+    _CommittedSend,
+    _UncertainSend,
+)
 from ._types import (
     AgentRef,
     DeliveryFailed,
@@ -277,6 +282,8 @@ class TeamRun:
             cause = exc.__cause__
             if not isinstance(exc, asyncio.CancelledError) or not isinstance(cause, _CommittedSend):
                 self._messages -= 1
+                if isinstance(exc, _UncertainSend) or isinstance(cause, _UncertainSend):
+                    self._transport_failure(member, "Send outcome unknown")
                 raise
             receipt = cause.receipt
             cancellation = exc
