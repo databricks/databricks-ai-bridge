@@ -123,12 +123,18 @@ class LakebaseCommunication:
             # Shield only commit and release so a blocked lock or statement remains cancellable.
             commit = asyncio.create_task(transaction.pop_all().aclose())
         cancellation = None
-        while not commit.done():
-            try:
-                await asyncio.shield(commit)
-            except asyncio.CancelledError as exc:
-                cancellation = cancellation or exc
-        commit.result()
+        try:
+            while not commit.done():
+                try:
+                    await asyncio.shield(commit)
+                except asyncio.CancelledError as exc:
+                    cancellation = cancellation or exc
+            commit.result()
+        except Exception as error:
+            # A cancelled sender must not resume in a retry handler.
+            if cancellation is not None:
+                raise cancellation from error
+            raise
         # A previous send may have committed but lost its acknowledgement before signaling.
         signal.set()
         receipt = Receipt(envelope.id)

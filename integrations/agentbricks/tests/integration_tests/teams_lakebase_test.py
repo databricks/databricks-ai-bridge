@@ -7,6 +7,7 @@ from dataclasses import replace
 import pytest
 import pytest_asyncio
 from sqlalchemy import event, text
+from sqlalchemy.exc import IntegrityError
 
 from databricks_agentkit.teams import (
     AgentRef,
@@ -286,3 +287,39 @@ async def test_runtime_can_deliver_all_json_values(mailbox, value):
     async with runtime.open() as team:
         await team.run(main=main, prompt="origin")
         assert not team.delivery_failures
+
+
+async def test_cancellation_during_failed_commit_bypasses_retry_handler(
+    mailbox, postgres_runtime_store
+):
+    engine = postgres_runtime_store.engine
+    schema = postgres_runtime_store.schema
+    async with engine.begin() as conn:
+        await conn.execute(text(f"CREATE TABLE {schema}.allowed (id TEXT PRIMARY KEY)"))
+        await conn.execute(text(f"INSERT INTO {schema}.allowed VALUES ('retry')"))
+        await conn.execute(
+            text(f"""
+                ALTER TABLE {schema}.team_messages ADD FOREIGN KEY (message_id)
+                REFERENCES {schema}.allowed (id) DEFERRABLE INITIALLY DEFERRED
+            """)
+        )
+
+    with pytest.raises(IntegrityError):
+        await mailbox.send(message("rejected"))
+
+    async def send_with_retry():
+        try:
+            return await mailbox.send(message("rejected"))
+        except Exception:
+            return await mailbox.send(message("retry"))
+
+    @event.listens_for(engine.sync_engine, "commit", once=True)
+    def cancel_on_commit(*_):
+        sending.cancel("stop")
+
+    sending = asyncio.create_task(send_with_retry())
+    with pytest.raises(asyncio.CancelledError, match="stop") as cancelled:
+        await sending
+    assert isinstance(cancelled.value.__cause__, IntegrityError)
+    async with engine.connect() as conn:
+        assert await conn.scalar(text(f"SELECT count(*) FROM {schema}.team_messages")) == 0
