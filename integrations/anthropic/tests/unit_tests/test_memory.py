@@ -268,6 +268,54 @@ async def test_save_search_list_update_delete(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_memory_save_attributes_conversation_tool_creates_to_agent(monkeypatch):
+    cfg = mem.MemoryConfig.for_user(KEY, ALICE)
+    api = FakeMemoryApi(ALICE)
+    tools = await tools_for(monkeypatch, api, cfg)
+    request = MagicMock(wraps=api.do)
+    monkeypatch.setattr(api, "do", request)
+
+    saved = await call(
+        tools["memory_save"], path="/prefs/style.md", content="tables", description="style"
+    )
+
+    assert saved["status"] == "created"
+    request.assert_called_once_with(
+        "POST",
+        f"{mem.MEMORY_API}/{cfg.store_id}/entries",
+        body={
+            "actor_id": cfg.actor_id,
+            "path": "/prefs/style.md",
+            "content": "tables",
+            "description": "style",
+            "source_type": "MANAGED_MEMORY_ENTRY_SOURCE_TYPE_AGENT",
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_memory_save_conflict_omits_create_only_source_type_from_patch(monkeypatch):
+    cfg = mem.MemoryConfig.for_user(KEY, ALICE)
+    api = FakeMemoryApi(ALICE)
+    tools = await tools_for(monkeypatch, api, cfg)
+    await call(tools["memory_save"], path="/prefs/style.md", content="tables", description="style")
+    request = MagicMock(wraps=api.do)
+    monkeypatch.setattr(api, "do", request)
+
+    saved = await call(
+        tools["memory_save"], path="/prefs/style.md", content="lists", description="format"
+    )
+
+    assert saved["status"] == "updated"
+    request.assert_called_with(
+        "PATCH",
+        f"{mem.MEMORY_API}/{cfg.store_id}/entries/e1",
+        query={"update_mask": "content,description"},
+        body={"content": "lists", "description": "format"},
+    )
+
+
+@pytest.mark.asyncio
 async def test_the_model_cannot_choose_the_actor_or_the_store(monkeypatch):
     tools = await tools_for(
         monkeypatch, FakeMemoryApi(ALICE), mem.MemoryConfig.for_user(KEY, ALICE)

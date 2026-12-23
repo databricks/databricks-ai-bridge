@@ -439,6 +439,7 @@ class _MemoryStore:
             "path": path,
             "content": content,
             "description": description,
+            "source_type": "MANAGED_MEMORY_ENTRY_SOURCE_TYPE_AGENT",
         }
         try:
             await self._do("POST", f"{self.base}/entries", body=body)
