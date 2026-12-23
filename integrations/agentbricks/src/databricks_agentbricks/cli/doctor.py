@@ -1073,13 +1073,15 @@ def inspect_project(directory: pathlib.Path) -> dict[str, Any]:
     if failed == 1 and name_fix is not None:
         # Only the name is wrong: deploying under a name that fits records it, no migration needed.
         next_step = name_fix
+    elif not onboarded and framework == "pi":
+        # Pi's init scaffolds a new app and does not support --existing.
+        target = (
+            "agent.toml" if failed == 1 and manifest_check.status == "fail" else "this Pi project"
+        )
+        next_step = f"Fix the reported issues in {target}, then run `agentbricks doctor` from the project root."
     elif not onboarded:
         framework_option = framework or "<langgraph|openai>"
-        next_step = (
-            "agentbricks init --framework pi <new-directory>"
-            if framework == "pi"
-            else f"agentbricks init --framework {framework_option} --existing <directory>"
-        )
+        next_step = f"agentbricks init --framework {framework_option} --existing <directory>"
     return {
         "directory": str(root),
         "framework": framework,
@@ -1131,11 +1133,13 @@ def _emit_text(report: dict[str, Any]) -> None:
                 f"Next: run `{next_step}` to deploy under a name that fits"
                 " (it is recorded in agent.toml)."
             )
-        else:
+        elif report["next_step"].startswith("agentbricks init "):
             click.echo(
                 f"Next: use `{next_step}` to prepare migration instructions"
                 " (it does not modify application source)."
             )
+        else:
+            click.echo(f"Next: {next_step}")
 
 
 @click.command()
