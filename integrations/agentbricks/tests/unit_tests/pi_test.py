@@ -5,6 +5,7 @@ import http.server
 import json
 import os
 import threading
+from importlib.metadata import requires
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -12,11 +13,8 @@ from uuid import uuid4
 
 import httpx
 import pytest
-
-pytest.importorskip("aiohttp")
-pytest.importorskip("databricks_mcp")
-
 from aiohttp import web
+from packaging.requirements import Requirement
 
 from databricks_agentkit import DurableAgentServer, pi
 from databricks_agentkit.pi import _broker, _rpc
@@ -60,6 +58,19 @@ def project(tmp_path, monkeypatch):
     manifest = tmp_path / "agent.toml"
     manifest.write_text(MANIFEST)
     return manifest
+
+
+def test_pi_extra_requires_compatible_mcp():
+    # The test group can mask a missing bound in a generated app's wheel dependencies.
+    dependencies = [Requirement(raw) for raw in requires("databricks-agentbricks") or []]
+    (mcp,) = [
+        dep
+        for dep in dependencies
+        if dep.name == "mcp" and dep.marker and dep.marker.evaluate({"extra": "pi"})
+    ]
+    assert "1.30.0" in mcp.specifier
+    assert "2.0.0" not in mcp.specifier
+    assert "2.4.0" not in mcp.specifier
 
 
 @pytest.mark.asyncio

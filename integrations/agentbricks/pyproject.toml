@@ -80,6 +80,10 @@ dev = [
     { include-group = "tests" },
 ]
 tests = [
+    # Unit jobs install this group without framework extras. Exercise Pi's real MCP transport.
+    "aiohttp>=3.12,<4",
+    "databricks-mcp>=0.9.2",
+    "mcp>=1.30.0,<2",
     "databricks-ai-bridge[memory]>=0.22.0",
     "fastapi>=0.129.0",
     # The model-upgrade optimizer's tests (tests/unit_tests/model_upgrades) need the `upgrade` extra.
