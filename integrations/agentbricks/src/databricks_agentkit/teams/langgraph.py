@@ -28,6 +28,10 @@ def create_runner(
         async def parent(ctx, turn):
             return await main(ctx.state)(ctx, turn)
 
+    Child results must be JSON serializable with finite numbers. Otherwise
+    team_wait retains the agent, turn ID and status and replaces the result
+    with an error whose code is "unsupported_result".
+
     Each member owns a private thread. Supply a unique session_id and optional
     session_store name in MemberState for durable history. Only an explicit
     memory_store enables memory tools, partitioned by memory_scope.

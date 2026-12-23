@@ -1,6 +1,7 @@
 """Real Agents SDK loops with scripted model outputs and a local session transport."""
 
 import json
+from decimal import Decimal
 
 import pytest
 
@@ -180,3 +181,26 @@ async def test_pending_approval_does_not_publish_draft_or_run_the_tool():
         with pytest.raises(TeamError, match="approve"):
             await team.run(main=main, prompt="start")
     assert not executed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [Decimal("123.45"), {"nested": float("nan")}, float("inf")])
+async def test_wait_reports_unsupported_result_without_exposing_it(value):
+    model = RecordingModel([call("1", "team_wait", timeout=5)], [answer("public")])
+
+    async def worker(ctx, turn):
+        return value
+
+    async def main(ctx, turn):
+        child = await ctx.spawn("check", "task")
+        runner = create_runner(model=model)(ctx.state)
+        assert await runner(ctx, turn) == "public"
+        return child
+
+    async with TeamRuntime(personas={"check": Persona("", lambda _: worker)}).open() as team:
+        child = await team.run(main=main, prompt="start")
+    event = json.loads(model.turns[-1][-1]["output"])
+    assert event["agent"]["id"] == child.id
+    assert event["turn_id"] == child.turn_id
+    assert event["error"] == {"code": "unsupported_result"}
+    assert "result" not in event
