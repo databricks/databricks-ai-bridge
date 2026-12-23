@@ -151,19 +151,47 @@ precedence. Restart after changing configuration.
 
 1. Send `Reply with just hello. Answer directly without delegating.` Expect one
    answer and no launches.
-2. Send the comparison above. Expect one combined answer. Check the main model
-   trace for two `team_spawn` calls, distinct member IDs and completed
-   `team_wait` results. The model chooses its calls, so the wording of the final
-   answer alone cannot verify delegation.
+2. Send the comparison above. Expect one combined answer from two researchers.
 3. Ask `Ask a researcher about rail. After its first result, use team_send to ask
    the same researcher about cost. Wait for its follow-up and summarize.`
-   Check the receipt and the new turn on the same member. This exercises the
-   mailbox. Launches and turn completion alone do not send mailbox messages.
+   This asks the model to exercise the mailbox within a single request.
 
-The generated chat UI sends one new user message on each request. Send another
-prompt in the same chat to start a new team with fresh member sessions. A batch
-of two user messages fails before any model call (managed HTTP 400, custom HTTP
-422). Approval resumes are unsupported in team mode. Switch back to solo mode to use
+### Verify delegation
+
+The model chooses its calls. The final wording alone cannot prove delegation.
+The managed example enables MLflow tracing when it has both a destination
+(`MLFLOW_TRACKING_URI` or `MLFLOW_TRACING_DESTINATION`) and an experiment
+(`MLFLOW_EXPERIMENT_ID` or `MLFLOW_EXPERIMENT_NAME`) at startup. The custom
+FastAPI example does not configure tracing or start a root span.
+
+- **With tool traces**, look for two `team_spawn` results with distinct member
+  IDs in the comparison. Match each to a completed `team_wait` result. For the
+  follow-up, check that `team_send` targets the first researcher after its
+  initial result and returns a receipt. Then find a completed `turn_finished`
+  event from `team_wait` with the same `agent.id` and a new `turn_id`. A receipt
+  alone shows acceptance.
+- **Without traces**, enable INFO for the `agent.teams_app` logger in the
+  server's logging configuration. Group `Team run=… member=… persona=…` lines
+  by run ID. Expect only `main` for the direct reply, and `main` plus two
+  distinct `researcher` member IDs for the comparison. The logger records
+  initialization once per member. It cannot confirm completion, message delivery
+  or another turn on that member. Leave the follow-up unverified unless you can
+  inspect tool events as described above.
+
+### Check request boundaries
+
+The generated chat UI sends one new user message on each request. Another prompt
+in the same chat starts a new team with fresh member sessions. A batch of two
+user messages fails before any model call. Check the result for the selected mode.
+
+| Mode | Expected response to the invalid batch |
+| --- | --- |
+| Managed synchronous | HTTP 400 with `INVALID_INPUT` |
+| Managed streaming | HTTP 200, then a terminal `run.failed` event with `INVALID_INPUT` |
+| Managed background | HTTP 202, then `GET` the returned `status_url` until `status` is `failed` with `INVALID_INPUT` |
+| Custom FastAPI | HTTP 422 |
+
+Approval resumes are unsupported in team mode. Switch back to solo mode to use
 the original tools, approvals, conversation history and recovery hooks.
 
 ## Choose storage explicitly
