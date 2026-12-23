@@ -15,7 +15,7 @@ from uuid import uuid4
 from databricks_agentkit.runtime.execution import copy_json_value
 from databricks_agentkit.runtime.types import JsonValue
 
-from ._communication import CommunicationBackend, InMemoryCommunication
+from ._communication import CommunicationBackend, InMemoryCommunication, _CommittedSend
 from ._types import (
     AgentRef,
     DeliveryFailed,
@@ -270,11 +270,16 @@ class TeamRun:
         if member.writer is None and self._followups >= self._config.max_followups:
             raise TeamError("Follow-up budget exhausted")
         self._messages += 1
+        cancellation = None
         try:
             receipt = await self._config.communication.send(message)
-        except (Exception, asyncio.CancelledError):
-            self._messages -= 1
-            raise
+        except (Exception, asyncio.CancelledError) as exc:
+            cause = exc.__cause__
+            if not isinstance(exc, asyncio.CancelledError) or not isinstance(cause, _CommittedSend):
+                self._messages -= 1
+                raise
+            receipt = cause.receipt
+            cancellation = exc
         if receipt.id != message.id:
             reason = "Transport returned a different message ID"
             self._transport_failure(member, reason)
@@ -286,6 +291,8 @@ class TeamRun:
             member.accepted.put_nowait(message)
             if member.receiver is None:
                 member.receiver = Context().run(lambda: asyncio.create_task(self._receive(member)))
+        if cancellation is not None:
+            raise cancellation
         return receipt
 
     async def _receive(self, member: _Member) -> None:

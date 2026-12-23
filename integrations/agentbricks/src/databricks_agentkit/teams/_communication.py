@@ -6,6 +6,14 @@ from typing import Protocol
 from ._types import AgentId, Envelope, Receipt, TeamError
 
 
+class _CommittedSend(Exception):
+    """Carry a confirmed receipt without changing the type of the original cancellation."""
+
+    def __init__(self, receipt: Receipt) -> None:
+        super().__init__("Send committed before cancellation")
+        self.receipt = receipt
+
+
 class CommunicationBackend(Protocol):
     """Deliver accepted envelopes in order to one cancellable receiver per member.
 

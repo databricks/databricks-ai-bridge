@@ -6,13 +6,14 @@ import asyncio
 import json
 import re
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import asdict
 from uuid import uuid4
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from ._communication import _CommittedSend
 from ._types import AgentId, AgentRef, Envelope, Receipt, TeamError
 
 
@@ -84,7 +85,8 @@ class LakebaseCommunication:
                 asdict(envelope), ensure_ascii=True, sort_keys=True, allow_nan=False
             ),
         }
-        async with self._transaction(recipient) as connection:
+        async with AsyncExitStack() as transaction:
+            connection = await transaction.enter_async_context(self._transaction(recipient))
             if self._signals.get(recipient) is not signal:
                 raise TeamError("Inbox closed")
             row = (
@@ -118,9 +120,21 @@ class LakebaseCommunication:
                 )
                 if inserted.scalar_one_or_none() is None:
                     raise TeamError("Message ID conflict")
+            # Shield only commit and release so a blocked lock or statement remains cancellable.
+            commit = asyncio.create_task(transaction.pop_all().aclose())
+        cancellation = None
+        while not commit.done():
+            try:
+                await asyncio.shield(commit)
+            except asyncio.CancelledError as exc:
+                cancellation = cancellation or exc
+        commit.result()
         # A previous send may have committed but lost its acknowledgement before signaling.
         signal.set()
-        return Receipt(envelope.id)
+        receipt = Receipt(envelope.id)
+        if cancellation is not None:
+            raise cancellation from _CommittedSend(receipt)
+        return receipt
 
     async def receive(self, recipient: AgentId) -> Envelope:
         """Claim the oldest queued envelope, waiting without holding a database connection."""

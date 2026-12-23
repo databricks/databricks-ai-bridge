@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import text
+from sqlalchemy import event, text
 
 from databricks_agentkit.teams import (
     AgentRef,
@@ -78,6 +78,99 @@ async def test_retry_wakes_waiting_receiver_after_lost_commit_ack(mailbox, monke
     assert await asyncio.wait_for(waiting, 2) == first
     await mailbox.send(second)
     assert await asyncio.wait_for(mailbox.receive("child"), 2) == second
+
+
+async def test_cancel_after_commit_preserves_runtime_fifo(mailbox, postgres_runtime_store):
+    checked_in = asyncio.Event()
+    receipts = {}
+
+    @event.listens_for(postgres_runtime_store.engine.sync_engine, "checkin", once=True)
+    def after_commit(*_):
+        checked_in.set()
+
+    async def child(ctx, turn):
+        receipts[turn.task] = await ctx.send(ctx.main, turn.task)
+
+    async def main(ctx, turn):
+        first = await ctx.spawn("worker", "first")
+        await checked_in.wait()
+        await ctx.cancel(first)
+        second = await ctx.spawn("worker", "second")
+        events = [await ctx.wait(timeout=2) for _ in range(4)]
+        assert TurnFinished(first, first.turn_id, "cancelled") in events
+        assert TurnFinished(second, second.turn_id, "completed") in events
+        messages = [e for e in events if isinstance(e, Envelope)]
+        assert [(m.sender, m.body) for m in messages] == [(first, "first"), (second, "second")]
+        assert receipts == {"second": Receipt(messages[1].id)}
+        with pytest.raises(TeamError, match="Message budget"):
+            await ctx.send(second, "extra")
+
+    runtime = TeamRuntime(
+        personas={"worker": Persona("", lambda _: child)},
+        communication=mailbox,
+        max_messages=2,
+        timeout=5,
+    )
+    async with runtime.open() as team:
+        await team.run(main=main, prompt="origin")
+        assert not team.delivery_failures
+
+
+async def test_cancel_while_waiting_for_recipient_lock_does_not_admit_mail(mailbox):
+    async with mailbox._transaction("child") as holder:
+
+        async def wait_for_contention():
+            blocked = text("""
+                SELECT 1 FROM pg_locks
+                WHERE locktype = 'advisory' AND NOT granted
+                  AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+            """)
+            while not await holder.scalar(blocked):
+                await asyncio.sleep(0.01)
+
+        sending = asyncio.create_task(mailbox.send(message("cancelled")))
+        await asyncio.wait_for(wait_for_contention(), 2)
+        sending.cancel()
+        done, _ = await asyncio.wait([sending], timeout=2)
+        assert sending in done and sending.cancelled()
+
+    await mailbox.send(message("one"))
+    await mailbox.send(message("two"))
+    assert await mailbox.receive("child") == message("one")
+
+
+async def test_repeated_cancellation_waits_for_commit_cleanup(mailbox, monkeypatch):
+    transaction = mailbox._transaction
+    committed = asyncio.Event()
+    release = asyncio.Event()
+
+    @asynccontextmanager
+    async def pause_after_commit(key):
+        async with transaction(key) as connection:
+            yield connection
+        committed.set()
+        await release.wait()
+
+    first = message("one")
+    with monkeypatch.context() as patch:
+        patch.setattr(mailbox, "_transaction", pause_after_commit)
+        sending = asyncio.create_task(mailbox.send(first))
+        await asyncio.wait_for(committed.wait(), 2)
+        sending.cancel("first")
+        await asyncio.sleep(0)
+        sending.cancel("second")
+        await asyncio.sleep(0)
+        assert not sending.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError, match="first") as cancelled:
+            await sending
+        # asyncio.timeout checks the exact cancellation type.
+        assert type(cancelled.value) is asyncio.CancelledError
+
+    assert await mailbox.send(first) == Receipt("one")
+    await mailbox.send(message("two"))
+    assert await mailbox.receive("child") == first
+    assert await mailbox.receive("child") == message("two")
 
 
 async def test_competing_transactions_cannot_exceed_capacity(mailbox):
