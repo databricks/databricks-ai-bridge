@@ -590,6 +590,31 @@ def test_dev_announces_chat_ui_when_overlay_present(tmp_path: pathlib.Path):
     assert "$(uuidgen)" in output
 
 
+@pytest.mark.parametrize(
+    "server,index,chat",
+    [("agentbricks", True, True), ("agentbricks", False, False), ("custom", True, False)],
+)
+def test_dev_detects_static_chat_overlay(tmp_path, server, index, chat):
+    (tmp_path / "app.yaml").write_text("command: []\n")
+    AgentProject.create(tmp_path, framework="langgraph", server=server).write()
+    ui = tmp_path / "ui"
+    ui.mkdir()
+    if index:
+        (ui / "index.html").write_text("<title>Chat</title>")
+    with mock.patch.object(dev_mod, "_databricks", side_effect=_run_local_starts):
+        result = CliRunner().invoke(
+            dev_mod.dev,
+            ["--source", str(tmp_path), "--prepare-environment", "--app-port", "8000"],
+            obj=_Ctx(),
+        )
+    assert result.exit_code == 0, result.output
+    assert ("Chat UI" in result.output) is chat
+    assert ("API-only" in result.output) is not chat
+    assert "http://localhost:8000" in result.output
+    path = "/api/invocations" if server == "agentbricks" else "/invocations"
+    assert f"--path {path}" in _panel_text(result.output)
+
+
 def test_dev_announces_api_endpoint_when_no_ui(tmp_path: pathlib.Path):
     (tmp_path / "app.yaml").write_text("command: []\n")  # API-only: no runtime/ui.py
     with mock.patch.object(dev_mod, "_databricks", side_effect=_run_local_starts):

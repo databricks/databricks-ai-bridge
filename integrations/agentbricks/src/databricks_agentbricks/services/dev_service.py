@@ -84,6 +84,13 @@ class DevPlan:
     app_port: int
 
 
+def detect_chat_ui(source_dir: pathlib.Path, server: AgentServer | None) -> bool:
+    """Recognize the Python chat overlay and the managed server's static chat app."""
+    return (source_dir / "runtime" / "ui.py").is_file() or (
+        server == AgentServer.AGENTBRICKS and (source_dir / "ui" / "index.html").is_file()
+    )
+
+
 class DevService:
     """Prepare and run an Agent Bricks project locally.
 
@@ -170,10 +177,11 @@ class DevService:
                     local_env or None,
                     allowed_origins=project.allowed_origins if project is not None else None,
                 )
+                server = project.server if project else None
                 preview = DevPreview(
                     source_dir=source_dir,
                     port=port,
-                    server=project.server if project else None,
+                    server=server,
                     tracing_uri=tracing_env.get("MLFLOW_TRACKING_URI"),
                     local_experiment_name=tracing_env.get("MLFLOW_EXPERIMENT_NAME"),
                     tracing_warning=tracing.warning,
@@ -181,7 +189,7 @@ class DevService:
                     memory_store=memory_store,
                     session_store=session_store,
                     trace_experiment=trace_experiment,
-                    has_chat_ui=(source_dir / "runtime" / "ui.py").is_file(),
+                    has_chat_ui=detect_chat_ui(source_dir, server),
                 )
                 app_port = self._free_port()
             yield DevPlan(
