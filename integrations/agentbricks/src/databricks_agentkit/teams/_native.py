@@ -109,7 +109,16 @@ def team_tools(ctx: AgentContext) -> list[Callable[..., Awaitable[str]]]:
         # Models can request parallel waits, but each member has one inbox reader.
         async with wait_lock:
             event = await ctx.wait(timeout=timeout)
-        return json.dumps(_event(event))
+        payload = _event(event)
+        try:
+            return json.dumps(payload, allow_nan=False)
+        except (TypeError, ValueError, OverflowError, RecursionError):
+            if not isinstance(event, TurnFinished):
+                raise
+            # Custom runners may return arbitrary objects. Never expose their repr.
+            del payload["result"]
+            payload["error"] = {"code": "unsupported_result"}
+            return json.dumps(payload, allow_nan=False)
 
     async def team_cancel(target: str) -> str:
         """Stop the member with this target ID and reject further work for it."""

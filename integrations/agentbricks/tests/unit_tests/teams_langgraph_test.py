@@ -1,6 +1,7 @@
 """Real LangGraph agent loops with scripted responses and local session transport."""
 
 import json
+from decimal import Decimal
 
 import pytest
 
@@ -174,3 +175,31 @@ async def test_interrupt_does_not_publish_partial_assistant_text():
     async with TeamRuntime(personas={}).open() as team:
         with pytest.raises(TeamError, match="interrupted"):
             await team.run(main=main, prompt="start")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [Decimal("123.45"), {"nested": float("nan")}, float("inf")])
+async def test_wait_reports_unsupported_result_without_exposing_it(value):
+    model = RecordingModel(
+        responses=[
+            AIMessage("", tool_calls=[{"id": "1", "name": "team_wait", "args": {"timeout": 5}}]),
+            AIMessage("public"),
+        ]
+    )
+
+    async def worker(ctx, turn):
+        return value
+
+    async def main(ctx, turn):
+        child = await ctx.spawn("check", "task")
+        runner = create_runner(model=model)(ctx.state)
+        assert await runner(ctx, turn) == "public"
+        return child
+
+    async with TeamRuntime(personas={"check": Persona("", lambda _: worker)}).open() as team:
+        child = await team.run(main=main, prompt="start")
+    event = json.loads(model.turns[-1][-1].content)
+    assert event["agent"]["id"] == child.id
+    assert event["turn_id"] == child.turn_id
+    assert event["error"] == {"code": "unsupported_result"}
+    assert "result" not in event
