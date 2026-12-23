@@ -166,6 +166,10 @@ application because it contains private message bodies.
   is cancelled during commit, it waits for commit and connection cleanup. The runtime
   counts confirmed mail before propagating cancellation. If the database rejects the
   commit, the original cancellation carries the database error as its cause.
+- The send commit and connection release share a `commit_timeout` budget (five seconds by
+  default), independent of the team deadline. Set server lock and statement timeouts
+  and driver network timeouts as well. Cleanup relies on cooperative driver cancellation.
+  An unknown outcome closes the recipient to further runtime sends.
 - One receiver per member reads from the database. A local signal wakes it on new input.
   Cancelling an empty wait leaves future mail untouched. Dequeue marks a message delivered
   before handing it to the runner. Cancellation or connection loss around commit can leave
