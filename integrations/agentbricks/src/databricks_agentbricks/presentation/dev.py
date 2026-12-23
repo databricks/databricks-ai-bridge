@@ -7,7 +7,7 @@ import pathlib
 from rich.text import Text
 
 from databricks_agentbricks.presentation import render
-from databricks_agentbricks.presentation.endpoint import agent_invoke_step
+from databricks_agentbricks.presentation.endpoint import agent_invoke_payload, agent_invoke_step
 from databricks_agentbricks.projects.types import AgentFramework, AgentServer
 from databricks_agentbricks.reporting import format_elapsed
 from databricks_agentbricks.services.dev_service import DevPreview, detect_chat_ui
@@ -115,13 +115,8 @@ def announce_local_url(
         )
     else:
         endpoint = f"{base}/api/invocations" if uses_runtime_api else f"{base}/invocations"
-        body = (
-            '{"id": "00000000-0000-4000-8000-000000000000", '
-            '"input": [{"role": "user", "content": "hi"}]}'
-            if uses_runtime_api
-            else '{"input": [{"role": "user", "content": "hi"}]}'
-        )
-        sample = f"curl -X POST {endpoint} -H 'Content-Type: application/json' -d '{body}'"
+        body = agent_invoke_payload(uses_runtime_api=uses_runtime_api)
+        sample = f"curl -X POST {endpoint} -H 'Content-Type: application/json' -d {body}"
         fields = {"Invoke": f"POST {endpoint}"}
         if trace_url:
             fields["Traces"] = trace_url

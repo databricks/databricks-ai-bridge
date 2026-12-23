@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import pathlib
+import shlex
 import subprocess
 import types
 from unittest import mock
@@ -618,7 +620,8 @@ def test_dev_detects_static_chat_overlay(tmp_path, server, index, chat):
 
 @pytest.mark.parametrize("framework", list(AgentFramework))
 @pytest.mark.parametrize("chat_ui", [False, True])
-def test_dev_suggests_supported_managed_bindings(tmp_path, framework, chat_ui):
+def test_dev_suggests_supported_managed_bindings(tmp_path, framework, chat_ui, monkeypatch):
+    monkeypatch.setenv("COLUMNS", "300")
     (tmp_path / "app.yaml").write_text("command: []\n")
     AgentProject.create(tmp_path, framework=framework, server="agentbricks").write()
     if chat_ui:
@@ -628,6 +631,16 @@ def test_dev_suggests_supported_managed_bindings(tmp_path, framework, chat_ui):
         result = CliRunner().invoke(dev_mod.dev, ["--source", str(tmp_path)], obj=_Ctx())
     assert result.exit_code == 0, result.output
     output = _panel_text(result.output)
+    if not chat_ui:
+        sample = next(line.strip("│ ") for line in result.output.splitlines() if "curl -X" in line)
+        args = shlex.split(sample)
+        assert args[3].endswith("/api/invocations")
+        payload = json.loads(args[args.index("-d") + 1])
+        assert payload == {
+            "id": "$(uuidgen)",
+            "session_id": "$(uuidgen)",
+            "input": [{"role": "user", "content": "hi"}],
+        }
     if framework in (AgentFramework.LANGGRAPH, AgentFramework.OPENAI):
         assert "agentbricks tools add mcp" in output
         assert ("agentbricks memory bind" in output) is chat_ui
