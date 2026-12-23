@@ -1,0 +1,8 @@
+{
+  "private": true,
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "node-linux-x64": "24.22.1"
+  },
+  "name": "agent-pi"
+}

@@ -86,7 +86,7 @@ def test_fully_onboarded_framework_reports_success(tmp_path: pathlib.Path, frame
     assert "[fail]" not in result.output
 
 
-@pytest.mark.parametrize("framework", ["langgraph", "openai"])
+@pytest.mark.parametrize("framework", ["langgraph", "openai", "pi"])
 def test_fresh_generated_project_reports_success(tmp_path: pathlib.Path, framework: str):
     project = tmp_path / framework
     init_result = CliRunner().invoke(
@@ -867,3 +867,70 @@ def test_deployment_name_failure_with_other_failures_keeps_migration_step(tmp_pa
 
     assert _deployment_name_check(report)["status"] == "fail"
     assert report["next_step"].startswith("agentbricks init --framework")
+
+
+def _pi_function(tool_id: str) -> str:
+    return f"""
+[[tools]]
+id = "{tool_id}"
+auth = "user"
+source = {{kind = "uc_function", function = "main.tools.lookup"}}
+"""
+
+
+@pytest.mark.parametrize(
+    "binding",
+    [
+        _pi_function("lookup.v2"),
+        "".join(_pi_function(f"lookup{i}") for i in range(9)),
+        _pi_function("lookup") + "policy = {approval = true}",
+        _pi_function("lookup") + "requires_approval = true",
+        '[memory_store]\nname = "unused"',
+    ],
+)
+def test_doctor_rejects_unsupported_pi_bindings(tmp_path, binding):
+    root = tmp_path / "chat"
+    result = CliRunner().invoke(agentbricks, ["init", "--framework", "pi", str(root)])
+    assert result.exit_code == 0, result.output
+    with (root / "agent.toml").open("a") as file:
+        file.write("\n" + binding + "\n")
+    report = doctor_module.inspect_project(root)
+    check = next(c for c in report["checks"] if c["id"] == "agent_manifest")
+    assert check["status"] == "fail"
+    assert "Pi" in check["detail"]
+
+
+@pytest.mark.parametrize("failure", ["manifest", "app", "name"])
+def test_pi_doctor_guides_repairs_in_the_existing_project(tmp_path, failure):
+    runner = CliRunner()
+    root = tmp_path / "chat"
+    result = runner.invoke(agentbricks, ["init", "--framework", "pi", str(root)])
+    assert result.exit_code == 0, result.output
+    path = root / ("app.yaml" if failure == "app" else "agent.toml")
+    original = path.read_text()
+    if failure == "manifest":
+        path.write_text(original.replace("required = true", "required = false"))
+    elif failure == "name":
+        path.write_text(
+            original.replace('deployment_name = "chat"', 'deployment_name = "Bad_Name"')
+        )
+    else:
+        path.unlink()
+
+    text = runner.invoke(agentbricks, ["doctor", str(root)])
+    report = runner.invoke(agentbricks, ["-o", "json", "doctor", str(root)])
+    assert text.exit_code == report.exit_code == 1
+    step = json.loads(report.output)["next_step"]
+    assert step in text.output
+    assert "agentbricks init" not in text.output
+    assert "migration instructions" not in text.output
+    if failure == "name":
+        assert step.startswith("agentbricks deploy ")
+    else:
+        assert ("agent.toml" if failure == "manifest" else "this Pi project") in step
+        assert "agentbricks doctor" in step
+
+    path.write_text(original)
+    repaired = runner.invoke(agentbricks, ["doctor", str(root)])
+    assert repaired.exit_code == 0, repaired.output
+    assert "8/8 checks passed" in repaired.output

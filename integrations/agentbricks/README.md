@@ -27,7 +27,7 @@ invocation protocol to design yourself. Bring your own agent, or start from a te
 ![Deployment: from a blank directory to a running service](docs/deployment.svg)
 
 - **Agent project** - `agentbricks init` scaffolds a deployable project from a framework template
-  (LangGraph or OpenAI Agents) with the runtime, tests, and an optional chat UI wired up; you edit
+  (LangGraph, OpenAI Agents, or Pi) with the runtime and an optional chat UI wired up; you edit
   the application code (model, tools, prompts).
 - **`agent.toml`** - the declarative source of truth for the Databricks-managed infrastructure your
   agent depends on: tool bindings (data sandbox, managed MCP services, Unity Catalog functions),
@@ -188,6 +188,17 @@ than list rows or repeated page loads, for command conversion percentages.
 A wait command has its own invocation ID; it is not another deploy. Exclude background children
 from user-invoked command counts. Link arrivals measure browser opens, including copied links,
 not terminal mouse clicks or proof that the deployer and viewer are the same person.
+
+## Pi on Databricks Apps
+
+Run `agentbricks init my-pi --framework pi` for a new managed Python app with a streaming chat UI.
+For local development on Linux x64, run `npm ci --ignore-scripts` inside the project before
+`agentbricks dev`. The lockfile pins Pi 1.10.0 and Node 24.22.1. Deploy with both npm manifests
+at the app root. The generated app uses request-user auth, an explicitly selected AI Gateway
+model and caller-scoped Session Store history. Only individually bound UC functions with
+`--auth user` are supported. Read the [Pi setup and limitations](src/databricks_agentbricks/templates/agent-pi/README.md)
+before binding tools. The general memory, tracing, migration and custom server examples below
+apply to the other frameworks.
 
 ## Quickstart
 
@@ -978,7 +989,7 @@ see [`cli.md`](cli.md). The tree below is a quick overview.
 agentbricks [-p <profile>] [-o text|json]
   login        [--profile P]
   logout
-  init         [--framework openai|langgraph] [--server agentbricks|custom]
+  init         [--framework openai|langgraph|pi] [--server agentbricks|custom]
                [--disable-chat-app]
                [--memory-store NAME] [--session-store NAME]
                [--existing] [--profile P] [directory]

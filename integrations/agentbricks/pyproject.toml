@@ -39,6 +39,13 @@ loadtest = [
     "locust>=2.31",
 ]
 # Framework adapters are optional; the CLI, store SDK, and HTTP runtime install by default.
+pi = [
+    "aiohttp>=3.12,<4",
+    "anyio>=4.5",
+    "httpx>=0.28.1",
+    # The public ClientSession and Streamable HTTP transport here use the MCP 1.x API.
+    "mcp>=1.30.0,<2",
+]
 langgraph = [
     "databricks-langchain==0.21.0",
     "langgraph>=1.1.0",
@@ -74,6 +81,10 @@ dev = [
     { include-group = "tests" },
 ]
 tests = [
+    # Unit jobs install this group without framework extras. Exercise Pi's real MCP transport.
+    "aiohttp>=3.12,<4",
+    "anyio>=4.5",
+    "mcp>=1.30.0,<2",
     "databricks-ai-bridge[memory]>=0.22.0",
     "fastapi>=0.129.0",
     # The model-upgrade optimizer's tests (tests/unit_tests/model_upgrades) need the `upgrade` extra.

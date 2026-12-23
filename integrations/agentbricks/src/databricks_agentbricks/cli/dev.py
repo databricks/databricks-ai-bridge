@@ -116,6 +116,7 @@ def dev(
                     plan.preview.port,
                     plan.preview.server,
                     local_trace_label(plan.preview),
+                    framework=plan.preview.framework,
                     has_chat_ui=plan.preview.has_chat_ui,
                 ),
                 # A spinner in the quiet stretches before the agent answers (e.g. while it imports

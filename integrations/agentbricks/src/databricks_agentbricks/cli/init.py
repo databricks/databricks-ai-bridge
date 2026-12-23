@@ -60,7 +60,7 @@ class _AgentTemplate:
     """The bundled templates for one framework (directories under databricks_agentbricks/templates/)."""
 
     agentbricks_server: str  # scaffold for the Agent Bricks invocation server (the default)
-    custom_server: str  # scaffold for the minimal custom FastAPI server (--server custom)
+    custom_server: str | None  # scaffold for the minimal custom FastAPI server (--server custom)
     chat_app: str  # browser chat-app template, overlaid on the Agent Bricks server scaffold
 
 
@@ -69,6 +69,7 @@ _TEMPLATES = {
     AgentFramework.LANGGRAPH: _AgentTemplate(
         "agent-langgraph", "custom-agent-langgraph", "ui/agent-langgraph"
     ),
+    AgentFramework.PI: _AgentTemplate("agent-pi", None, "ui/agent-pi"),
     AgentFramework.OPENAI: _AgentTemplate("agent-openai", "custom-agent-openai", "ui/agent-openai"),
 }
 
@@ -76,6 +77,7 @@ _TEMPLATES = {
 _FRAMEWORK_LABELS = {
     AgentFramework.LANGGRAPH: "LangGraph",
     AgentFramework.OPENAI: "OpenAI Agents SDK",
+    AgentFramework.PI: "Pi",
 }
 
 
@@ -91,8 +93,9 @@ def _or_join(items: list[str]) -> str:
 # Derived from _FRAMEWORK_LABELS / AgentFramework so user-facing text never drifts from the
 # supported-framework list. NOTE: these must stay above the click decorators below — Click
 # evaluates `help=` strings at import time, not at call time.
-_FRAMEWORK_LABEL_PHRASE = _or_join(list(_FRAMEWORK_LABELS.values()))
-_FRAMEWORK_VALUE_PHRASE = ", ".join(framework.value for framework in AgentFramework)
+_MIGRATION_FRAMEWORKS = [f for f in AgentFramework if f != AgentFramework.PI]
+_FRAMEWORK_LABEL_PHRASE = _or_join([_FRAMEWORK_LABELS[f] for f in _MIGRATION_FRAMEWORKS])
+_FRAMEWORK_VALUE_PHRASE = ", ".join(f.value for f in _MIGRATION_FRAMEWORKS)
 
 _MIGRATION_DIR = "agent-bricks-migrate"
 # Each coding agent discovers skills in its own configuration directory, so the bundle lives in one
@@ -372,7 +375,7 @@ def _prepare_migration(
     "--framework",
     type=click.Choice([framework.value for framework in AgentFramework]),
     default=AgentFramework.LANGGRAPH.value,
-    help="Agent framework: langgraph (LangGraph, default) or openai (OpenAI Agents SDK).",
+    help="Agent framework: langgraph (default), openai (OpenAI Agents SDK), or pi (new managed projects only).",
 )
 @click.option(
     "--server",
@@ -465,6 +468,10 @@ def init(
     agentbricks_server = selected_server == AgentServer.AGENTBRICKS
     template = _TEMPLATES[selected_framework]
     template_name = template.agentbricks_server if agentbricks_server else template.custom_server
+    if template_name is None or (existing and selected_framework not in _MIGRATION_FRAMEWORKS):
+        raise click.UsageError("Pi requires a new project with --server agentbricks.")
+    if selected_framework == AgentFramework.PI and memory_store:
+        raise click.UsageError("Pi supports session history but not --memory-store.")
     chat_app_enabled = agentbricks_server and not disable_chat_app
     _validate_name(name, directory, existing)
     if existing:
@@ -514,9 +521,10 @@ def init(
         truncated = name is None and deployment_name != dest.name
         resource_name = name or dest.name
         if agentbricks_server:
-            memory_store = memory_store or default_store_name(resource_name, "memory", token)
+            if selected_framework != AgentFramework.PI:
+                memory_store = memory_store or default_store_name(resource_name, "memory", token)
+                experiment_name = default_experiment_name(resource_name, token)
             session_store = session_store or default_store_name(resource_name, "sessions", token)
-            experiment_name = default_experiment_name(resource_name, token)
         project = AgentProject.create(
             dest,
             framework=selected_framework,
@@ -583,6 +591,13 @@ def init(
             ("cp .env.example .env", "Create your local env file"),
             "Set DATABRICKS_CONFIG_PROFILE in .env (or re-run `agentbricks init --profile <profile>`)",
         ]
+    if selected_framework == AgentFramework.PI:
+        steps.append(
+            (
+                "npm ci --ignore-scripts",
+                "Install the pinned Pi runtime for local Linux x64 development",
+            )
+        )
     steps.append(("agentbricks dev", "Optional: develop and test the agent locally"))
     if chat_app_enabled:
         steps.append("Open http://localhost:8000 to chat with it")
