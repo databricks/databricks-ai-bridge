@@ -7,6 +7,7 @@ import math
 from collections import deque
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
+from contextvars import Context
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
@@ -82,7 +83,10 @@ class TeamRuntime:
         team = TeamRun(self, invocation)
         try:
             yield team
-        finally:
+        except BaseException:
+            await team._close(preserve_error=True)
+            raise
+        else:
             await team._close()
 
 
@@ -205,7 +209,8 @@ class TeamRun:
         self._invocation = invocation
         self._members: dict[str, _Member] = {}
         self._slots = asyncio.Semaphore(config.max_concurrency)
-        self._closed = False
+        self._cleanup: asyncio.Task[BaseException | None] | None = None
+        self._main_error: TeamError | None = None
         self._messages = 0
         self._followups = 0
         self.run_id = getattr(invocation, "invocation_id", None) or uuid4().hex
@@ -229,7 +234,7 @@ class TeamRun:
     async def run(self, *, main: Runner, prompt: str) -> Any:
         """Run the parent once and fence all children before returning its result."""
         parent = self._main
-        if self._closed or parent.writer is not None:
+        if self._cleanup is not None or parent.writer is not None:
             raise TeamError("Team run already used")
         parent.runner = main
         parent.writer = asyncio.create_task(self._invoke(parent, Turn(parent.ref.turn_id, prompt)))
@@ -237,9 +242,14 @@ class TeamRun:
             done, _ = await asyncio.wait([parent.writer], timeout=self._config.timeout)
             if not done:
                 raise asyncio.TimeoutError("Team deadline expired")
-            return parent.writer.result()
-        finally:
-            await self._close()
+            if self._main_error is not None:
+                raise self._main_error
+            result = parent.writer.result()
+        except BaseException:
+            await self._close(preserve_error=True)
+            raise
+        await self._close()
+        return result
 
     def _spawn(self, persona: str, task: str) -> AgentRef:
         if persona not in self._config.personas:
@@ -247,7 +257,9 @@ class TeamRun:
         if len(self._members) - 1 >= self._config.max_launches:
             raise TeamError("Launch budget exhausted")
         member = self._new_member(persona)
-        member.writer = asyncio.create_task(self._child(member, Turn(member.ref.turn_id, task)))
+        member.writer = Context().run(
+            asyncio.create_task, self._child(member, Turn(member.ref.turn_id, task))
+        )
         return member.ref
 
     async def _send(self, member: _Member, message: Envelope) -> Receipt:
@@ -264,15 +276,16 @@ class TeamRun:
             self._messages -= 1
             raise
         if receipt.id != message.id:
-            self._stop(member)
-            raise TeamError("Transport returned a different message ID")
+            reason = "Transport returned a different message ID"
+            self._transport_failure(member, reason)
+            raise TeamError(reason)
         if member.closed:
             self._failed(message, "Recipient closed during admission")
         else:
             member.pending[message.id] = message
             member.accepted.put_nowait(message)
             if member.receiver is None:
-                member.receiver = asyncio.create_task(self._receive(member))
+                member.receiver = Context().run(lambda: asyncio.create_task(self._receive(member)))
         return receipt
 
     async def _receive(self, member: _Member) -> None:
@@ -287,7 +300,12 @@ class TeamRun:
                 member.notify(message)
                 self._schedule(member)
         except Exception:
-            self._stop(member, "Transport failed")
+            self._transport_failure(member, "Transport failed")
+
+    def _transport_failure(self, member: _Member, reason: str) -> None:
+        if member is self._main and not member.closed:
+            self._main_error = TeamError(reason)
+        self._stop(member, reason)
 
     def _schedule(self, member: _Member) -> None:
         # Admission and the transition to idle never yield between checking and assigning a writer.
@@ -300,9 +318,13 @@ class TeamRun:
             return
         self._followups += 1
         member.turn_id = uuid4().hex
-        member.writer = asyncio.create_task(self._child(member, Turn(member.turn_id, None)))
+        member.writer = Context().run(
+            asyncio.create_task, self._child(member, Turn(member.turn_id, None))
+        )
 
     async def _invoke(self, member: _Member, turn: Turn) -> Any:
+        # An eager task factory could otherwise finish the turn before its writer is registered.
+        await asyncio.sleep(0)
         await self._slots.acquire()
         context = None
         try:
@@ -396,16 +418,37 @@ class TeamRun:
         while not member.accepted.empty():
             member.accepted.get_nowait()
 
-    async def _close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        tasks = []
-        for member in self._members.values():
-            self._stop(member)
-            tasks.extend(task for task in (member.receiver, member.writer) if task is not None)
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+    async def _close(self, *, preserve_error: bool = False) -> None:
+        first = self._cleanup is None
+        if self._cleanup is None:
+            for member in self._members.values():
+                self._stop(member)
+            self._cleanup = asyncio.create_task(self._join_and_release())
+        cancellation = None
+        # Even repeated caller cancellation must let runners finish their own finally blocks.
+        while not self._cleanup.done():
+            try:
+                await asyncio.shield(self._cleanup)
+            except asyncio.CancelledError as exc:
+                cancellation = exc
+        if cancellation is not None:
+            raise cancellation
+        error = self._cleanup.result()
+        if first and error is not None and not preserve_error:
+            raise error
+
+    async def _join_and_release(self) -> BaseException | None:
+        tasks = [
+            task
+            for member in self._members.values()
+            for task in (member.receiver, member.writer)
+            if task is not None
+        ]
+        await asyncio.gather(*tasks, return_exceptions=True)
         close_member = getattr(self._config.communication, "close_member", None)
-        if close_member is not None:
-            await asyncio.gather(*(close_member(key) for key in self._members))
+        if close_member is None:
+            return None
+        results = await asyncio.gather(
+            *(close_member(key) for key in self._members), return_exceptions=True
+        )
+        return next((result for result in results if isinstance(result, BaseException)), None)
