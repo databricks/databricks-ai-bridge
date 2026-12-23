@@ -301,21 +301,24 @@ async def test_runtime_can_deliver_all_json_values(mailbox, value):
         assert not team.delivery_failures
 
 
-async def test_cancellation_during_failed_commit_bypasses_retry_handler(
-    mailbox, postgres_runtime_store
-):
+@pytest_asyncio.fixture
+async def deferred_fk(mailbox, postgres_runtime_store):
     engine = postgres_runtime_store.engine
     schema = postgres_runtime_store.schema
     async with engine.begin() as conn:
         await conn.execute(text(f"CREATE TABLE {schema}.allowed (id TEXT PRIMARY KEY)"))
-        await conn.execute(text(f"INSERT INTO {schema}.allowed VALUES ('retry')"))
+        await conn.execute(text(f"INSERT INTO {schema}.allowed VALUES ('retry'), ('blocked')"))
         await conn.execute(
             text(f"""
                 ALTER TABLE {schema}.team_messages ADD FOREIGN KEY (message_id)
                 REFERENCES {schema}.allowed (id) DEFERRABLE INITIALLY DEFERRED
             """)
         )
+    return engine, schema
 
+
+async def test_cancellation_during_failed_commit_bypasses_retry_handler(mailbox, deferred_fk):
+    engine, schema = deferred_fk
     with pytest.raises(IntegrityError):
         await mailbox.send(message("rejected"))
 
@@ -350,18 +353,8 @@ def short_deadline_mailbox(mailbox, postgres_runtime_store):
     )
 
 
-async def test_cancelled_send_joins_stalled_commit(short_deadline_mailbox, postgres_runtime_store):
-    engine = postgres_runtime_store.engine
-    schema = postgres_runtime_store.schema
-    async with engine.begin() as conn:
-        await conn.execute(text(f"CREATE TABLE {schema}.allowed (id TEXT PRIMARY KEY)"))
-        await conn.execute(text(f"INSERT INTO {schema}.allowed VALUES ('blocked')"))
-        await conn.execute(
-            text(f"""
-                ALTER TABLE {schema}.team_messages ADD FOREIGN KEY (message_id)
-                REFERENCES {schema}.allowed (id) DEFERRABLE INITIALLY DEFERRED
-            """)
-        )
+async def test_cancelled_send_joins_stalled_commit(short_deadline_mailbox, deferred_fk):
+    engine, schema = deferred_fk
 
     async def send():
         with pytest.raises(asyncio.CancelledError) as caught:
