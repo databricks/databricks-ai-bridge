@@ -960,6 +960,9 @@ class ChatDatabricks(BaseChatModel):
                     generation_info = {}
                     if choice.finish_reason:
                         generation_info["finish_reason"] = choice.finish_reason
+                        # Merging chunks concatenates strings, so set this only once per stream
+                        if chunk.model:
+                            generation_info["model_name"] = chunk.model
                     if choice.logprobs:
                         generation_info["logprobs"] = choice.logprobs
 
@@ -1077,6 +1080,9 @@ class ChatDatabricks(BaseChatModel):
                     generation_info = {}
                     if choice.finish_reason:
                         generation_info["finish_reason"] = choice.finish_reason
+                        # Merging chunks concatenates strings, so set this only once per stream
+                        if chunk.model:
+                            generation_info["model_name"] = chunk.model
                     if choice.logprobs:
                         generation_info["logprobs"] = choice.logprobs
 

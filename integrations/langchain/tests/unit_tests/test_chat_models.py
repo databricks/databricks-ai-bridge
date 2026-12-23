@@ -4,11 +4,12 @@ import json
 import time
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import mlflow  # noqa: F401
 import pytest
 from databricks import sdk
+from langchain_core.callbacks import UsageMetadataCallbackHandler
 from langchain_core.messages import (
     AIMessage,
     AIMessageChunk,
@@ -26,8 +27,8 @@ from langchain_core.messages import (
 from langchain_core.messages.content import create_text_block
 from langchain_core.messages.tool import ToolCallChunk
 from langchain_core.outputs import ChatGeneration, ChatResult
-from langchain_core.runnables import RunnableBinding, RunnableMap
-from openai.types.chat import ChatCompletion, ChatCompletionMessage
+from langchain_core.runnables import RunnableBinding, RunnableConfig, RunnableMap
+from openai.types.chat import ChatCompletion, ChatCompletionChunk, ChatCompletionMessage
 from openai.types.chat.chat_completion import Choice
 from openai.types.completion_usage import CompletionUsage
 from openai.types.responses import (
@@ -547,6 +548,57 @@ def test_chat_model_stream_usage_only_chunk_stream_usage_false():
         assert len(usage_chunks) == 0, (
             f"Expected 0 usage chunks when stream_usage=False, got {len(usage_chunks)}"
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_stream", [False, True])
+async def test_chat_model_stream_model_name(async_stream):
+    """Test that the merged stream and usage callbacks report the model that responded."""
+    mock_chunks = [
+        ChatCompletionChunk.model_validate(
+            {
+                "id": "chatcmpl-1",
+                "created": 0,
+                "model": "gpt-5-2025-08-07",
+                "object": "chat.completion.chunk",
+                **fields,
+            }
+        )
+        for fields in [
+            {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "Hello"}}]},
+            {"choices": [{"index": 0, "delta": {"content": " world"}}]},
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            {
+                "choices": [],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            },
+        ]
+    ]
+
+    client_factory = "get_async_openai_client" if async_stream else "get_openai_client"
+    with patch(f"databricks_langchain.chat_models.{client_factory}") as mock_get_client:
+        create = mock_get_client.return_value.chat.completions.create
+        llm = ChatDatabricks(model="model-router", stream_usage=True)
+        callback = UsageMetadataCallbackHandler()
+        config: RunnableConfig = {"callbacks": [callback]}
+        if async_stream:
+
+            async def stream_chunks():
+                for chunk in mock_chunks:
+                    yield chunk
+
+            create.side_effect = AsyncMock(return_value=stream_chunks())
+            chunks = [chunk async for chunk in llm.astream("Hello", config=config)]
+        else:
+            create.return_value = iter(mock_chunks)
+            chunks = list(llm.stream("Hello", config=config))
+
+    full = chunks[0]
+    for chunk in chunks[1:]:
+        full += chunk
+    assert full.content == "Hello world"
+    assert full.response_metadata == {"finish_reason": "stop", "model_name": "gpt-5-2025-08-07"}
+    assert callback.usage_metadata["gpt-5-2025-08-07"]["total_tokens"] == 15
 
 
 class GetWeather(BaseModel):
