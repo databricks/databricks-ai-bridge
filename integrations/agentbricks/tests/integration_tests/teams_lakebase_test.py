@@ -230,6 +230,35 @@ async def test_same_recipient_and_id_are_isolated_by_schema(mailbox, postgres_ru
             await conn.execute(text(f"DROP SCHEMA {schema} CASCADE"))
 
 
+async def test_send_racing_close(mailbox, monkeypatch, postgres_runtime_store):
+    transaction = mailbox._transaction
+    entered, deleted = asyncio.Event(), asyncio.Event()
+
+    @asynccontextmanager
+    async def gated(key):
+        closing = entered.is_set()
+        if not closing:
+            entered.set()
+            await asyncio.wait_for(deleted.wait(), 2)
+        async with transaction(key) as conn:
+            yield conn
+        if closing:
+            # DELETE committed. Keep close_member suspended until the sender exits.
+            deleted.set()
+            done, _ = await asyncio.wait([sending], timeout=2)
+            assert done
+
+    monkeypatch.setattr(mailbox, "_transaction", gated)
+    sending = asyncio.create_task(mailbox.send(message("one")))
+    await asyncio.wait_for(entered.wait(), 2)
+    await mailbox.close_member("child")
+    with pytest.raises(TeamError, match="Inbox closed"):
+        await sending
+    async with postgres_runtime_store.engine.connect() as conn:
+        table = f"{postgres_runtime_store.schema}.team_messages"
+        assert await conn.scalar(text(f"SELECT count(*) FROM {table}")) == 0
+
+
 async def test_empty_receive_is_cancellable_and_close_wakes_a_waiter(mailbox):
     with pytest.raises(asyncio.TimeoutError):
         await asyncio.wait_for(mailbox.receive("child"), 0.1)
