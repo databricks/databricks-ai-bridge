@@ -253,6 +253,11 @@ async def test_cancellation_during_failed_commit_bypasses_retry_handler(
     async def send_with_retry():
         try:
             return await mailbox.send(message("rejected"))
+        except asyncio.CancelledError as exc:
+            assert type(exc) is asyncio.CancelledError
+            assert exc.args == ("stop",)
+            assert isinstance(exc.__cause__, IntegrityError)
+            raise
         except Exception:
             return await mailbox.send(message("retry"))
 
@@ -261,8 +266,8 @@ async def test_cancellation_during_failed_commit_bypasses_retry_handler(
         sending.cancel("stop")
 
     sending = asyncio.create_task(send_with_retry())
-    with pytest.raises(asyncio.CancelledError, match="stop") as cancelled:
+    with pytest.raises(asyncio.CancelledError):
         await sending
-    assert isinstance(cancelled.value.__cause__, IntegrityError)
+    assert sending.cancelled()
     async with engine.connect() as conn:
         assert await conn.scalar(text(f"SELECT count(*) FROM {schema}.team_messages")) == 0
