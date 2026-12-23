@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
+import logging
 import secrets
 from dataclasses import dataclass
 from typing import Any
@@ -18,6 +20,8 @@ from databricks_agentkit.runtime.errors import InvocationError, InvocationFailur
 from databricks_agentkit.runtime.pi_manifest import validate_pi_manifest
 from databricks_agentkit.runtime.tool_manifest import parse_tools, project_root, tomllib
 from databricks_agentkit.runtime.workspace import workspace_headers
+
+_logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -82,6 +86,54 @@ def safe_failure(exc: Exception) -> InvocationError:
     return InvocationError(InvocationFailure(details, failure.status_code))
 
 
+class _GatewayReply:
+    """Translate one streamed gateway response to the text deltas Pi understands."""
+
+    def __init__(self) -> None:
+        self.call_id: str | None = None
+        self.signed: list[dict[str, Any]] = []
+        self._summary: list[str] = []
+
+    def _text(self, parts: list[Any]) -> str:
+        text = []
+        for part in parts:
+            if isinstance(part, str):
+                text.append(part)
+            elif part["type"] == "text":
+                text.append(part.get("text") or "")
+            elif part["type"] == "reasoning":
+                for fragment in part["summary"]:
+                    self._summary.append(fragment.get("text") or "")
+                    if signature := fragment.get("signature"):
+                        summary = {
+                            "type": "summary_text",
+                            "text": "".join(self._summary),
+                            "signature": signature,
+                        }
+                        self.signed.append({"type": "reasoning", "summary": [summary]})
+                        self._summary.clear()
+            else:
+                raise ValueError("Unsupported gateway content.")
+        return "".join(text)
+
+    def translate(self, line: bytes) -> bytes:
+        if not line.startswith(b"data:") or line[5:].strip() == b"[DONE]":
+            return line
+        event = json.loads(line[5:])
+        changed = False
+        choices = event.get("choices") or []
+        if len(choices) > 1:
+            raise ValueError("Expected a single model response.")
+        for choice in choices:
+            delta = choice.get("delta") or {}
+            if calls := delta.get("tool_calls"):
+                self.call_id = self.call_id or calls[0].get("id")
+            if isinstance(content := delta.get("content"), list):
+                delta["content"] = self._text(content)
+                changed = True
+        return b"data: " + json.dumps(event).encode() + b"\n" if changed else line
+
+
 class _Broker:
     def __init__(
         self,
@@ -97,6 +149,9 @@ class _Broker:
         self.token = secrets.token_hex(32)
         self.failure: InvocationError | None = None
         self.remaining = 12
+        # Claude requires signed blocks on tool follow-ups. Keep them in this relay only,
+        # keyed by the first tool call of each assistant message, never in Pi or history.
+        self._signed: dict[str, list[dict[str, Any]]] = {}
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
         if not hmac.compare_digest(
@@ -122,13 +177,28 @@ class _Broker:
                 return web.Response(text=text)
             return await self._chat(request, data)
         except Exception as exc:
-            self.failure = self.failure or safe_failure(exc)
+            if not self.failure:
+                _logger.warning(
+                    "Pi relay failed during %s",
+                    "tool execution" if request.path == "/tool" else "model request",
+                )
+                self.failure = safe_failure(exc)
             raise web.HTTPBadRequest(text="Pi request failed.") from None
 
     async def _chat(self, request: web.Request, data: dict[str, Any]) -> web.StreamResponse:
         if data["model"] != self.model or data["stream"] is not True:
             raise ValueError
         messages = data["messages"]
+        for message in messages:
+            if message.get("role") != "assistant" or not (calls := message.get("tool_calls")):
+                continue
+            content = message.get("content")
+            if signed := self._signed.get(calls[0]["id"]):
+                parts = [{"type": "text", "text": content}] if content else []
+                message["content"] = [*signed, *parts]
+            elif not content and "claude" in self.model.lower():
+                # Claude rejects an empty assistant message even when it calls a tool.
+                message["content"] = " "
         offset = int(messages[0]["role"] in {"system", "developer"})
         body = {
             "messages": [*messages[:offset], *self.history, *messages[offset:]],
@@ -160,11 +230,15 @@ class _Broker:
                 stream = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
                 await stream.prepare(request)
                 size = 0
-                async for chunk in response.content.iter_chunked(8192):
-                    size += len(chunk)
+                reply = _GatewayReply()
+                async for line in response.content:
+                    size += len(line)
                     if size > 2_000_000:
                         raise ValueError
-                    await stream.write(chunk)
+                    translated = reply.translate(line)
+                    if reply.call_id and reply.signed:
+                        self._signed[reply.call_id] = reply.signed
+                    await stream.write(translated)
                 await stream.write_eof()
                 return stream
 
@@ -193,6 +267,7 @@ async def complete(
         except Exception:
             if broker.failure:
                 raise broker.failure from None
+            _logger.warning("Pi process failed during RPC")
             raise
         if broker.failure:
             raise broker.failure

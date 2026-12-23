@@ -133,9 +133,45 @@ async def test_pi_discovers_and_calls_uc_with_installed_mcp_client(project, monk
     assert [params["name"] for _, _, method, params in calls if method == "tools/call"] == [name]
 
 
+def _reasoning(text, signature):
+    return {
+        "type": "reasoning",
+        "summary": [{"type": "summary_text", "text": text, "signature": signature}],
+    }
+
+
+def test_gateway_reply_keeps_signed_content_out_of_pi():
+    reply = _broker._GatewayReply()
+
+    def frame(content):
+        event = {"choices": [{"delta": {"content": content}}]}
+        return b"data: " + json.dumps(event).encode() + b"\n"
+
+    assert reply.translate(frame([_reasoning("private", "")])) == frame("")
+    assert reply.translate(
+        frame([_reasoning("", "sig"), {"type": "text", "text": "visible"}])
+    ) == frame("visible")
+    assert reply.signed == [_reasoning("private", "sig")]
+    assert reply.translate(frame("ordinary")) == frame("ordinary")
+    assert reply.translate(b"data: [DONE]\n") == b"data: [DONE]\n"
+    assert not _broker._GatewayReply().signed
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("use_tool,status", [(False, 200), (True, 200), (False, 429), (False, 504)])
-async def test_real_pi_with_local_gateway(project, monkeypatch, use_tool, status):
+@pytest.mark.parametrize(
+    "use_tool,status,structured",
+    [
+        (False, 200, False),
+        (True, 200, False),
+        (False, 429, False),
+        (False, 504, False),
+        (True, 200, True),
+        (False, 200, True),
+    ],
+)
+async def test_real_pi_with_local_gateway(
+    project, monkeypatch, use_tool, status, structured, caplog
+):
     """Set PI_TEST_PROJECT to a generated app with npm ci dependencies for a real RPC turn."""
     if not (installed := os.getenv("PI_TEST_PROJECT")):
         pytest.skip("Requires the generated project's pinned Pi and Node packages")
@@ -150,7 +186,7 @@ async def test_real_pi_with_local_gateway(project, monkeypatch, use_tool, status
             )
         body = await request.json()
         calls.append(body)
-        delta = {"role": "assistant", "content": "done"}
+        delta: dict[str, object] = {"role": "assistant", "content": "done"}
         reason = "stop"
         if use_tool and len(calls) == 1:
             delta = {
@@ -165,8 +201,20 @@ async def test_real_pi_with_local_gateway(project, monkeypatch, use_tool, status
                 ],
             }
             reason = "tool_calls"
+        deltas: list[dict[str, object]] = []
+        if structured:
+            deltas = [
+                {"content": [_reasoning("private ", "")]},
+                {"content": [_reasoning("summary", "")]},
+                {"content": [_reasoning("", "opaque-signature")]},
+            ]
+            if reason == "stop":
+                delta["content"] = [{"type": "text", "text": "done"}]
+            else:
+                deltas.append({"content": "Looking up."})
         rows = []
-        for content, finish in ((delta, None), ({}, reason)):
+        for content in [*deltas, delta, {}]:
+            finish = None if content else reason
             chunk = {
                 "id": "chatcmpl-test",
                 "model": MODEL,
@@ -245,13 +293,28 @@ async def test_real_pi_with_local_gateway(project, monkeypatch, use_tool, status
             result = response.json()["output"]
             assert result["output"] == [{"role": "assistant", "content": "done"}]
             events = [e.event["type"] for e in store.persisted_events]
-            assert events == ["run.started", "delta", "message", "run.completed"]
+            if structured and use_tool:
+                assert events == ["run.started", "delta", "delta", "message", "run.completed"]
+            else:
+                assert events == ["run.started", "delta", "message", "run.completed"]
             if not use_tool:
                 assert (await send(client)).status_code == 200
                 assert calls[1]["messages"][1:3] == [*MESSAGE, *result["output"]]
     finally:
         await runner.cleanup()
     assert calls[0]["model"] == MODEL
+    if structured:
+        for private in ("opaque-signature", "private summary", "[object Object]"):
+            assert private not in str(store.persisted_events)
+            assert private not in str(pi._local)
+            assert private not in caplog.text
+        if use_tool:
+            assert calls[1]["messages"][-2]["content"] == [
+                _reasoning("private summary", "opaque-signature"),
+                {"type": "text", "text": "Looking up."},
+            ]
+        else:
+            assert "opaque-signature" not in str(calls[1])
     if use_tool:
         assert len(calls) == 2
         assert [t["function"]["name"] for t in calls[0]["tools"]] == ["managed_lookup"]
