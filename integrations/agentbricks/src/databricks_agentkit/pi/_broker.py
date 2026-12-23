@@ -7,10 +7,11 @@ import hmac
 import json
 import logging
 import secrets
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
 
-from aiohttp import ClientSession, ClientTimeout, web
+from aiohttp import ClientSession, ClientTimeout, StreamReader, web
 from databricks.sdk import WorkspaceClient
 from databricks_mcp import DatabricksMCPClient
 
@@ -84,6 +85,25 @@ def safe_failure(exc: Exception) -> InvocationError:
         "Pi turn failed. Check the runtime installation, model and tool permissions."
     )
     return InvocationError(InvocationFailure(details, failure.status_code))
+
+
+async def _gateway_lines(content: StreamReader) -> AsyncIterator[bytes]:
+    # A signed block can exceed aiohttp's version-dependent readline limit.
+    remaining = 2_000_000
+    pending = bytearray()
+    async for chunk in content.iter_chunked(8192):
+        remaining -= len(chunk)
+        if remaining < 0:
+            raise ValueError("Gateway response too large.")
+        start = 0
+        while (end := chunk.find(b"\n", start)) >= 0:
+            pending.extend(chunk[start : end + 1])
+            yield bytes(pending)
+            pending.clear()
+            start = end + 1
+        pending.extend(chunk[start:])
+    if pending:
+        yield bytes(pending)
 
 
 class _GatewayReply:
@@ -229,12 +249,8 @@ class _Broker:
                     raise GatewayError(502)
                 stream = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
                 await stream.prepare(request)
-                size = 0
                 reply = _GatewayReply()
-                async for line in response.content:
-                    size += len(line)
-                    if size > 2_000_000:
-                        raise ValueError
+                async for line in _gateway_lines(response.content):
                     translated = reply.translate(line)
                     if reply.call_id and reply.signed:
                         self._signed[reply.call_id] = reply.signed

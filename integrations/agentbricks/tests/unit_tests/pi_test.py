@@ -13,7 +13,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from aiohttp import web
+from aiohttp import test_utils, web
 from packaging.requirements import Requirement
 
 from databricks_agentkit import DurableAgentServer, pi
@@ -140,6 +140,26 @@ def _reasoning(text, signature):
     }
 
 
+@pytest.mark.asyncio
+async def test_gateway_lines_bound_the_entire_response():
+    suffix = b"\n\ndata: [DONE]"
+    body = b": first\r\n: ".ljust(2_000_000 - len(suffix), b"x") + suffix
+
+    async def stream(request):
+        return web.Response(body=body + (b"\n" if request.path == "/over" else b""))
+
+    app = web.Application()
+    app.router.add_get("/{size}", stream)
+    async with test_utils.TestClient(test_utils.TestServer(app)) as client:
+        async with client.get("/limit") as response:
+            lines = [line async for line in _broker._gateway_lines(response.content)]
+            assert lines == body.splitlines(keepends=True)
+        async with client.get("/over") as response:
+            with pytest.raises(ValueError, match="Gateway response too large"):
+                async for _ in _broker._gateway_lines(response.content):
+                    pass
+
+
 def test_gateway_reply_keeps_signed_content_out_of_pi():
     reply = _broker._GatewayReply()
 
@@ -177,6 +197,7 @@ async def test_real_pi_with_local_gateway(
         pytest.skip("Requires the generated project's pinned Pi and Node packages")
     (project.parent / "node_modules").symlink_to(Path(installed) / "node_modules")
     calls = []
+    signature = "opaque-signature" + "s" * (160 * 1024)
 
     async def chat(request):
         assert request.headers.get("Authorization") == "Bearer fake-workspace"
@@ -206,7 +227,7 @@ async def test_real_pi_with_local_gateway(
             deltas = [
                 {"content": [_reasoning("private ", "")]},
                 {"content": [_reasoning("summary", "")]},
-                {"content": [_reasoning("", "opaque-signature")]},
+                {"content": [_reasoning("", signature)]},
             ]
             if reason == "stop":
                 delta["content"] = [{"type": "text", "text": "done"}]
@@ -310,7 +331,7 @@ async def test_real_pi_with_local_gateway(
             assert private not in caplog.text
         if use_tool:
             assert calls[1]["messages"][-2]["content"] == [
-                _reasoning("private summary", "opaque-signature"),
+                _reasoning("private summary", signature),
                 {"type": "text", "text": "Looking up."},
             ]
         else:
