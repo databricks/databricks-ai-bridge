@@ -1,6 +1,7 @@
 """Pi RPC and the host-owned gateway and managed tool boundaries."""
 
 import asyncio
+import http.server
 import json
 import os
 import threading
@@ -59,6 +60,66 @@ def project(tmp_path, monkeypatch):
     manifest = tmp_path / "agent.toml"
     manifest.write_text(MANIFEST)
     return manifest
+
+
+@pytest.mark.asyncio
+async def test_pi_discovers_and_calls_uc_with_installed_mcp_client(project, monkeypatch):
+    """Exercise OAuth provider construction and MCP negotiation with the resolved Pi extra."""
+    project.write_text(MANIFEST + TOOL)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    calls = []
+    name = "main__tools__lookup"
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            method = body["method"]
+            calls.append((self.path, self.headers.get("Authorization"), method, body.get("params")))
+            if method == "notifications/initialized":
+                self.send_response(202)
+                self.end_headers()
+                return
+            if method == "initialize":
+                result = {
+                    "protocolVersion": body["params"]["protocolVersion"],
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "fixture", "version": "1"},
+                }
+            elif method == "tools/list":
+                result = {"tools": [{"name": name, "inputSchema": {"type": "object"}}]}
+            elif method == "tools/call":
+                result = {"content": [{"type": "text", "text": "marker"}]}
+            else:
+                self.send_error(400)
+                return
+            data = json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": result}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            config = SimpleNamespace(
+                host=f"http://127.0.0.1:{server.server_port}",
+                authenticate=lambda: {"Authorization": "Bearer fake-user"},
+            )
+            functions = await _broker._functions(Mock(config=config))
+            fn = functions["managed_lookup"]
+            result = await fn.client.acall_tool(fn.remote_name, {"value": "one"})
+        finally:
+            server.shutdown()
+            thread.join()
+    assert not result.isError and result.content[0].text == "marker"
+    assert all(
+        path == "/api/2.0/mcp/functions/main/tools/lookup" and auth == "Bearer fake-user"
+        for path, auth, _, _ in calls
+    )
+    assert any(method == "tools/list" for _, _, method, _ in calls)
+    assert [params["name"] for _, _, method, params in calls if method == "tools/call"] == [name]
 
 
 @pytest.mark.asyncio
