@@ -271,3 +271,103 @@ async def test_cancellation_during_failed_commit_bypasses_retry_handler(
     assert sending.cancelled()
     async with engine.connect() as conn:
         assert await conn.scalar(text(f"SELECT count(*) FROM {schema}.team_messages")) == 0
+
+
+@pytest.fixture
+def short_deadline_mailbox(mailbox, postgres_runtime_store):
+    # Reuse the table initialized by the mailbox fixture.
+    return LakebaseCommunication(
+        postgres_runtime_store.engine, schema=postgres_runtime_store.schema, commit_timeout=0.5
+    )
+
+
+async def test_cancelled_send_joins_stalled_commit(short_deadline_mailbox, postgres_runtime_store):
+    engine = postgres_runtime_store.engine
+    schema = postgres_runtime_store.schema
+    async with engine.begin() as conn:
+        await conn.execute(text(f"CREATE TABLE {schema}.allowed (id TEXT PRIMARY KEY)"))
+        await conn.execute(text(f"INSERT INTO {schema}.allowed VALUES ('blocked')"))
+        await conn.execute(
+            text(f"""
+                ALTER TABLE {schema}.team_messages ADD FOREIGN KEY (message_id)
+                REFERENCES {schema}.allowed (id) DEFERRABLE INITIALLY DEFERRED
+            """)
+        )
+
+    async def send():
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await short_deadline_mailbox.send(message("blocked"))
+        assert type(caught.value) is asyncio.CancelledError
+        assert caught.value.args == ("stop",)
+        assert isinstance(caught.value.__cause__, ConnectionError)
+        assert isinstance(caught.value.__cause__.__cause__, asyncio.TimeoutError)
+
+    async with engine.connect() as blocker:
+        # The deferred foreign key needs a key-share lock only at COMMIT.
+        await blocker.execute(text(f"SELECT * FROM {schema}.allowed FOR UPDATE"))
+
+        @event.listens_for(engine.sync_engine, "commit", once=True)
+        def cancel_on_commit(*_):
+            sending.cancel("stop")
+
+        sending = asyncio.create_task(send())
+        done, _ = await asyncio.wait([sending], timeout=3)
+    # Release the lock before joining, even if the watchdog fired.
+    await sending
+    assert done
+    async with engine.connect() as conn:
+        assert await conn.scalar(text(f"SELECT count(*) FROM {schema}.team_messages")) == 0
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_runtime_fences_uncertain_send(short_deadline_mailbox, monkeypatch, cancel):
+    backend = short_deadline_mailbox
+
+    async def child(ctx, turn):
+        return (await ctx.wait(timeout=5)).body
+
+    async def main(ctx, turn):
+        sender = asyncio.current_task()
+        assert sender is not None
+        released = asyncio.Event()
+        transaction = backend._transaction
+
+        @asynccontextmanager
+        async def stall_after_commit(key):
+            async with transaction(key) as connection:
+                yield connection
+            if cancel:
+                sender.cancel("first")
+                await asyncio.sleep(0)
+                sender.cancel("again")
+            try:
+                # Give a broken timeout a finite way out.
+                await asyncio.sleep(3)
+            finally:
+                released.set()
+
+        target = await ctx.spawn("worker", "first")
+        with monkeypatch.context() as patch:
+            patch.setattr(backend, "_transaction", stall_after_commit)
+            with pytest.raises(asyncio.CancelledError if cancel else ConnectionError) as caught:
+                await ctx.send(target, "A")
+            if cancel:
+                assert caught.value.args == ("first",)
+            assert released.is_set()
+        with pytest.raises(TeamError, match="closed"):
+            await ctx.send(target, "B")
+        other = await ctx.spawn("worker", "second")
+        await ctx.send(other, "C")
+        events = [await ctx.wait(timeout=2) for _ in range(2)]
+        assert TurnFinished(target, target.turn_id, "cancelled") in events
+        assert TurnFinished(other, other.turn_id, "completed", "C") in events
+
+    runtime = TeamRuntime(
+        personas={"worker": Persona("", lambda _: child)},
+        communication=backend,
+        max_messages=1,
+        timeout=8,
+    )
+    async with runtime.open() as team:
+        await team.run(main=main, prompt="origin")
+        assert not team.delivery_failures
