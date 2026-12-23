@@ -68,8 +68,10 @@ def create_runner(
                 {"messages": [{"role": "user", "content": turn_input(turn)}]},
                 config=thread_config(state.session_id),
             )
+            if result.get("__interrupt__"):
+                raise TeamError("The team runner cannot resume an interrupted turn")
             final = result["messages"][-1]
-            if not isinstance(final, AIMessage) or final.tool_calls:
+            if not isinstance(final, AIMessage) or final.tool_calls or final.invalid_tool_calls:
                 raise TeamError("Expected a final assistant message")
             # Restore legacy reasoning blocks before selecting only the visible text.
             return str(gateway_messages([final])[0].text)

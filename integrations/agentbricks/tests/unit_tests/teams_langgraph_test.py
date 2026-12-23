@@ -12,7 +12,7 @@ from langchain_core.tools import tool
 from teams_native_fixtures import exercise_history
 
 from databricks_agentkit.langgraph import session_store
-from databricks_agentkit.teams import MemberState, Persona, TeamRuntime
+from databricks_agentkit.teams import MemberState, Persona, TeamError, TeamRuntime
 from databricks_agentkit.teams.langgraph import create_runner
 
 
@@ -150,3 +150,27 @@ async def test_child_can_use_explicit_grants_and_scoped_memory(monkeypatch):
     assert api.search_calls[0]["actor_id"] == "reviewer"
     assert not {"team_spawn", "team_cancel"} & model.grants[0]
     assert model.turns[-1][-1].content == "private tool output"
+
+
+@pytest.mark.asyncio
+async def test_interrupt_does_not_publish_partial_assistant_text():
+    from langgraph.types import interrupt
+
+    @tool
+    def gated() -> str:
+        """Request approval before proceeding."""
+        return interrupt("Approve?")
+
+    model = RecordingModel(
+        responses=[
+            AIMessage("private draft", tool_calls=[{"id": "1", "name": "gated", "args": {}}]),
+        ]
+    )
+    factory = create_runner(model=model, tools=[gated])
+
+    async def main(ctx, turn):
+        return await factory(ctx.state)(ctx, turn)
+
+    async with TeamRuntime(personas={}).open() as team:
+        with pytest.raises(TeamError, match="interrupted"):
+            await team.run(main=main, prompt="start")
