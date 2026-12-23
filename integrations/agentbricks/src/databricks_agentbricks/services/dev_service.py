@@ -21,7 +21,7 @@ from databricks_agentbricks.errors import AgentCliError
 from databricks_agentbricks.projects.app_manifest import AppManifest
 from databricks_agentbricks.projects.config import require_managed_tool_support
 from databricks_agentbricks.projects.resolver import ProjectResolver
-from databricks_agentbricks.projects.types import AgentServer
+from databricks_agentbricks.projects.types import AgentFramework, AgentServer
 from databricks_agentkit.runtime.cors import CORS_ALLOWED_ORIGINS_ENV
 from databricks_agentkit.runtime.store import RUNTIME_STORE_LOCAL_ENV
 from databricks_agentkit.runtime.tool_manifest import (
@@ -64,6 +64,7 @@ class DevPreview:
     source_dir: pathlib.Path
     port: int
     server: AgentServer | None
+    framework: AgentFramework | None
     tracing_uri: str | None
     local_experiment_name: str | None
     tracing_warning: str | None
@@ -182,6 +183,7 @@ class DevService:
                     source_dir=source_dir,
                     port=port,
                     server=server,
+                    framework=project.framework if project else None,
                     tracing_uri=tracing_env.get("MLFLOW_TRACKING_URI"),
                     local_experiment_name=tracing_env.get("MLFLOW_EXPERIMENT_NAME"),
                     tracing_warning=tracing.warning,
