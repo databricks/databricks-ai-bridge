@@ -20,6 +20,7 @@ async def test_cancelling_a_queued_wait_at_handoff_preserves_the_next_message():
         await ctx.send(ctx.main, "first")
         await follow_up.wait()
         await ctx.send(ctx.main, "second")
+        await ctx.wait(timeout=5)  # Keep turn completion from racing the message.
 
     async def main(ctx, turn):
         wait = next(f for f in team_tools(ctx) if isfunction(f) and f.__name__ == "team_wait")
