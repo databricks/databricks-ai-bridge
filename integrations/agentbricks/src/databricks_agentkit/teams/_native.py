@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -18,6 +19,7 @@ from ._types import (
     Runner,
     RunnerFactory,
     TeamError,
+    Timeout,
     Turn,
     TurnFinished,
 )
@@ -83,7 +85,7 @@ def turn_input(turn: Turn) -> str:
 
 def team_tools(ctx: AgentContext) -> list[Callable[..., Awaitable[str]]]:
     """Rebind each turn so a follow-up never calls a closed context."""
-    wait_lock = asyncio.Lock()
+    reader_done: asyncio.Future[None] | None = None
 
     async def resolve(target: str) -> AgentRef:
         for agent in await ctx.list_agents():
@@ -105,10 +107,27 @@ def team_tools(ctx: AgentContext) -> list[Callable[..., Awaitable[str]]]:
         return json.dumps({"id": receipt.id})
 
     async def team_wait(timeout: float) -> str:
-        """Wait up to timeout seconds for one message, turn result or delivery failure. Zero polls."""
-        # Models can request parallel waits, but each member has one inbox reader.
-        async with wait_lock:
+        """Wait for one event. Timeout seconds include queueing for the reader. Zero polls."""
+        nonlocal reader_done
+        if timeout < 0 or not math.isfinite(timeout):
+            raise ValueError("timeout must be finite and nonnegative")
+        # Wait on the active reader without transferring ownership to a task that
+        # could outlive a cancelled tool call. Only one reader can consume an event.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while reader_done is not None:
+            if timeout <= 0:
+                return json.dumps(_event(Timeout()))
+            done, _ = await asyncio.wait({reader_done}, timeout=timeout)
+            timeout = deadline - loop.time()
+            if not done or timeout <= 0:
+                return json.dumps(_event(Timeout()))
+        reader_done = loop.create_future()
+        try:
             event = await ctx.wait(timeout=timeout)
+        finally:
+            reader_done.set_result(None)
+            reader_done = None
         payload = _event(event)
         try:
             return json.dumps(payload, allow_nan=False)
