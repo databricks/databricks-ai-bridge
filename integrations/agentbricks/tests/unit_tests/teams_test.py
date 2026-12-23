@@ -10,8 +10,12 @@ from databricks_agentkit.teams import (
     CommunicationBackend,
     Envelope,
     InMemoryCommunication,
+    Persona,
     Receipt,
     TeamError,
+    TeamRuntime,
+    Timeout,
+    TurnFinished,
 )
 
 
@@ -42,3 +46,29 @@ async def test_transport_orders_and_bounds_each_inbox_independently() -> None:
     await backend.close_member(peer.id)
     await backend.send(two)
     assert await backend.receive(peer.id) == two
+
+
+@pytest.mark.asyncio
+async def test_progress_and_failure_are_separate_and_wait_timeout_does_not_cancel() -> None:
+    sent = asyncio.Event()
+
+    async def child(ctx, turn):
+        await ctx.send(ctx.main, "progress")
+        sent.set()
+        raise ValueError("private details")
+
+    async def main(ctx, turn):
+        ref = await ctx.spawn("worker", "one")
+        assert await ctx.wait(timeout=0) == Timeout()
+        await sent.wait()
+        events = [await ctx.wait(timeout=1) for _ in range(2)]
+        assert TurnFinished(ref, ref.turn_id, "failed") in events
+        assert any(
+            isinstance(e, Envelope) and e.body == "progress" and e.sender == ref for e in events
+        )
+        assert await ctx.list_agents() == []
+
+    async with TeamRuntime(
+        personas={"worker": Persona("", lambda _: child)}, timeout=3
+    ).open() as team:
+        await team.run(main=main, prompt="go")
