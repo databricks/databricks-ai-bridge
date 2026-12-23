@@ -1,0 +1,166 @@
+"""PostgreSQL mailboxes for teams running against a Lakebase database."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import asdict
+from uuid import uuid4
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+
+from ._types import AgentId, AgentRef, Envelope, Receipt, TeamError
+
+
+class LakebaseCommunication:
+    """Own live inboxes on one event loop using a caller-owned, read-committed engine.
+
+    A receipt follows commit. Dequeue commits before returning and provides no
+    redelivery. The runtime must stop using a recipient before closing its inbox.
+    """
+
+    def __init__(self, engine: AsyncEngine, *, schema: str, max_inbox: int = 64) -> None:
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", schema):
+            raise ValueError("Invalid mailbox schema name")
+        if max_inbox < 1:
+            raise ValueError("max_inbox must be positive")
+        self._engine = engine
+        self._table = f'"{schema}".team_messages'
+        self._owner = uuid4().hex
+        self._max_inbox = max_inbox
+        self._signals: dict[AgentId, asyncio.Event] = {}
+
+    @asynccontextmanager
+    async def _transaction(self, key: str) -> AsyncIterator[AsyncConnection]:
+        async with self._engine.begin() as connection:
+            # Serialize even the first two sends when no row exists to lock.
+            await connection.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": f"{self._table}:{key}"},
+            )
+            yield connection
+
+    async def initialize(self) -> None:
+        """Create the mailbox table once in an existing application schema."""
+        async with self._transaction("initialize") as connection:
+            await connection.execute(
+                text(f"""
+                    CREATE TABLE IF NOT EXISTS {self._table} (
+                        recipient TEXT NOT NULL,
+                        position BIGINT GENERATED ALWAYS AS IDENTITY,
+                        owner_id TEXT NOT NULL,
+                        run_id TEXT NOT NULL,
+                        attempt_id TEXT NOT NULL,
+                        message_id TEXT NOT NULL,
+                        envelope JSONB NOT NULL,
+                        delivered BOOLEAN NOT NULL DEFAULT FALSE,
+                        PRIMARY KEY (recipient, position),
+                        UNIQUE (run_id, attempt_id, message_id)
+                    )
+                """)
+            )
+
+    async def send(self, envelope: Envelope) -> Receipt:
+        """Admit once per attempt and message ID, including retries after dequeue."""
+        scope = (envelope.run_id, envelope.attempt_id)
+        if any(
+            (ref.run_id, ref.attempt_id) != scope for ref in (envelope.sender, envelope.recipient)
+        ):
+            raise TeamError("Message crosses team attempts")
+        recipient = envelope.recipient.id
+        signal = self._signals.setdefault(recipient, asyncio.Event())
+        params = {
+            "recipient": recipient,
+            "owner": self._owner,
+            "run": envelope.run_id,
+            "attempt": envelope.attempt_id,
+            "message": envelope.id,
+            "payload": json.dumps(asdict(envelope), allow_nan=False),
+        }
+        async with self._transaction(recipient) as connection:
+            if self._signals.get(recipient) is not signal:
+                raise TeamError("Inbox closed")
+            row = (
+                await connection.execute(
+                    text(f"""
+                    SELECT owner_id, run_id, attempt_id,
+                           count(*) FILTER (WHERE NOT delivered) AS pending,
+                           bool_or(message_id = :message AND envelope = CAST(:payload AS JSONB)) AS duplicate
+                    FROM {self._table}
+                    WHERE recipient = :recipient
+                    GROUP BY owner_id, run_id, attempt_id
+                """),
+                    params,
+                )
+            ).one_or_none()
+            if row is not None:
+                if (row.owner_id, row.run_id, row.attempt_id) != (self._owner, *scope):
+                    raise TeamError("Inbox belongs to another owner or attempt")
+                if row.duplicate:
+                    return Receipt(envelope.id)
+                if row.pending >= self._max_inbox:
+                    raise TeamError("Inbox full")
+            inserted = await connection.execute(
+                text(f"""
+                    INSERT INTO {self._table}
+                        (recipient, owner_id, run_id, attempt_id, message_id, envelope)
+                    VALUES (:recipient, :owner, :run, :attempt, :message, CAST(:payload AS JSONB))
+                    ON CONFLICT (run_id, attempt_id, message_id) DO NOTHING
+                    RETURNING position
+                """),
+                params,
+            )
+            if inserted.scalar_one_or_none() is None:
+                raise TeamError("Message ID conflict")
+        signal.set()
+        return Receipt(envelope.id)
+
+    async def receive(self, recipient: AgentId) -> Envelope:
+        """Claim the oldest queued envelope, waiting without holding a database connection."""
+        signal = self._signals.setdefault(recipient, asyncio.Event())
+        while self._signals.get(recipient) is signal:
+            signal.clear()
+            async with self._transaction(recipient) as connection:
+                row = await connection.execute(
+                    text(f"""
+                        UPDATE {self._table}
+                        SET delivered = TRUE
+                        WHERE recipient = :recipient AND owner_id = :owner AND position = (
+                            SELECT position FROM {self._table}
+                            WHERE recipient = :recipient AND owner_id = :owner AND NOT delivered
+                            ORDER BY position LIMIT 1
+                        )
+                        RETURNING envelope
+                    """),
+                    {"recipient": recipient, "owner": self._owner},
+                )
+                data = row.scalar_one_or_none()
+                if data is not None:
+                    message = Envelope(
+                        sender=AgentRef(**data.pop("sender")),
+                        recipient=AgentRef(**data.pop("recipient")),
+                        **data,
+                    )
+            if data is not None:
+                return message
+            await signal.wait()
+        raise TeamError("Inbox closed")
+
+    async def close_member(self, recipient: AgentId) -> None:
+        """Wake blocked receivers and remove this owner's payloads and deduplication records."""
+        signal = self._signals.get(recipient)
+        if signal is None:
+            return
+        async with self._transaction(recipient) as connection:
+            await connection.execute(
+                text(
+                    f"DELETE FROM {self._table} WHERE recipient = :recipient AND owner_id = :owner"
+                ),
+                {"recipient": recipient, "owner": self._owner},
+            )
+        self._signals.pop(recipient, None)
+        signal.set()
