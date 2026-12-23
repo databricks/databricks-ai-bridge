@@ -25,7 +25,7 @@ case "${1:-}" in
       tests/integration_tests/runtime_affinity_test.py
     ;;
   framework)
-    uv run --resolution highest --exact --group tests --extra langgraph --extra openai pytest tests/unit_tests
+    uv run --resolution highest --exact --group tests --extra langgraph --extra openai --extra maf pytest tests/unit_tests
     PYTHONPATH=src/databricks_agentbricks/templates/agent-openai \
       uv run --no-sync pytest src/databricks_agentbricks/templates/agent-openai/tests
     ;;
