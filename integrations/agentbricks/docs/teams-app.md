@@ -129,7 +129,7 @@ the SDK's CLI on your PATH, start in solo mode, try the prompts below, stop the
 server and restart in team mode. Use a fresh browser session for each trial.
 
 ```sh
-TEAM_ENABLED=0 agentbricks dev --prepare-environment
+TEAM_ENABLED=0 agentbricks dev
 # Stop the first server, then run
 TEAM_ENABLED=1 TEAM_BACKEND=memory agentbricks dev
 ```
