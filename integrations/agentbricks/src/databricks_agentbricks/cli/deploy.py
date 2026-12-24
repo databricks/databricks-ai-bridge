@@ -530,7 +530,13 @@ def deployments_stop(obj, name, yes) -> None:
 @click.option("--yes", "-y", is_flag=True, help="Skip the confirmation prompt.")
 @click.pass_obj
 def deployments_delete(obj, name, delete_source, yes) -> None:
-    """Delete a deployment, and its Runtime Store when managed provisioning is enabled."""
+    """Delete a deployment, and its Runtime Store when managed provisioning is enabled.
+
+    The workspace folder the source was uploaded to is kept unless you pass --delete-source. The
+    memory store, session store and MLflow experiment the deployment used are kept too, because
+    another deployment may share them: delete lists each one with the command that deletes it. The
+    Lakebase project the stores live in is not deleted.
+    """
     service = build_deploy_service(obj)
     target = service.delete_target(name)
     parts = [f"deployment '{name}'"]

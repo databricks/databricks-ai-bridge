@@ -1908,6 +1908,8 @@ _Options_
 
 Delete a deployment, and its Runtime Store when managed provisioning is enabled.
 
+The workspace folder the source was uploaded to is kept unless you pass --delete-source. The memory store, session store and MLflow experiment the deployment used are kept too, because another deployment may share them: delete lists each one with the command that deletes it. The Lakebase project the stores live in is not deleted.
+
 ```
 agentbricks deployments delete NAME [options]
 ```

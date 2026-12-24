@@ -1,4 +1,4 @@
-"""`agentbricks deploy`: every tool works on the deployed App.
+"""`agentbricks deploy`: every tool works on the deployed App, and delete lists what it keeps.
 
 `agentbricks deploy` returns once the App is running its new source, so the test invokes it at once.
 """
@@ -44,3 +44,14 @@ def test_deploy(
         with subtests.test(tool=tool.name):
             output = agentbricks_cli.invoke(app, tool.prompt)
             tool.assert_called(output)
+
+    deleted = json.loads(
+        agentbricks_cli.run(
+            f"--output json deployments delete {app} --delete-source --yes", timeout=1500
+        ).stdout
+    )
+    kept = {r["kind"]: r["name"] for r in deleted["kept_resources"]}
+    assert kept.get("session_store") == deployed["session_store"], deleted
+    assert "memory_store" in kept, deleted
+    if deployed.get("trace_experiment_id"):
+        assert kept.get("experiment") == deployed["trace_experiment_id"], deleted

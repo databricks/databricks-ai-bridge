@@ -13,6 +13,7 @@ from datetime import timedelta
 from typing import Optional
 
 import requests
+import yaml
 from databricks.sdk.errors import (
     DatabricksError,
     DeadlineExceeded,
@@ -34,6 +35,7 @@ from databricks_agentbricks.clients.apps_user_auth_client import (
 )
 from databricks_agentbricks.errors import AgentCliError
 from databricks_agentbricks.projects.agent_project import AgentProject
+from databricks_agentbricks.projects.app_manifest import AppManifest
 from databricks_agentbricks.reporting import Reporter
 from databricks_agentbricks.services.deployment.config import _AGENT_COMPUTE_OUTPUT
 from databricks_agentbricks.services.deployment.names import DeploymentName
@@ -294,6 +296,34 @@ class AppProvisioner:
                 error_code=getattr(exc, "error_code", None),
             ) from exc
         return True
+
+    def deployed_env(self, path: str) -> dict[str, str]:
+        """The env the uploaded ``<path>/app.yaml`` sets; empty when the file is gone.
+
+        Raises ``AgentCliError`` when the file can't be read.
+        """
+        app_yaml = f"{path.rstrip('/')}/app.yaml"
+        try:
+            with self._api_client_provider.get().workspace_client.workspace.download(
+                app_yaml
+            ) as fh:
+                text = fh.read().decode("utf-8")
+        except NotFound:
+            return {}
+        except Exception as exc:  # noqa: BLE001 - a credential provider may raise anything
+            raise AgentCliError(
+                f"Could not read the deployed {app_yaml} to list the stores it uses: {exc}",
+                error_code=getattr(exc, "error_code", None),
+            ) from exc
+        try:
+            entries = AppManifest.parse_lenient(text).raw_env()
+        except yaml.YAMLError:
+            return {}
+        return {
+            str(entry["name"]): str(entry["value"])
+            for entry in entries
+            if isinstance(entry, dict) and entry.get("name") and entry.get("value") is not None
+        }
 
     def sync_source(self, ctx: ResourceContext, workspace_path: str) -> None:
         """Upload source to an already-resolved workspace destination.

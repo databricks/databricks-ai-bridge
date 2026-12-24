@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import io
 import json
 import os
 import pathlib
@@ -142,6 +143,7 @@ def deployment_fixture(tmp_path: pathlib.Path) -> SimpleNamespace:
     tracing = Mock(spec=TracingProvisioner)
     tracing.reconcile.return_value = TracingState(None, (), None, ManifestPatch({}))
     tracing.grant.return_value = GrantOutcome.skipped()
+    tracing.bound_experiment_id.return_value = None
     runtime = Mock(spec=RuntimeStoreProvisioner)
     runtime.reconcile.return_value = RuntimeStoreState(False, None, ManifestPatch({}))
     runtime.after_app_created.return_value = ManifestPatch({})
@@ -152,6 +154,7 @@ def deployment_fixture(tmp_path: pathlib.Path) -> SimpleNamespace:
     app.prepare_app_auth.return_value = _no_auth_plan()
     app.resolve_workspace_path.return_value = "/Workspace/demo"
     app.start_compute.return_value = True
+    app.deployed_env.return_value = {}
     reporter = Mock(spec=Reporter)
     reporter.status.return_value = nullcontext()
     reporter.progress.return_value = nullcontext()
@@ -1694,6 +1697,89 @@ def test_delete_source_failure_carries_the_reason():
 
     with pytest.raises(AgentCliError, match="User cannot delete"):
         _app_provisioner(w).delete_source("/Workspace/x")
+
+
+# --- kept stores and experiment --------------------------------------------------------------
+
+_BOUND_ENV = {MEMORY_STORE_ENV: "mem-1", SESSION_STORE_ENV: "sessions-1", "OTHER": "x"}
+
+
+def _existing_bound_app(deployment_fixture, *, experiment_id: str | None = "42") -> None:
+    _existing_app(deployment_fixture)
+    deployment_fixture.tracing.bound_experiment_id.return_value = experiment_id
+    deployment_fixture.app.deployed_env.return_value = dict(_BOUND_ENV)
+    deployment_fixture.runtime.manages_persistent_data.return_value = False
+
+
+def test_delete_lists_the_stores_and_experiment_it_keeps(deployment_fixture):
+    _existing_bound_app(deployment_fixture)
+
+    result = _delete(deployment_fixture)
+
+    deployment_fixture.app.deployed_env.assert_called_once_with(_DEFAULT_SOURCE)
+    deployment_fixture.tracing.bound_experiment_id.assert_called_once_with(
+        deployment_fixture.app.find.return_value
+    )
+    assert [(r.kind, r.name, r.delete_command) for r in result.kept_resources] == [
+        ("memory_store", "mem-1", "agentbricks memory stores delete mem-1"),
+        ("session_store", "sessions-1", "agentbricks sessions stores delete sessions-1"),
+        ("experiment", "42", "databricks experiments delete-experiment 42"),
+    ]
+
+
+def test_delete_without_bindings_keeps_nothing_to_list(deployment_fixture):
+    _existing_bound_app(deployment_fixture, experiment_id=None)
+    deployment_fixture.app.deployed_env.return_value = {}
+
+    assert _delete(deployment_fixture).kept_resources == ()
+
+
+def test_delete_without_a_recorded_source_lists_only_the_experiment(deployment_fixture):
+    _existing_bound_app(deployment_fixture)
+    deployment_fixture.app.find.return_value = replace(
+        deployment_fixture.app.find.return_value, active_deployment=None
+    )
+
+    result = _delete(deployment_fixture)
+
+    deployment_fixture.app.deployed_env.assert_not_called()
+    assert [r.kind for r in result.kept_resources] == ["experiment"]
+
+
+def test_delete_that_cannot_read_app_yaml_still_deletes_and_says_so(deployment_fixture):
+    _existing_bound_app(deployment_fixture)
+    deployment_fixture.app.deployed_env.side_effect = AgentCliError("Could not read app.yaml")
+
+    result = _delete(deployment_fixture)
+
+    deployment_fixture.apps.delete.assert_called_once_with("agent-bricks-demo")
+    deployment_fixture.reporter.note.assert_any_call("Could not read app.yaml")
+    assert [r.kind for r in result.kept_resources] == ["experiment"]
+
+
+def test_deployed_env_reads_the_uploaded_app_yaml():
+    w = Mock()
+    w.workspace.download.return_value = io.BytesIO(
+        b"env:\n  - name: AGENT_MEMORY_STORE\n    value: mem-1\n  - name: NO_VALUE\n  - bad\n"
+    )
+
+    assert _app_provisioner(w).deployed_env("/Workspace/x/") == {"AGENT_MEMORY_STORE": "mem-1"}
+    w.workspace.download.assert_called_once_with("/Workspace/x/app.yaml")
+
+
+def test_deployed_env_of_a_missing_app_yaml_is_empty():
+    w = Mock()
+    w.workspace.download.side_effect = ResourceDoesNotExist("Path doesn't exist.")
+
+    assert _app_provisioner(w).deployed_env("/Workspace/x") == {}
+
+
+def test_deployed_env_read_failure_carries_the_reason():
+    w = Mock()
+    w.workspace.download.side_effect = PermissionDenied("no access")
+
+    with pytest.raises(AgentCliError, match="to list the stores it uses: no access"):
+        _app_provisioner(w).deployed_env("/Workspace/x")
 
 
 # --- state file and wait -------------------------------------------------------------------

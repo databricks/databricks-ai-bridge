@@ -26,6 +26,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import pathlib
+import shlex
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -84,7 +85,11 @@ from databricks_agentbricks.services.deployment.provisioners import (
 from databricks_agentbricks.services.deployment.tool_access import ToolAccessPlan
 from databricks_agentbricks.services.deployment.tool_access_provisioner import ToolAccessProvisioner
 from databricks_agentkit.runtime.cors import CORS_ALLOWED_ORIGINS_ENV
-from databricks_agentkit.runtime.tool_manifest import MODEL_SERVICE_ENV_PREFIX
+from databricks_agentkit.runtime.tool_manifest import (
+    MEMORY_STORE_ENV,
+    MODEL_SERVICE_ENV_PREFIX,
+    SESSION_STORE_ENV,
+)
 
 
 def _error_text(exc: BaseException) -> str:
@@ -177,6 +182,39 @@ SourceFolderStatus = Literal[
 ]
 RolloutOutcome = Literal["succeeded", "failed"]
 
+# Each is named the way its delete command expects: memory store id, session store name, experiment id.
+KeptResourceKind = Literal["memory_store", "session_store", "experiment"]
+
+_KEPT_RESOURCE_LABELS: dict[str, str] = {
+    "memory_store": "memory store",
+    "session_store": "session store",
+    "experiment": "MLflow experiment",
+}
+
+
+@dataclass(frozen=True)
+class KeptResource:
+    """A memory store, session store or MLflow experiment the deployment used, which delete keeps."""
+
+    kind: KeptResourceKind
+    name: str
+
+    @property
+    def label(self) -> str:
+        """How the resource reads in a sentence, e.g. ``memory store 'abc'``."""
+        return f"{_KEPT_RESOURCE_LABELS[self.kind]} '{self.name}'"
+
+    @property
+    def delete_command(self) -> str:
+        """The command that deletes this resource, quoted for copy-paste."""
+        if self.kind == "memory_store":
+            argv = ["agentbricks", "memory", "stores", "delete", self.name]
+        elif self.kind == "session_store":
+            argv = ["agentbricks", "sessions", "stores", "delete", self.name]
+        else:
+            argv = ["databricks", "experiments", "delete-experiment", self.name]
+        return shlex.join(argv)
+
 
 @dataclass(frozen=True)
 class DeleteTarget:
@@ -187,6 +225,7 @@ class DeleteTarget:
     source_path: Optional[str]
     # The App's service principal client id, which owns its Runtime Store.
     service_principal: Optional[str]
+    kept_resources: tuple[KeptResource, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -201,6 +240,7 @@ class DeleteResult:
     still_deleting: bool
     # Why the wait stopped early or, after it ran out, the last failed check.
     wait_error: Optional[str]
+    kept_resources: tuple[KeptResource, ...] = ()
 
     @property
     def confirmed(self) -> bool:
@@ -437,7 +477,8 @@ class DeployService:
     def delete_target(self, name: DeploymentName) -> DeleteTarget:
         """Find what deleting ``name`` would delete, before the App - which records it - goes.
 
-        Raises if the deployment doesn't exist, before anything is deleted.
+        Also finds the stores and experiment the deployment used, which delete keeps, so it can say
+        how to delete each one. Raises if the deployment doesn't exist, before anything is deleted.
         """
         app = self._app_provisioner.find(name)
         if app is None:
@@ -445,11 +486,34 @@ class DeployService:
                 f"Deployment '{name}' does not exist.",
                 hint="Run `agentbricks deployments list` to see the deployments in this workspace.",
             )
+        source_path = recorded_source_code_path(app)
         return DeleteTarget(
             deployment=name,
-            source_path=recorded_source_code_path(app),
+            source_path=source_path,
             service_principal=app.service_principal_client_id,
+            kept_resources=self._kept_resources(app, source_path),
         )
+
+    def _kept_resources(self, app: Any, source_path: Optional[str]) -> tuple[KeptResource, ...]:
+        """The stores (from the deployed app.yaml) and experiment (from the App) it used.
+
+        Best-effort: a failed app.yaml read only leaves the stores out, with a note.
+        """
+        resources: list[KeptResource] = []
+        if source_path:
+            try:
+                env = self._app_provisioner.deployed_env(source_path)
+            except AgentCliError as exc:
+                self._reporter.note(exc.message)
+                env = {}
+            if env.get(MEMORY_STORE_ENV):
+                resources.append(KeptResource("memory_store", env[MEMORY_STORE_ENV]))
+            if env.get(SESSION_STORE_ENV):
+                resources.append(KeptResource("session_store", env[SESSION_STORE_ENV]))
+        experiment_id = self._tracing_provisioner.bound_experiment_id(app)
+        if experiment_id:
+            resources.append(KeptResource("experiment", experiment_id))
+        return tuple(resources)
 
     def delete(self, target: DeleteTarget, *, delete_source: bool) -> DeleteResult:
         """Delete a deployment: its Runtime Store, then the app, then its source if asked.
@@ -491,6 +555,7 @@ class DeployService:
             source_folder_error=error,
             still_deleting=wait.timed_out,
             wait_error=wait.error,
+            kept_resources=target.kept_resources,
         )
 
     def _delete_source_folder(

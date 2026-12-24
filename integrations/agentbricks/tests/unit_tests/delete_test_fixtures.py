@@ -4,11 +4,14 @@ from typing import Optional
 from unittest import mock
 
 from databricks.sdk.errors import NotFound
-from databricks.sdk.service.apps import App, AppDeployment
+from databricks.sdk.service.apps import App, AppDeployment, AppResource
 
 
 def fake_workspace_client(
-    *, source_code_path: Optional[str] = None, service_principal: Optional[str] = "sp-123"
+    *,
+    source_code_path: Optional[str] = None,
+    service_principal: Optional[str] = "sp-123",
+    resources: Optional[list[AppResource]] = None,
 ) -> mock.Mock:
     """An SDK client whose App exists until ``remove_app()``; its folder deletes succeed.
 
@@ -25,6 +28,7 @@ def fake_workspace_client(
             name=name,
             active_deployment=deployment,
             service_principal_client_id=service_principal,
+            resources=resources,
         )
 
     def remove_app() -> None:
@@ -32,5 +36,7 @@ def fake_workspace_client(
         exists = False
 
     client.apps.get.side_effect = get
+    # No deployed app.yaml unless a test provides one.
+    client.workspace.download.side_effect = NotFound("not found")
     client.remove_app = remove_app
     return client

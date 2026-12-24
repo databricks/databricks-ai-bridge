@@ -162,6 +162,17 @@ _TRACE_EXPERIMENT_RESOURCE = "agentbricks-trace-experiment"
 _TRACE_RESOURCE_PREFIX = "agentbricks-trace-"
 
 
+def bound_experiment_id(app: Any) -> Optional[str]:
+    """The experiment deploy granted an App to trace to, read from its agentbricks-owned resource."""
+    for resource in getattr(app, "resources", None) or ():
+        if getattr(resource, "name", None) != _TRACE_EXPERIMENT_RESOURCE:
+            continue
+        experiment = getattr(resource, "experiment", None)
+        experiment_id = getattr(experiment, "experiment_id", None)
+        return str(experiment_id) if experiment_id else None
+    return None
+
+
 class TracingClient:
     """Resolve a project's bound tracing experiment and grant the app access to it, for a ``profile``.
 

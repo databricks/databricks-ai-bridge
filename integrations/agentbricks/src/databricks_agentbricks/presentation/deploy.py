@@ -137,6 +137,10 @@ def present_deleted(result: DeleteResult, *, output: Optional[str]) -> None:
                 "source_path": path,
                 "source_path_status": result.source_folder_status,
                 "source_path_error": result.source_folder_error,
+                "kept_resources": [
+                    {"kind": r.kind, "name": r.name, "delete_command": r.delete_command}
+                    for r in result.kept_resources
+                ],
             }
         )
         return
@@ -154,6 +158,14 @@ def present_deleted(result: DeleteResult, *, output: Optional[str]) -> None:
         )
     else:
         render.success(f"Deleted deployment '{result.deployment}'")
+    if result.kept_resources:
+        con = render.console()
+        con.print(
+            Text("Kept resources the deployment used; to delete them:", style=render.SECONDARY)
+        )
+        for resource in result.kept_resources:
+            # Soft-wrapped so a long command copies as one line.
+            con.print(Text(f"  {resource.delete_command}", style=render.COMMAND), soft_wrap=True)
     if path is None:
         return
     if result.source_folder_status == "kept":
@@ -174,10 +186,14 @@ def present_deleted(result: DeleteResult, *, output: Optional[str]) -> None:
 
 
 def _print_source_delete_command(intro: str, path: str) -> None:
+    _print_delete_command(intro, source_delete_command(path))
+
+
+def _print_delete_command(intro: str, command: str) -> None:
     con = render.console()
     con.print(Text(intro, style=render.SECONDARY))
     # A separate, soft-wrapped line avoids copying panel borders or inserted line breaks.
-    con.print(Text(source_delete_command(path), style=render.COMMAND), soft_wrap=True)
+    con.print(Text(command, style=render.COMMAND), soft_wrap=True)
 
 
 def deploy_result_payload(result: DeployResult) -> dict[str, Any]:
