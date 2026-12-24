@@ -6,6 +6,7 @@ Deployment-specific Runtime Store coordination lives in ``services.deployment.pr
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Optional
 
@@ -75,6 +76,37 @@ class SessionStoreReconcileResult:
     created: bool
 
 
+# The create APIs answer a workspace that already has its maximum number of stores with an error
+# like "Workspace has reached the maximum of 150 managed memory stores", whether or not the store
+# being reconciled already exists, so the ALREADY_EXISTS fallback never runs at the limit.
+_STORE_LIMIT_CODES = frozenset({"RESOURCE_EXHAUSTED", "RESOURCE_LIMIT_EXCEEDED", "QUOTA_EXCEEDED"})
+_STORE_LIMIT_MESSAGE = re.compile(r"reached the maximum", re.IGNORECASE)
+
+
+def _bind_command(kind: str) -> str:
+    return f"agentbricks {'memory' if kind == 'memory' else 'sessions'} bind <store>"
+
+
+def _is_store_limit(exc: AgentCliError) -> bool:
+    return exc.error_code in _STORE_LIMIT_CODES or bool(
+        _STORE_LIMIT_MESSAGE.search(f"{exc.message} {exc.hint or ''}")
+    )
+
+
+def _store_limit_error(name: str, kind: str, cause: AgentCliError) -> AgentCliError:
+    """The workspace is at its store limit and the declared store doesn't exist yet."""
+    group = "memory" if kind == "memory" else "sessions"
+    return AgentCliError(
+        f"Can't create {kind} store '{name}': the workspace has reached its limit of {kind} stores.",
+        error_code=cause.error_code,
+        hint=(
+            f"Bind an existing {kind} store you can access with `{_bind_command(kind)}` (list them "
+            f"with `agentbricks {group} stores list`), or delete stores you no longer need with "
+            f"`agentbricks {group} stores delete <name>`. Server message: {cause.message}"
+        ),
+    )
+
+
 def _store_create_permission_error(name: str, kind: str, cause: AgentCliError) -> AgentCliError:
     """PERMISSION_DENIED on create: the workspace admin has restricted Lakebase project creation."""
     return AgentCliError(
@@ -84,7 +116,7 @@ def _store_create_permission_error(name: str, kind: str, cause: AgentCliError) -
             "Creating a managed store provisions a Lakebase project, which your workspace admin "
             "has restricted. Ask your workspace admin to grant you permission to create Lakebase "
             f"projects ({_LAKEBASE_PERMISSION_DOCS}), or bind an existing store you can access "
-            "with --no-create-stores."
+            f"with `{_bind_command(kind)}`."
         ),
     )
 
@@ -95,7 +127,7 @@ def _store_access_error(name: str, kind: str) -> AgentCliError:
         f"{kind.capitalize()} store '{name}' already exists but you don't have access to it.",
         hint=(
             "Ask the store's owner or your workspace admin to grant you access, or bind a "
-            "different store you can access with --no-create-stores."
+            f"different store you can access with `{_bind_command(kind)}`."
         ),
     )
 
@@ -148,9 +180,12 @@ class MemoryStoreClient:
         except AgentCliError as exc:
             if exc.error_code == "PERMISSION_DENIED":
                 raise _store_create_permission_error(display_name, "memory", exc) from exc
-            if exc.error_code != "ALREADY_EXISTS":
+            at_limit = _is_store_limit(exc)
+            if exc.error_code != "ALREADY_EXISTS" and not at_limit:
                 raise
-        store = self.resolve(display_name)
+            store = self.resolve(display_name)
+            if store is None and at_limit:
+                raise _store_limit_error(display_name, "memory", exc) from exc
         if store is None:
             # ALREADY_EXISTS but not in the caller's listing: the store isn't accessible to them.
             raise _store_access_error(display_name, "memory")
@@ -220,13 +255,19 @@ class SessionStoreClient:
         except AgentCliError as exc:
             if exc.error_code == "PERMISSION_DENIED":
                 raise _store_create_permission_error(name, "session", exc) from exc
-            if exc.error_code != "ALREADY_EXISTS":
+            limit_error = exc if _is_store_limit(exc) else None
+            if exc.error_code != "ALREADY_EXISTS" and limit_error is None:
                 raise
         try:
             return self._api_client_provider.get().get_session_store(name), False
         except AgentCliError as exc:
             if exc.error_code == "PERMISSION_DENIED":
                 raise _store_access_error(name, "session") from exc
+            if limit_error is not None and exc.error_code in (
+                "NOT_FOUND",
+                "RESOURCE_DOES_NOT_EXIST",
+            ):
+                raise _store_limit_error(name, "session", limit_error) from exc
             raise
 
     def reconcile(self, name: str) -> SessionStoreReconcileResult:
