@@ -553,6 +553,10 @@ _EXAMPLES: dict[CommandPath, tuple[Example, ...]] = {
             "agentbricks deployments delete agent-bricks-my-agent --delete-source",
             "delete a deployment and its uploaded source folder",
         ),
+        (
+            "agentbricks deployments delete agent-bricks-my-agent --keep-stores --keep-experiment",
+            "delete a deployment but keep its stores and experiment",
+        ),
     ),
     ("endpoint",): (
         (

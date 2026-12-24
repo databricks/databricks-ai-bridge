@@ -12,8 +12,11 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Optional
 
+from databricks.sdk.errors import NotFound, ResourceDoesNotExist
+
 from databricks_agentbricks.clients.api_client_provider import ApiClientProvider
 from databricks_agentbricks.clients.apps_client import AppsClient
+from databricks_agentbricks.errors import AgentCliError
 
 
 class TraceTableKind(str, Enum):
@@ -162,6 +165,17 @@ _TRACE_EXPERIMENT_RESOURCE = "agentbricks-trace-experiment"
 _TRACE_RESOURCE_PREFIX = "agentbricks-trace-"
 
 
+def bound_experiment_id(app: Any) -> Optional[str]:
+    """The experiment deploy granted an App to trace to, read from its agentbricks-owned resource."""
+    for resource in getattr(app, "resources", None) or ():
+        if getattr(resource, "name", None) != _TRACE_EXPERIMENT_RESOURCE:
+            continue
+        experiment = getattr(resource, "experiment", None)
+        experiment_id = getattr(experiment, "experiment_id", None)
+        return str(experiment_id) if experiment_id else None
+    return None
+
+
 class TracingClient:
     """Resolve a project's bound tracing experiment and grant the app access to it, for a ``profile``.
 
@@ -233,3 +247,16 @@ class TracingClient:
             owned_names=(_TRACE_EXPERIMENT_RESOURCE,),
             owned_prefixes=(_TRACE_RESOURCE_PREFIX,),
         )
+
+    def delete_experiment(self, experiment_id: str) -> bool:
+        """Delete an MLflow experiment and its traces; False when it was already gone."""
+        workspace_client = self._api_client_provider.get().workspace_client
+        try:
+            workspace_client.experiments.delete_experiment(experiment_id)
+        except (NotFound, ResourceDoesNotExist):
+            return False
+        except Exception as exc:  # noqa: BLE001 - the App delete is accepted; report as a warning
+            raise AgentCliError(
+                str(exc) or exc.__class__.__name__, error_code=getattr(exc, "error_code", None)
+            ) from exc
+        return True

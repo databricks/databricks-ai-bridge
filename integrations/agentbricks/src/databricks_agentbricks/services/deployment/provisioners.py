@@ -226,6 +226,10 @@ class MemoryStoreProvisioner:
             error = self._memory_store_client.grant(state.resource_name, service_principal_id)
         return GrantOutcome(attempted=True, error=error)
 
+    def delete(self, store_id: str) -> bool:
+        """Delete (soft-delete) a memory store by its bare id; False when it was already gone."""
+        return self._memory_store_client.delete(store_id)
+
 
 class SessionStoreProvisioner:
     """The session store declared in agent.toml, reconciled and granted on its own.
@@ -294,6 +298,10 @@ class SessionStoreProvisioner:
             error = self._session_store_client.grant(state.resource_name, service_principal_id)
         return GrantOutcome(attempted=True, error=error)
 
+    def delete(self, name: str) -> bool:
+        """Delete a session store by name; False when it was already gone."""
+        return self._session_store_client.delete(name)
+
 
 class TracingProvisioner:
     """The MLflow experiment a deployed agent traces to, and the app resources granting write access.
@@ -350,6 +358,10 @@ class TracingProvisioner:
             setup_error=setup_error,
             manifest=manifest,
         )
+
+    def delete_experiment(self, experiment_id: str) -> bool:
+        """Delete an MLflow experiment and its traces; False when it was already gone."""
+        return self._tracing_client.delete_experiment(experiment_id)
 
     def grant(self, ctx: ResourceContext, state: TracingState) -> GrantOutcome:
         """Reconcile the agentbricks-owned trace resources whenever tracing resolved cleanly.

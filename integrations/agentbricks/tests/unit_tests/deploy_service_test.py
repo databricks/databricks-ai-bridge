@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import io
 import json
 import os
 import pathlib
@@ -22,7 +23,13 @@ from databricks.sdk.errors import (
     ResourceDoesNotExist,
     Unauthenticated,
 )
-from databricks.sdk.service.apps import App, AppDeployment
+from databricks.sdk.service.apps import (
+    App,
+    AppDeployment,
+    AppResource,
+    AppResourceExperiment,
+    AppResourceExperimentExperimentPermission,
+)
 from delete_test_fixtures import fake_workspace_client
 
 from databricks_agentbricks.clients.api_client_provider import ApiClientProvider
@@ -152,6 +159,7 @@ def deployment_fixture(tmp_path: pathlib.Path) -> SimpleNamespace:
     app.prepare_app_auth.return_value = _no_auth_plan()
     app.resolve_workspace_path.return_value = "/Workspace/demo"
     app.start_compute.return_value = True
+    app.deployed_env.return_value = {}
     reporter = Mock(spec=Reporter)
     reporter.status.return_value = nullcontext()
     reporter.progress.return_value = nullcontext()
@@ -1694,6 +1702,181 @@ def test_delete_source_failure_carries_the_reason():
 
     with pytest.raises(AgentCliError, match="User cannot delete"):
         _app_provisioner(w).delete_source("/Workspace/x")
+
+
+# --- bound stores and experiment -------------------------------------------------------------
+
+_BOUND_ENV = {MEMORY_STORE_ENV: "mem-1", SESSION_STORE_ENV: "sessions-1", "OTHER": "x"}
+
+
+def _existing_bound_app(deployment_fixture, *, experiment_id: str | None = "42") -> None:
+    _existing_app(deployment_fixture)
+    resources = (
+        [
+            AppResource(
+                name="agentbricks-trace-experiment",
+                experiment=AppResourceExperiment(
+                    experiment_id=experiment_id,
+                    permission=AppResourceExperimentExperimentPermission.CAN_EDIT,
+                ),
+            )
+        ]
+        if experiment_id
+        else None
+    )
+    deployment_fixture.app.find.return_value = replace(
+        deployment_fixture.app.find.return_value, resources=resources
+    )
+    deployment_fixture.app.deployed_env.return_value = dict(_BOUND_ENV)
+    deployment_fixture.runtime.manages_persistent_data.return_value = False
+    deployment_fixture.memory.delete.return_value = True
+    deployment_fixture.session.delete.return_value = True
+    deployment_fixture.tracing.delete_experiment.return_value = True
+
+
+def test_delete_target_finds_the_stores_and_experiment_the_app_uses(deployment_fixture):
+    _existing_bound_app(deployment_fixture)
+
+    target = deployment_fixture.service.delete_target(DeploymentName("agent-bricks-demo"))
+
+    deployment_fixture.app.deployed_env.assert_called_once_with(_DEFAULT_SOURCE)
+    assert [(r.kind, r.name) for r in target.resources] == [
+        ("memory_store", "mem-1"),
+        ("session_store", "sessions-1"),
+        ("experiment", "42"),
+    ]
+
+
+def test_delete_target_skips_what_the_caller_keeps(deployment_fixture):
+    _existing_bound_app(deployment_fixture)
+
+    target = deployment_fixture.service.delete_target(
+        DeploymentName("agent-bricks-demo"), delete_stores=False, delete_experiment=False
+    )
+
+    assert target.resources == ()
+    deployment_fixture.app.deployed_env.assert_not_called()
+
+
+def test_delete_target_without_bindings_finds_nothing(deployment_fixture):
+    _existing_bound_app(deployment_fixture, experiment_id=None)
+    deployment_fixture.app.deployed_env.return_value = {}
+
+    target = deployment_fixture.service.delete_target(DeploymentName("agent-bricks-demo"))
+
+    assert target.resources == ()
+
+
+def test_delete_target_that_cannot_read_app_yaml_deletes_nothing(deployment_fixture):
+    _existing_bound_app(deployment_fixture)
+    deployment_fixture.app.deployed_env.side_effect = AgentCliError("Could not read")
+
+    with pytest.raises(AgentCliError, match="Could not read"):
+        _delete(deployment_fixture)
+
+    deployment_fixture.apps.delete.assert_not_called()
+    deployment_fixture.memory.delete.assert_not_called()
+
+
+def test_delete_removes_bound_resources_after_the_app_and_before_the_source(deployment_fixture):
+    _existing_bound_app(deployment_fixture)
+    events: list[str] = []
+    deployment_fixture.apps.delete.side_effect = lambda value: events.append("app")
+    deployment_fixture.app.wait_until_deleted.side_effect = lambda value: (
+        events.append("gone") or AppDeleteWaitResult()
+    )
+    deployment_fixture.memory.delete.side_effect = lambda v: events.append(f"memory:{v}") or True
+    deployment_fixture.session.delete.side_effect = lambda v: events.append(f"session:{v}") or False
+    deployment_fixture.tracing.delete_experiment.side_effect = lambda v: (
+        events.append(f"experiment:{v}") or True
+    )
+    deployment_fixture.app.delete_source.side_effect = lambda p: events.append("source") or True
+
+    result = _delete(deployment_fixture)
+
+    assert events == [
+        "app",
+        "gone",
+        "memory:mem-1",
+        "session:sessions-1",
+        "experiment:42",
+        "source",
+    ]
+    assert [(r.resource.kind, r.status) for r in result.resources] == [
+        ("memory_store", "deleted"),
+        ("session_store", "already_gone"),
+        ("experiment", "deleted"),
+    ]
+    assert result.failed_resources == ()
+
+
+def test_delete_reports_a_bound_resource_it_could_not_delete(deployment_fixture):
+    _existing_bound_app(deployment_fixture)
+    deployment_fixture.tracing.delete_experiment.side_effect = AgentCliError("permission denied")
+
+    result = _delete(deployment_fixture)
+
+    (failed,) = result.failed_resources
+    assert failed.resource.kind == "experiment"
+    assert failed.error == "Could not delete MLflow experiment '42': permission denied"
+    assert failed.resource.delete_command == "databricks experiments delete-experiment 42"
+    # The other resources and the folder still go.
+    deployment_fixture.memory.delete.assert_called_once_with("mem-1")
+    deployment_fixture.app.delete_source.assert_called_once_with(_DEFAULT_SOURCE)
+
+
+def test_delete_keeps_bound_resources_when_the_app_is_not_confirmed_gone(deployment_fixture):
+    _existing_bound_app(deployment_fixture)
+    deployment_fixture.app.wait_until_deleted.return_value = AppDeleteWaitResult(timed_out=True)
+
+    result = _delete(deployment_fixture)
+
+    assert {r.status for r in result.resources} == {"kept_app_not_confirmed"}
+    deployment_fixture.memory.delete.assert_not_called()
+    deployment_fixture.session.delete.assert_not_called()
+    deployment_fixture.tracing.delete_experiment.assert_not_called()
+
+
+def test_delete_interrupted_during_the_wait_says_how_to_delete_bound_resources(
+    deployment_fixture,
+):
+    _existing_bound_app(deployment_fixture)
+    deployment_fixture.app.wait_until_deleted.side_effect = KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        _delete(deployment_fixture)
+
+    notes = " ".join(c.args[0] for c in deployment_fixture.reporter.note.call_args_list)
+    assert "agentbricks memory stores delete mem-1" in notes
+    assert "agentbricks sessions stores delete sessions-1" in notes
+    assert "databricks experiments delete-experiment 42" in notes
+    deployment_fixture.memory.delete.assert_not_called()
+
+
+def test_deployed_env_reads_the_uploaded_app_yaml():
+    w = Mock()
+    w.workspace.download.return_value = io.BytesIO(
+        b"env:\n  - name: AGENT_MEMORY_STORE\n    value: mem-1\n  - name: NO_VALUE\n  - bad\n"
+    )
+
+    assert _app_provisioner(w).deployed_env("/Workspace/x/") == {"AGENT_MEMORY_STORE": "mem-1"}
+    w.workspace.download.assert_called_once_with("/Workspace/x/app.yaml")
+
+
+def test_deployed_env_of_a_missing_app_yaml_is_empty():
+    w = Mock()
+    w.workspace.download.side_effect = ResourceDoesNotExist("Path doesn't exist.")
+
+    assert _app_provisioner(w).deployed_env("/Workspace/x") == {}
+
+
+def test_deployed_env_read_failure_says_nothing_was_deleted():
+    w = Mock()
+    w.workspace.download.side_effect = PermissionDenied("no access")
+
+    with pytest.raises(AgentCliError, match="no access") as excinfo:
+        _app_provisioner(w).deployed_env("/Workspace/x")
+    assert "--keep-stores" in str(excinfo.value.hint)
 
 
 # --- state file and wait -------------------------------------------------------------------

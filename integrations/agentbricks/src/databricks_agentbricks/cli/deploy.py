@@ -527,28 +527,41 @@ def deployments_stop(obj, name, yes) -> None:
     help="Also delete the workspace folder the deployment's source was uploaded to, once the "
     "deployment is gone.",
 )
+@click.option(
+    "--keep-stores",
+    is_flag=True,
+    help="Keep the memory and session stores the deployment uses instead of deleting them.",
+)
+@click.option(
+    "--keep-experiment",
+    is_flag=True,
+    help="Keep the MLflow experiment the deployment traces to instead of deleting it.",
+)
 @click.option("--yes", "-y", is_flag=True, help="Skip the confirmation prompt.")
 @click.pass_obj
-def deployments_delete(obj, name, delete_source, yes) -> None:
-    """Delete a deployment, and its Runtime Store when managed provisioning is enabled.
+def deployments_delete(obj, name, delete_source, keep_stores, keep_experiment, yes) -> None:
+    """Delete a deployment, its Runtime Store, stores and MLflow experiment.
 
-    The workspace folder the source was uploaded to is kept unless you pass --delete-source.
-
-    Resources the deployment uses but doesn't own are kept, because a redeploy or another agent may
-    still need them: the memory and session stores and the MLflow experiment bound in agent.toml,
-    and the Lakebase project they live in. Delete those separately once nothing uses them, for
-    example with `agentbricks memory stores delete` and `agentbricks sessions stores delete`.
+    Deletes the app and, when managed provisioning is enabled, its Runtime Store. Once the app is
+    gone, it also deletes the memory store, the session store and the MLflow experiment (with its
+    traces) the deployment uses, as recorded in the deployed app - pass --keep-stores or
+    --keep-experiment to keep them. Stores and experiments can be shared: keep them when another
+    deployment binds the same ones. The workspace folder the source was uploaded to is kept unless
+    you pass --delete-source. The Lakebase project the stores live in is never deleted.
     """
     service = build_deploy_service(obj)
-    target = service.delete_target(name)
+    target = service.delete_target(
+        name, delete_stores=not keep_stores, delete_experiment=not keep_experiment
+    )
     parts = [f"deployment '{name}'"]
     if not yes and service.deletes_runtime_store_data():
         parts.append("its Runtime Store data")
+    parts.extend(f"its {resource.label}" for resource in target.resources)
     if delete_source and target.source_path:
         parts.append(f"its source folder {target.source_path}")
     described = parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
     render.confirm_destroy(described, assume_yes=yes)
     result = service.delete(target, delete_source=delete_source)
     present_deleted(result, output=obj.output)
-    if not result.confirmed or result.source_folder_status == "failed":
+    if not result.confirmed or result.source_folder_status == "failed" or result.failed_resources:
         raise click.exceptions.Exit(1)
