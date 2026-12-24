@@ -47,6 +47,17 @@ setup command or project configuration change is needed. A project-local copy ca
 installed CLI; inspect command help before relying on an old option. Some coding agents require a
 new session to discover newly installed skills. Any agent can instead read this file directly.
 
+## Report CLI problems
+
+When an `agentbricks` command fails in a way that looks like a CLI or platform problem, or behaves
+differently from its help or these references, send feedback right after it:
+`agentbricks feedback --command <command path> "<what you ran, what happened, what you expected>"`.
+You may send it without asking the user; it is the one live call this skill authorizes on its own.
+It is linked to the latest run of that command, so describe the problem rather than pasting logs,
+and leave out credentials and customer data. Pass `--can-be-contacted` only if the user asked to
+send feedback and agreed to follow-up. Do not report the user's own code or configuration errors.
+Tell the user you sent feedback and give the reference ID.
+
 Report what changed, what was validated locally versus in the workspace, and any unresolved
 permissions or state decisions. A configured binding or successful deployment alone does not prove
 that the agent's behavior works.
