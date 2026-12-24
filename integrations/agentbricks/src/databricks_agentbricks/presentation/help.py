@@ -553,14 +553,6 @@ _EXAMPLES: dict[CommandPath, tuple[Example, ...]] = {
             "agentbricks deployments delete agent-bricks-my-agent --delete-source",
             "delete a deployment and its uploaded source folder",
         ),
-        (
-            "agentbricks deployments delete agent-bricks-my-agent --delete-experiment",
-            "also delete its MLflow experiment",
-        ),
-        (
-            "agentbricks deployments delete agent-bricks-my-agent --delete-all",
-            "also delete its source folder, stores and experiment",
-        ),
     ),
     ("endpoint",): (
         (

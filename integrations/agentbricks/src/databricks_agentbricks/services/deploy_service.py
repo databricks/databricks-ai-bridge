@@ -182,12 +182,10 @@ SourceFolderStatus = Literal[
 ]
 RolloutOutcome = Literal["succeeded", "failed"]
 
-# Each is named the way its delete API expects: memory store id, session store name, experiment id.
-BoundResourceKind = Literal["memory_store", "session_store", "experiment"]
-# "kept_app_not_confirmed": the App may still be running and using the resource.
-BoundResourceStatus = Literal["deleted", "already_gone", "kept_app_not_confirmed", "failed"]
+# Each is named the way its delete command expects: memory store id, session store name, experiment id.
+KeptResourceKind = Literal["memory_store", "session_store", "experiment"]
 
-_BOUND_RESOURCE_LABELS: dict[str, str] = {
+_KEPT_RESOURCE_LABELS: dict[str, str] = {
     "memory_store": "memory store",
     "session_store": "session store",
     "experiment": "MLflow experiment",
@@ -195,20 +193,20 @@ _BOUND_RESOURCE_LABELS: dict[str, str] = {
 
 
 @dataclass(frozen=True)
-class BoundResource:
-    """A memory store, session store or MLflow experiment a deployment was found to use."""
+class KeptResource:
+    """A memory store, session store or MLflow experiment the deployment used, which delete keeps."""
 
-    kind: BoundResourceKind
+    kind: KeptResourceKind
     name: str
 
     @property
     def label(self) -> str:
         """How the resource reads in a sentence, e.g. ``memory store 'abc'``."""
-        return f"{_BOUND_RESOURCE_LABELS[self.kind]} '{self.name}'"
+        return f"{_KEPT_RESOURCE_LABELS[self.kind]} '{self.name}'"
 
     @property
     def delete_command(self) -> str:
-        """The command that deletes this resource by hand, quoted for copy-paste."""
+        """The command that deletes this resource, quoted for copy-paste."""
         if self.kind == "memory_store":
             argv = ["agentbricks", "memory", "stores", "delete", self.name]
         elif self.kind == "session_store":
@@ -216,15 +214,6 @@ class BoundResource:
         else:
             argv = ["databricks", "experiments", "delete-experiment", self.name]
         return shlex.join(argv)
-
-
-@dataclass(frozen=True)
-class BoundResourceDeletion:
-    """What a delete did to one bound resource."""
-
-    resource: BoundResource
-    status: BoundResourceStatus
-    error: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -236,8 +225,7 @@ class DeleteTarget:
     source_path: Optional[str]
     # The App's service principal client id, which owns its Runtime Store.
     service_principal: Optional[str]
-    # The stores and experiment to delete once the App is gone.
-    resources: tuple[BoundResource, ...] = ()
+    kept_resources: tuple[KeptResource, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -252,17 +240,12 @@ class DeleteResult:
     still_deleting: bool
     # Why the wait stopped early or, after it ran out, the last failed check.
     wait_error: Optional[str]
-    resources: tuple[BoundResourceDeletion, ...] = ()
+    kept_resources: tuple[KeptResource, ...] = ()
 
     @property
     def confirmed(self) -> bool:
         """Whether the App was seen gone."""
         return not self.still_deleting and self.wait_error is None
-
-    @property
-    def failed_resources(self) -> tuple[BoundResourceDeletion, ...]:
-        """The bound resources that could not be deleted."""
-        return tuple(r for r in self.resources if r.status == "failed")
 
 
 @dataclass(frozen=True)
@@ -491,24 +474,11 @@ class DeployService:
         """Whether deleting a deployment also removes managed Runtime Store data."""
         return self._runtime_store_provisioner.manages_persistent_data()
 
-    def delete_target(
-        self,
-        name: DeploymentName,
-        *,
-        delete_memory_store: bool = False,
-        delete_session_store: bool = False,
-        delete_experiment: bool = False,
-    ) -> DeleteTarget:
+    def delete_target(self, name: DeploymentName) -> DeleteTarget:
         """Find what deleting ``name`` would delete, before the App - which records it - goes.
 
-        Only the stores and experiment the caller asks to delete are looked up. The memory and
-        session stores come from the env in the deployed app.yaml, which deploy writes from
-        agent.toml; the experiment from the App's agentbricks-owned trace resource. So delete
-        removes what this deployment actually used, from any directory. The shared Lakebase project
-        the stores live in is never deleted.
-
-        Raises if the deployment doesn't exist, or its deployed app.yaml can't be read, before
-        anything is deleted.
+        Also finds the stores and experiment the deployment used, which delete keeps, so it can say
+        how to delete each one. Raises if the deployment doesn't exist, before anything is deleted.
         """
         app = self._app_provisioner.find(name)
         if app is None:
@@ -517,27 +487,36 @@ class DeployService:
                 hint="Run `agentbricks deployments list` to see the deployments in this workspace.",
             )
         source_path = recorded_source_code_path(app)
-        resources: list[BoundResource] = []
-        if (delete_memory_store or delete_session_store) and source_path:
-            env = self._app_provisioner.deployed_env(source_path)
-            if delete_memory_store and env.get(MEMORY_STORE_ENV):
-                resources.append(BoundResource("memory_store", env[MEMORY_STORE_ENV]))
-            if delete_session_store and env.get(SESSION_STORE_ENV):
-                resources.append(BoundResource("session_store", env[SESSION_STORE_ENV]))
-        experiment_id = (
-            self._tracing_provisioner.bound_experiment_id(app) if delete_experiment else None
-        )
-        if experiment_id:
-            resources.append(BoundResource("experiment", experiment_id))
         return DeleteTarget(
             deployment=name,
             source_path=source_path,
             service_principal=app.service_principal_client_id,
-            resources=tuple(resources),
+            kept_resources=self._kept_resources(app, source_path),
         )
 
+    def _kept_resources(self, app: Any, source_path: Optional[str]) -> tuple[KeptResource, ...]:
+        """The stores (from the deployed app.yaml) and experiment (from the App) it used.
+
+        Best-effort: a failed app.yaml read only leaves the stores out, with a note.
+        """
+        resources: list[KeptResource] = []
+        if source_path:
+            try:
+                env = self._app_provisioner.deployed_env(source_path)
+            except AgentCliError as exc:
+                self._reporter.note(exc.message)
+                env = {}
+            if env.get(MEMORY_STORE_ENV):
+                resources.append(KeptResource("memory_store", env[MEMORY_STORE_ENV]))
+            if env.get(SESSION_STORE_ENV):
+                resources.append(KeptResource("session_store", env[SESSION_STORE_ENV]))
+        experiment_id = self._tracing_provisioner.bound_experiment_id(app)
+        if experiment_id:
+            resources.append(KeptResource("experiment", experiment_id))
+        return tuple(resources)
+
     def delete(self, target: DeleteTarget, *, delete_source: bool) -> DeleteResult:
-        """Delete a deployment: its Runtime Store, the app, then what the target asked to delete.
+        """Delete a deployment: its Runtime Store, then the app, then its source if asked.
 
         Returns once the app is gone, or reports it unconfirmed if the wait runs out or fails;
         `apps delete` returns while it is still deleting.
@@ -545,10 +524,10 @@ class DeployService:
         The Runtime Store goes first because dropping it needs the app's service principal, which
         stops resolving once the app is gone. If that identity can't be read we refuse outright
         rather than delete the app and orphan its data. Once the app delete is accepted nothing
-        raises: the wait and the resource and folder deletes report their failures in the result.
-        The stores and experiment in the target, and the source folder when asked for, go only once
-        the app is confirmed gone, so an app whose delete stalls keeps what it would need to recover. The
-        caller owns any confirmation policy.
+        raises: the wait and the folder delete report their failures in the result. The source
+        folder goes only when asked for and only once the app is confirmed gone, so an app whose
+        delete stalls keeps the source it would need to recover. The caller owns any confirmation
+        policy.
         """
         name = target.deployment
         if self.deletes_runtime_store_data():
@@ -559,11 +538,6 @@ class DeployService:
             with self._reporter.status("Waiting for the deployment to be deleted…"):
                 wait = self._app_provisioner.wait_until_deleted(name)
         except KeyboardInterrupt:
-            for resource in target.resources:
-                self._reporter.note(
-                    f"Kept the {resource.label}: the wait was interrupted. Once the deployment "
-                    f"is gone, run `{resource.delete_command}`."
-                )
             if delete_source and target.source_path:
                 self._reporter.note(
                     f"Kept the source folder {target.source_path}: the wait was interrupted. Once "
@@ -571,10 +545,6 @@ class DeployService:
                 )
             raise
         confirmed = not wait.timed_out and wait.error is None
-        resources = tuple(
-            self._delete_bound_resource(resource, app_gone=confirmed)
-            for resource in target.resources
-        )
         status, error = self._delete_source_folder(
             target.source_path, requested=delete_source, app_gone=confirmed
         )
@@ -585,29 +555,8 @@ class DeployService:
             source_folder_error=error,
             still_deleting=wait.timed_out,
             wait_error=wait.error,
-            resources=resources,
+            kept_resources=target.kept_resources,
         )
-
-    def _delete_bound_resource(
-        self, resource: BoundResource, *, app_gone: bool
-    ) -> BoundResourceDeletion:
-        if not app_gone:
-            return BoundResourceDeletion(resource, "kept_app_not_confirmed")
-        delete: Callable[[str], bool]
-        if resource.kind == "memory_store":
-            delete = self._memory_store_provisioner.delete
-        elif resource.kind == "session_store":
-            delete = self._session_store_provisioner.delete
-        else:
-            delete = self._tracing_provisioner.delete_experiment
-        try:
-            with self._reporter.status(f"Deleting {resource.label}…"):
-                deleted = delete(resource.name)
-        except AgentCliError as exc:
-            return BoundResourceDeletion(
-                resource, "failed", f"Could not delete {resource.label}: {exc.message}"
-            )
-        return BoundResourceDeletion(resource, "deleted" if deleted else "already_gone")
 
     def _delete_source_folder(
         self, path: Optional[str], *, requested: bool, app_gone: bool

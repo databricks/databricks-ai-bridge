@@ -300,8 +300,7 @@ class AppProvisioner:
     def deployed_env(self, path: str) -> dict[str, str]:
         """The env the uploaded ``<path>/app.yaml`` sets; empty when the file is gone.
 
-        Raises ``AgentCliError`` when the file can't be read, so a delete stops before anything is
-        deleted instead of leaving the resources that file names behind unreported.
+        Raises ``AgentCliError`` when the file can't be read.
         """
         app_yaml = f"{path.rstrip('/')}/app.yaml"
         try:
@@ -313,10 +312,8 @@ class AppProvisioner:
             return {}
         except Exception as exc:  # noqa: BLE001 - a credential provider may raise anything
             raise AgentCliError(
-                f"Could not read the deployed {app_yaml} to find the stores it uses: {exc}",
+                f"Could not read the deployed {app_yaml} to list the stores it uses: {exc}",
                 error_code=getattr(exc, "error_code", None),
-                hint="Nothing was deleted. Retry, or keep the stores by deleting without "
-                "--delete-memory-store, --delete-session-store or --delete-all.",
             ) from exc
         try:
             entries = AppManifest.parse_lenient(text).raw_env()

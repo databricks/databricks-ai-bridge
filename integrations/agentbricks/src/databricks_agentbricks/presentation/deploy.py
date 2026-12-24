@@ -20,12 +20,7 @@ from databricks_agentbricks.presentation.endpoint import agent_invoke_step
 from databricks_agentbricks.presentation.render import field
 from databricks_agentbricks.presentation.tracing import TRACING_BIND_COMMAND, experiment_url
 from databricks_agentbricks.reporting import format_elapsed
-from databricks_agentbricks.services.deploy_service import (
-    BoundResourceDeletion,
-    DeleteResult,
-    DeployResult,
-    WaitResult,
-)
+from databricks_agentbricks.services.deploy_service import DeleteResult, DeployResult, WaitResult
 from databricks_agentbricks.services.deployment.app_provisioner import (
     APP_DELETE_TIMEOUT_S,
     source_delete_command,
@@ -142,14 +137,9 @@ def present_deleted(result: DeleteResult, *, output: Optional[str]) -> None:
                 "source_path": path,
                 "source_path_status": result.source_folder_status,
                 "source_path_error": result.source_folder_error,
-                "resources": [
-                    {
-                        "kind": r.resource.kind,
-                        "name": r.resource.name,
-                        "status": r.status,
-                        "error": r.error,
-                    }
-                    for r in result.resources
+                "kept_resources": [
+                    {"kind": r.kind, "name": r.name, "delete_command": r.delete_command}
+                    for r in result.kept_resources
                 ],
             }
         )
@@ -168,8 +158,8 @@ def present_deleted(result: DeleteResult, *, output: Optional[str]) -> None:
         )
     else:
         render.success(f"Deleted deployment '{result.deployment}'")
-    for deletion in result.resources:
-        _present_resource_deletion(deletion)
+    for resource in result.kept_resources:
+        _print_delete_command(f"Kept its {resource.label}; to delete it", resource.delete_command)
     if path is None:
         return
     if result.source_folder_status == "kept":
@@ -189,22 +179,8 @@ def present_deleted(result: DeleteResult, *, output: Optional[str]) -> None:
         )
 
 
-def _present_resource_deletion(deletion: BoundResourceDeletion) -> None:
-    resource = deletion.resource
-    if deletion.status == "deleted":
-        render.success(f"Deleted {resource.label}")
-    elif deletion.status == "already_gone":
-        render.console().print(
-            Text(f"The {resource.label} was already gone", style=render.SECONDARY)
-        )
-    elif deletion.status == "failed":
-        render.warning(str(deletion.error))
-        _print_delete_command("To delete it yourself", resource.delete_command)
-    else:
-        _print_delete_command(
-            f"Kept the {resource.label}: the deployment wasn't confirmed gone. Once it is, delete it",
-            resource.delete_command,
-        )
+def _print_source_delete_command(intro: str, path: str) -> None:
+    _print_delete_command(intro, source_delete_command(path))
 
 
 def _print_delete_command(intro: str, command: str) -> None:
@@ -212,10 +188,6 @@ def _print_delete_command(intro: str, command: str) -> None:
     con.print(Text(intro, style=render.SECONDARY))
     # A separate, soft-wrapped line avoids copying panel borders or inserted line breaks.
     con.print(Text(command, style=render.COMMAND), soft_wrap=True)
-
-
-def _print_source_delete_command(intro: str, path: str) -> None:
-    _print_delete_command(intro, source_delete_command(path))
 
 
 def deploy_result_payload(result: DeployResult) -> dict[str, Any]:
