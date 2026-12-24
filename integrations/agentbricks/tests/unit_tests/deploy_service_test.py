@@ -1717,7 +1717,10 @@ def _existing_bound_app(deployment_fixture, *, experiment_id: str | None = "42")
 def _delete_bound(deployment_fixture):
     service = deployment_fixture.service
     target = service.delete_target(
-        DeploymentName("agent-bricks-demo"), delete_stores=True, delete_experiment=True
+        DeploymentName("agent-bricks-demo"),
+        delete_memory_store=True,
+        delete_session_store=True,
+        delete_experiment=True,
     )
     return service.delete(target, delete_source=True)
 
@@ -1726,7 +1729,10 @@ def test_delete_target_finds_the_stores_and_experiment_the_app_uses(deployment_f
     _existing_bound_app(deployment_fixture)
 
     target = deployment_fixture.service.delete_target(
-        DeploymentName("agent-bricks-demo"), delete_stores=True, delete_experiment=True
+        DeploymentName("agent-bricks-demo"),
+        delete_memory_store=True,
+        delete_session_store=True,
+        delete_experiment=True,
     )
 
     deployment_fixture.app.deployed_env.assert_called_once_with(_DEFAULT_SOURCE)
@@ -1738,6 +1744,17 @@ def test_delete_target_finds_the_stores_and_experiment_the_app_uses(deployment_f
         ("session_store", "sessions-1"),
         ("experiment", "42"),
     ]
+
+
+def test_delete_target_finds_only_the_store_asked_for(deployment_fixture):
+    _existing_bound_app(deployment_fixture)
+
+    target = deployment_fixture.service.delete_target(
+        DeploymentName("agent-bricks-demo"), delete_session_store=True
+    )
+
+    assert [(r.kind, r.name) for r in target.resources] == [("session_store", "sessions-1")]
+    deployment_fixture.tracing.bound_experiment_id.assert_not_called()
 
 
 def test_delete_target_by_default_looks_up_nothing(deployment_fixture):
@@ -1755,7 +1772,10 @@ def test_delete_target_without_bindings_finds_nothing(deployment_fixture):
     deployment_fixture.app.deployed_env.return_value = {}
 
     target = deployment_fixture.service.delete_target(
-        DeploymentName("agent-bricks-demo"), delete_stores=True, delete_experiment=True
+        DeploymentName("agent-bricks-demo"),
+        delete_memory_store=True,
+        delete_session_store=True,
+        delete_experiment=True,
     )
 
     assert target.resources == ()
@@ -1870,7 +1890,7 @@ def test_deployed_env_read_failure_says_nothing_was_deleted():
 
     with pytest.raises(AgentCliError, match="no access") as excinfo:
         _app_provisioner(w).deployed_env("/Workspace/x")
-    assert "--delete-stores" in str(excinfo.value.hint)
+    assert "--delete-memory-store" in str(excinfo.value.hint)
 
 
 # --- state file and wait -------------------------------------------------------------------

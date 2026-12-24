@@ -495,7 +495,8 @@ class DeployService:
         self,
         name: DeploymentName,
         *,
-        delete_stores: bool = False,
+        delete_memory_store: bool = False,
+        delete_session_store: bool = False,
         delete_experiment: bool = False,
     ) -> DeleteTarget:
         """Find what deleting ``name`` would delete, before the App - which records it - goes.
@@ -517,11 +518,11 @@ class DeployService:
             )
         source_path = recorded_source_code_path(app)
         resources: list[BoundResource] = []
-        if delete_stores and source_path:
+        if (delete_memory_store or delete_session_store) and source_path:
             env = self._app_provisioner.deployed_env(source_path)
-            if env.get(MEMORY_STORE_ENV):
+            if delete_memory_store and env.get(MEMORY_STORE_ENV):
                 resources.append(BoundResource("memory_store", env[MEMORY_STORE_ENV]))
-            if env.get(SESSION_STORE_ENV):
+            if delete_session_store and env.get(SESSION_STORE_ENV):
                 resources.append(BoundResource("session_store", env[SESSION_STORE_ENV]))
         experiment_id = (
             self._tracing_provisioner.bound_experiment_id(app) if delete_experiment else None

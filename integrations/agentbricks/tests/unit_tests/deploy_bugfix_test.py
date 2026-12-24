@@ -237,19 +237,35 @@ def test_delete_experiment_alone_keeps_the_stores(monkeypatch):
     api.delete_session_store.assert_not_called()
 
 
-def test_delete_stores_alone_keeps_the_experiment(monkeypatch):
+def test_delete_memory_store_alone_keeps_the_session_store_and_experiment(monkeypatch):
     called = []
     w, api, ctx = _bound_workspace()
     monkeypatch.setattr(deploy_mod, "_USE_MANAGED_RUNTIME_STORE", False)
     monkeypatch.setattr(deploy_mod, "_databricks", _apps_cli(called, w))
 
     result = CliRunner().invoke(
-        deploy_mod.deployments_delete, ["myapp", "--yes", "--delete-stores"], obj=ctx
+        deploy_mod.deployments_delete, ["myapp", "--yes", "--delete-memory-store"], obj=ctx
     )
 
     assert result.exit_code == 0, result.output
     api.delete_memory_store.assert_called_once_with("mem-123")
+    api.delete_session_store.assert_not_called()
+    w.experiments.delete_experiment.assert_not_called()
+
+
+def test_delete_session_store_alone_keeps_the_memory_store(monkeypatch):
+    called = []
+    w, api, ctx = _bound_workspace()
+    monkeypatch.setattr(deploy_mod, "_USE_MANAGED_RUNTIME_STORE", False)
+    monkeypatch.setattr(deploy_mod, "_databricks", _apps_cli(called, w))
+
+    result = CliRunner().invoke(
+        deploy_mod.deployments_delete, ["myapp", "--yes", "--delete-session-store"], obj=ctx
+    )
+
+    assert result.exit_code == 0, result.output
     api.delete_session_store.assert_called_once_with("my-sessions")
+    api.delete_memory_store.assert_not_called()
     w.experiments.delete_experiment.assert_not_called()
 
 
@@ -285,7 +301,13 @@ def test_delete_json_reports_each_resource(monkeypatch):
 
     result = CliRunner().invoke(
         deploy_mod.deployments_delete,
-        ["myapp", "--yes", "--delete-stores", "--delete-experiment"],
+        [
+            "myapp",
+            "--yes",
+            "--delete-memory-store",
+            "--delete-session-store",
+            "--delete-experiment",
+        ],
         obj=ctx,
     )
 
@@ -302,9 +324,14 @@ def test_delete_help_says_what_is_deleted_and_kept():
     result = CliRunner().invoke(deploy_mod.deployments_delete, ["--help"])
     assert result.exit_code == 0, result.output
     text = " ".join(result.output.split())
-    for flag in ("--delete-stores", "--delete-experiment", "--delete-all"):
+    for flag in (
+        "--delete-memory-store",
+        "--delete-session-store",
+        "--delete-experiment",
+        "--delete-all",
+    ):
         assert flag in text
-    assert "By default the deployment's source folder, memory and session stores and" in text
+    assert "By default the deployment's source folder, memory store, session store and" in text
     assert "The Lakebase project the stores live in is never deleted." in text
 
 
