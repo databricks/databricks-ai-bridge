@@ -38,6 +38,7 @@ if TYPE_CHECKING:
 
 _RECALL_RESULTS = 5
 _LIST_LIMIT = 100
+_LIST_FACTS = 20  # facts shown per memory, so one large memory can't fill the model's context
 _LIST_PAGE_SIZE = 100
 _MAX_TOPIC_LENGTH = 64
 _NON_SLUG = re.compile(r"[^a-z0-9_-]+")
@@ -69,10 +70,6 @@ def _forget_path(topic: str) -> Optional[str]:
     return topic
 
 
-def _fact_count(content: str) -> int:
-    return sum(1 for line in content.splitlines() if line.strip())
-
-
 def _session(session_id: Optional[str]) -> Optional[str]:
     # Models often send "" for an optional argument they mean to omit.
     return (session_id or "").strip() or None
@@ -97,9 +94,12 @@ def _format_listing(memories: "list[Memory]") -> str:
         return "No memories yet."
     lines: list[str] = []
     for memory in memories[:_LIST_LIMIT]:
-        count = _fact_count(memory.content or "")
-        line = f"{_label(memory)} ({count} fact{'' if count == 1 else 's'})"
+        facts = [line.strip() for line in (memory.content or "").splitlines() if line.strip()]
+        line = f"{_label(memory)} ({len(facts)} fact{'' if len(facts) == 1 else 's'})"
         lines.append(f"{line}: {memory.description}" if memory.description else line)
+        lines.extend(f"  {fact}" for fact in facts[:_LIST_FACTS])
+        if len(facts) > _LIST_FACTS:
+            lines.append(f"  …and {len(facts) - _LIST_FACTS} more.")
     if len(memories) > _LIST_LIMIT:
         lines.append(f"…and {len(memories) - _LIST_LIMIT} more.")
     return "\n".join(lines)
@@ -232,9 +232,10 @@ def memory_tools(actor: str, store: str | None = None) -> list[BaseTool]:
     @tool
     def list_memories(session_id: Optional[str] = None) -> str:
         """List what is stored in long-term memory: each memory's path, its session if it was saved
-        under one, and how many facts it holds.
+        under one, and the facts it holds.
 
-        Check it to reuse an existing topic instead of inventing a near-duplicate, and to find a
+        Use it to answer what you know about the user (``recall`` only finds facts that match its
+        query), to reuse an existing topic instead of inventing a near-duplicate, and to find a
         fact's path before forgetting it.
 
         Args:
