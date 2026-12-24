@@ -61,8 +61,9 @@ google-adk = [
     # ADK reaches Databricks-hosted models through its LiteLlm wrapper; this is the range ADK's own
     # [extensions] extra allows, and its floor stays above the compromised 1.82.7/1.82.8 releases.
     "litellm>=1.84,<1.106.3; python_version >= '3.11'",
-    # MCP is optional in ADK 2.x; the McpToolset and the sandbox tool need it.
-    "mcp>=1.24,<3; python_version >= '3.11'",
+    # MCP is optional in ADK 2.x; the McpToolset and the sandbox tool need it. Capped below 2 to
+    # match databricks-openai's pin (databricks_mcp breaks on mcp 2).
+    "mcp>=1.24,<2; python_version >= '3.11'",
     "mlflow>=3.10.1",
     "opentelemetry-exporter-otlp-proto-grpc>=1.25.0",
     "databricks-agents>=1.9.3",
