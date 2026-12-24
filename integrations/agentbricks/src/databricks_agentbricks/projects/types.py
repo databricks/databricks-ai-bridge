@@ -18,6 +18,14 @@ class AgentFramework(str, Enum):
         return self.value
 
 
+# Framework -> display label for user-facing text (prompts, help, errors).
+FRAMEWORK_LABELS = {
+    AgentFramework.LANGGRAPH: "LangGraph",
+    AgentFramework.OPENAI: "OpenAI Agents SDK",
+    AgentFramework.GOOGLE_ADK: "Google ADK",
+}
+
+
 class AgentServer(str, Enum):
     """HTTP server ownership selected when an Agent Bricks project is created."""
 

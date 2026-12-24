@@ -34,6 +34,7 @@ from databricks_agentbricks.projects.agent_project import (
 )
 from databricks_agentbricks.projects.config import write_project_metadata
 from databricks_agentbricks.projects.types import (
+    FRAMEWORK_LABELS,
     AgentFramework,
     AgentServer,
     or_join,
@@ -76,18 +77,11 @@ _TEMPLATES = {
     ),
 }
 
-# Framework -> display label for user-facing text (prompts, help).
-_FRAMEWORK_LABELS = {
-    AgentFramework.LANGGRAPH: "LangGraph",
-    AgentFramework.OPENAI: "OpenAI Agents SDK",
-    AgentFramework.GOOGLE_ADK: "Google ADK",
-}
 
-
-# Derived from _FRAMEWORK_LABELS / AgentFramework so user-facing text never drifts from the
+# Derived from FRAMEWORK_LABELS / AgentFramework so user-facing text never drifts from the
 # supported-framework list. NOTE: these must stay above the click decorators below — Click
 # evaluates `help=` strings at import time, not at call time.
-_FRAMEWORK_LABEL_PHRASE = or_join(list(_FRAMEWORK_LABELS.values()))
+_FRAMEWORK_LABEL_PHRASE = or_join(list(FRAMEWORK_LABELS.values()))
 _FRAMEWORK_VALUE_PHRASE = ", ".join(framework.value for framework in AgentFramework)
 # "langgraph (LangGraph, default), openai (OpenAI Agents SDK), or google-adk (Google ADK)".
 _FRAMEWORK_CHOICE_PHRASE = or_join(
@@ -95,7 +89,7 @@ _FRAMEWORK_CHOICE_PHRASE = or_join(
         f"{framework.value} ({label}, default)"
         if framework is AgentFramework.LANGGRAPH
         else f"{framework.value} ({label})"
-        for framework, label in _FRAMEWORK_LABELS.items()
+        for framework, label in FRAMEWORK_LABELS.items()
     ]
 )
 
@@ -322,7 +316,7 @@ def _prepare_migration(
         )
         prompt = (
             f"Use the {_MIGRATION_DIR} skill at {_MIGRATION_DIR}/SKILL.md to adapt "
-            f"my existing {_FRAMEWORK_LABELS[framework]} agent in this project for Agent Bricks. Read "
+            f"my existing {FRAMEWORK_LABELS[framework]} agent in this project for Agent Bricks. Read "
             "its migration settings and local template reference. Implement and verify the "
             "integration while preserving my agent's behavior. Explicitly handle existing "
             "persistence, conversation history, custom state, and client contracts; surface any "
