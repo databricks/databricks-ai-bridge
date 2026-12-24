@@ -17,6 +17,7 @@ from databricks_agentbricks.cli.deploy import deploy, deployments
 from databricks_agentbricks.cli.dev import dev
 from databricks_agentbricks.cli.doctor import doctor
 from databricks_agentbricks.cli.endpoint import endpoint
+from databricks_agentbricks.cli.eval import evaluation
 from databricks_agentbricks.cli.experimental import experimental
 from databricks_agentbricks.cli.init import init
 from databricks_agentbricks.cli.memory import memory
@@ -84,7 +85,8 @@ def agentbricks(ctx: click.Context, profile: Optional[str], output: str) -> None
                    functions, and local Python tools the agent can call.
       Memory       Long-term memory the agent recalls across conversations.
       Sessions     The transcript, history, and state of a single conversation.
-      Tracing      MLflow traces in Unity Catalog to debug and evaluate runs.
+      Tracing      MLflow traces in Unity Catalog to debug agent runs.
+      Evaluation   Evaluate datasets and score saved traces before deployment.
       Deployment   Hosting on Databricks Apps, with scaling and sticky routing.
 
     `agentbricks deploy` provisions and wires these into a single agent hosted on Databricks Apps.
@@ -105,6 +107,7 @@ agentbricks.add_command(tracing)
 agentbricks.add_command(deploy)
 agentbricks.add_command(deployments)
 agentbricks.add_command(endpoint)
+agentbricks.add_command(evaluation)
 agentbricks.add_command(tools)
 agentbricks.add_command(experimental)
 configure_help(agentbricks)

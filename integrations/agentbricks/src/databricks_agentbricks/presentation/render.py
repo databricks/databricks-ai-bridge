@@ -54,6 +54,17 @@ _stderr = Console(theme=theme.AGENTBRICKS_THEME, stderr=True)
 _HEARTBEAT_POLL_S = 1.0
 
 
+def reset_consoles() -> None:
+    """Rebuild the shared consoles for this process's current streams and environment.
+
+    Rich detects color support and reads the environment when a console is created; a process that
+    takes over another process's terminal (warm mode) must detect again.
+    """
+    global _stdout, _stderr
+    _stdout = Console(theme=theme.AGENTBRICKS_THEME)
+    _stderr = Console(theme=theme.AGENTBRICKS_THEME, stderr=True)
+
+
 def console() -> Console:
     return _stdout
 
@@ -248,6 +259,23 @@ def hyperlink(text: str, url: Optional[str]) -> Text:
     if not url:
         return Text(text)
     return Text(text, style=f"{LINK} underline link {url}")
+
+
+# MLflow prints its own links in bright yellow; links into the MLflow UI keep that color.
+MLFLOW_LINK = "bright_yellow"
+
+
+def link_line(
+    label: str, url: Optional[str], con: Optional[Console] = None, *, style: Optional[str] = None
+) -> None:
+    """Print `label: <url>` on its own line, outside any panel, so a long URL is never cropped.
+
+    `style` replaces the default blue, underlined link style; the URL stays clickable.
+    """
+    if not url:
+        return
+    link = Text(url, style=f"{style} link {url}") if style else hyperlink(url, url)
+    (con or _stdout).print(Text(f"{label}: ") + link, soft_wrap=True)
 
 
 def diagnostic(
