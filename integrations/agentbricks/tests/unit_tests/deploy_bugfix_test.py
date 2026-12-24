@@ -136,6 +136,18 @@ def test_delete_proceeds_with_yes(monkeypatch):
     )
     assert result.exit_code == 0, result.output
     assert called and called[0][:3] == ["apps", "delete", "myapp"]
+    assert "Memory and session stores, the MLflow experiment and the Lakebase project" in (
+        " ".join(result.output.split())
+    )
+
+
+def test_delete_help_lists_what_is_kept():
+    result = CliRunner().invoke(deploy_mod.deployments_delete, ["--help"])
+    assert result.exit_code == 0, result.output
+    text = " ".join(result.output.split())
+    assert "Resources the deployment uses but doesn't own are kept" in text
+    assert "agentbricks memory stores delete" in text
+    assert "agentbricks sessions stores delete" in text
 
 
 # --- ML-69245: postgres resources are MERGED, not replaced -------------------

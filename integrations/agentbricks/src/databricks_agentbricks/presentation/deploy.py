@@ -154,6 +154,13 @@ def present_deleted(result: DeleteResult, *, output: Optional[str]) -> None:
         )
     else:
         render.success(f"Deleted deployment '{result.deployment}'")
+    render.console().print(
+        Text(
+            "Memory and session stores, the MLflow experiment and the Lakebase project are not "
+            "deleted; delete them separately once nothing uses them.",
+            style=render.SECONDARY,
+        )
+    )
     if path is None:
         return
     if result.source_folder_status == "kept":

@@ -530,7 +530,15 @@ def deployments_stop(obj, name, yes) -> None:
 @click.option("--yes", "-y", is_flag=True, help="Skip the confirmation prompt.")
 @click.pass_obj
 def deployments_delete(obj, name, delete_source, yes) -> None:
-    """Delete a deployment, and its Runtime Store when managed provisioning is enabled."""
+    """Delete a deployment, and its Runtime Store when managed provisioning is enabled.
+
+    The workspace folder the source was uploaded to is kept unless you pass --delete-source.
+
+    Resources the deployment uses but doesn't own are kept, because a redeploy or another agent may
+    still need them: the memory and session stores and the MLflow experiment bound in agent.toml,
+    and the Lakebase project they live in. Delete those separately once nothing uses them, for
+    example with `agentbricks memory stores delete` and `agentbricks sessions stores delete`.
+    """
     service = build_deploy_service(obj)
     target = service.delete_target(name)
     parts = [f"deployment '{name}'"]
