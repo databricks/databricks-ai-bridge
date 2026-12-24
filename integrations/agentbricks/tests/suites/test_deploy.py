@@ -1,4 +1,4 @@
-"""`agentbricks deploy`: every tool works on the deployed App.
+"""`agentbricks deploy`: every tool works on the deployed App, and `deployments delete --delete-all` removes it.
 
 `agentbricks deploy` returns once the App is running its new source, so the test invokes it at once.
 """
@@ -7,17 +7,17 @@ from __future__ import annotations
 
 import json
 
-import pytest
 from harness.agentbricks_cli import AgentbricksCli
 from harness.cleanup import Cleanup
 from harness.project import Project
+from harness.workspace import Workspace
 from tool_definitions import Tool
 
 
-# Deploy needs a live workspace.
-@pytest.mark.usefixtures("workspace_client")
+# Deploy needs a live workspace, which `workspace_client` requires.
 def test_deploy(
     agentbricks_cli: AgentbricksCli,
+    workspace_client: Workspace,
     project: Project,
     cleanup: Cleanup,
     tools: tuple[Tool, ...],
@@ -44,3 +44,18 @@ def test_deploy(
         with subtests.test(tool=tool.name):
             output = agentbricks_cli.invoke(app, tool.prompt)
             tool.assert_called(output)
+
+    deleted = json.loads(
+        agentbricks_cli.run(
+            f"--output json deployments delete {app} --delete-all --yes", timeout=1500
+        ).stdout
+    )
+    experiment_id = deployed.get("trace_experiment_id")
+    expected = {"memory_store": "deleted", "session_store": "deleted"}
+    if experiment_id:
+        expected["experiment"] = "deleted"
+    assert {r["kind"]: r["status"] for r in deleted["resources"]} == expected, deleted
+    if experiment_id:
+        # MLflow deletes are soft: the experiment moves to the trash.
+        experiment = workspace_client.client.experiments.get_experiment(experiment_id).experiment
+        assert experiment is not None and experiment.lifecycle_stage == "deleted", experiment

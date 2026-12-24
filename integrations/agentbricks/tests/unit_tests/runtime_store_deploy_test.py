@@ -305,8 +305,6 @@ def test_managed_delete_finishes_before_deleting_app(monkeypatch):
     }
     assert calls.mock_calls == [
         mock.call.w.apps.get("agent-bricks-myapp"),
-        # Reads the deployed app.yaml for bound stores before deleting anything.
-        mock.call.w.workspace.download(f"{_DEFAULT_SOURCE}/app.yaml"),
         mock.call.runtime.get_runtime_store("agent-bricks-myapp"),
         mock.call.runtime.delete_runtime_store("agent-bricks-myapp"),
         mock.call.cli(

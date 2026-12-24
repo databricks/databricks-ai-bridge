@@ -37,7 +37,6 @@ from databricks_agentbricks.clients.api_client_provider import ApiClientProvider
 from databricks_agentbricks.clients.app_probe import AppProbe, ProbeResult
 from databricks_agentbricks.clients.apps_client import AppsClient, AppState
 from databricks_agentbricks.clients.apps_user_auth_client import AppAuthPlan
-from databricks_agentbricks.clients.tracing_client import bound_experiment_id
 from databricks_agentbricks.clients.workspace_identity import WorkspaceIdentity
 from databricks_agentbricks.diagnostics import (
     CommandDiagnostics,
@@ -183,12 +182,9 @@ SourceFolderStatus = Literal[
 ]
 RolloutOutcome = Literal["succeeded", "failed"]
 
-# A resource a deployment uses but doesn't own: deploy binds it from agent.toml, and delete removes
-# it by default. Each is identified the way its delete API expects - the memory store's bare id, the
-# session store's name, the experiment's id.
+# Each is named the way its delete API expects: memory store id, session store name, experiment id.
 BoundResourceKind = Literal["memory_store", "session_store", "experiment"]
-# What happened to one: deleted; already gone; kept because the App wasn't confirmed gone, so it
-# may still be using it; or failed to delete.
+# "kept_app_not_confirmed": the App may still be running and using the resource.
 BoundResourceStatus = Literal["deleted", "already_gone", "kept_app_not_confirmed", "failed"]
 
 _BOUND_RESOURCE_LABELS: dict[str, str] = {
@@ -499,15 +495,16 @@ class DeployService:
         self,
         name: DeploymentName,
         *,
-        delete_stores: bool = True,
-        delete_experiment: bool = True,
+        delete_stores: bool = False,
+        delete_experiment: bool = False,
     ) -> DeleteTarget:
         """Find what deleting ``name`` would delete, before the App - which records it - goes.
 
-        The memory and session stores come from the env in the deployed app.yaml, which deploy
-        writes from agent.toml; the experiment from the App's agentbricks-owned trace resource. So
-        delete removes what this deployment actually used, from any directory. The shared Lakebase
-        project the stores live in is never deleted.
+        Only the stores and experiment the caller asks to delete are looked up. The memory and
+        session stores come from the env in the deployed app.yaml, which deploy writes from
+        agent.toml; the experiment from the App's agentbricks-owned trace resource. So delete
+        removes what this deployment actually used, from any directory. The shared Lakebase project
+        the stores live in is never deleted.
 
         Raises if the deployment doesn't exist, or its deployed app.yaml can't be read, before
         anything is deleted.
@@ -526,7 +523,9 @@ class DeployService:
                 resources.append(BoundResource("memory_store", env[MEMORY_STORE_ENV]))
             if env.get(SESSION_STORE_ENV):
                 resources.append(BoundResource("session_store", env[SESSION_STORE_ENV]))
-        experiment_id = bound_experiment_id(app) if delete_experiment else None
+        experiment_id = (
+            self._tracing_provisioner.bound_experiment_id(app) if delete_experiment else None
+        )
         if experiment_id:
             resources.append(BoundResource("experiment", experiment_id))
         return DeleteTarget(
@@ -537,7 +536,7 @@ class DeployService:
         )
 
     def delete(self, target: DeleteTarget, *, delete_source: bool) -> DeleteResult:
-        """Delete a deployment: its Runtime Store, the app, its stores and experiment, then its source.
+        """Delete a deployment: its Runtime Store, the app, then what the target asked to delete.
 
         Returns once the app is gone, or reports it unconfirmed if the wait runs out or fails;
         `apps delete` returns while it is still deleting.
@@ -546,8 +545,8 @@ class DeployService:
         stops resolving once the app is gone. If that identity can't be read we refuse outright
         rather than delete the app and orphan its data. Once the app delete is accepted nothing
         raises: the wait and the resource and folder deletes report their failures in the result.
-        The bound stores and experiment, and the source folder when asked for, go only once the app
-        is confirmed gone, so an app whose delete stalls keeps what it would need to recover. The
+        The stores and experiment in the target, and the source folder when asked for, go only once
+        the app is confirmed gone, so an app whose delete stalls keeps what it would need to recover. The
         caller owns any confirmation policy.
         """
         name = target.deployment

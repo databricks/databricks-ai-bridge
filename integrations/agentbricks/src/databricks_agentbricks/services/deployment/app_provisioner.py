@@ -315,8 +315,8 @@ class AppProvisioner:
             raise AgentCliError(
                 f"Could not read the deployed {app_yaml} to find the stores it uses: {exc}",
                 error_code=getattr(exc, "error_code", None),
-                hint="Nothing was deleted. Retry, or pass --keep-stores to delete the deployment "
-                "without its memory and session stores.",
+                hint="Nothing was deleted. Retry, or delete the deployment without --delete-stores "
+                "or --delete-all to keep its memory and session stores.",
             ) from exc
         try:
             entries = AppManifest.parse_lenient(text).raw_env()

@@ -1800,7 +1800,7 @@ Inspect and manage deployed agents: list, get, wait, stream logs, start, stop, o
 | [`deployments logs`](#agentbricks-deployments-logs) | Stream a deployment's logs. |
 | [`deployments start`](#agentbricks-deployments-start) | Start a deployment. |
 | [`deployments stop`](#agentbricks-deployments-stop) | Stop a deployment. |
-| [`deployments delete`](#agentbricks-deployments-delete) | Delete a deployment, its Runtime Store, stores and MLflow experiment. |
+| [`deployments delete`](#agentbricks-deployments-delete) | Delete a deployment, and its Runtime Store when managed provisioning is enabled. |
 
 #### `agentbricks deployments list`
 
@@ -1906,9 +1906,9 @@ _Options_
 
 #### `agentbricks deployments delete`
 
-Delete a deployment, its Runtime Store, stores and MLflow experiment.
+Delete a deployment, and its Runtime Store when managed provisioning is enabled.
 
-Deletes the app and, when managed provisioning is enabled, its Runtime Store. Once the app is gone, it also deletes the memory store, the session store and the MLflow experiment (with its traces) the deployment uses, as recorded in the deployed app - pass --keep-stores or --keep-experiment to keep them. Stores and experiments can be shared: keep them when another deployment binds the same ones. The workspace folder the source was uploaded to is kept unless you pass --delete-source. The Lakebase project the stores live in is never deleted.
+By default the deployment's source folder, memory and session stores and MLflow experiment are kept. Pass --delete-source, --delete-stores or --delete-experiment to also delete them once the app is gone, or --delete-all for all three. Delete finds them from the deployed app, so it works from any directory. Stores and experiments can be shared: don't delete them while another deployment binds the same ones. The Lakebase project the stores live in is never deleted.
 
 ```
 agentbricks deployments delete NAME [options]
@@ -1926,8 +1926,9 @@ _Options_
 | Option | Values | Default | Required | Description |
 | --- | --- | --- | --- | --- |
 | `--delete-source` | flag | - | no | Also delete the workspace folder the deployment's source was uploaded to, once the deployment is gone. |
-| `--keep-stores` | flag | - | no | Keep the memory and session stores the deployment uses instead of deleting them. |
-| `--keep-experiment` | flag | - | no | Keep the MLflow experiment the deployment traces to instead of deleting it. |
+| `--delete-stores` | flag | - | no | Also delete the memory and session stores (Lakebase databases) the deployment uses, once the deployment is gone. |
+| `--delete-experiment` | flag | - | no | Also delete the MLflow experiment the deployment traces to, with its traces, once the deployment is gone. |
+| `--delete-all` | flag | - | no | Same as --delete-source --delete-stores --delete-experiment. |
 | `--yes`, `-y` | flag | - | no | Skip the confirmation prompt. |
 
 ### `agentbricks endpoint`

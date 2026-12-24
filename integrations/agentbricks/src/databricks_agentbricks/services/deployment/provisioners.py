@@ -19,7 +19,7 @@ import pathlib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Optional
+from typing import Any, Optional
 
 import databricks_agentbricks.clients.legacy_runtime_store as legacy_runtime_store
 import databricks_agentbricks.clients.managed_runtime_store as managed_runtime_store
@@ -30,7 +30,11 @@ from databricks_agentbricks.clients.conversation_store_client import (
     SessionStoreClient,
 )
 from databricks_agentbricks.clients.legacy_runtime_store import LakebaseBackend
-from databricks_agentbricks.clients.tracing_client import TraceTable, TracingClient
+from databricks_agentbricks.clients.tracing_client import (
+    TraceTable,
+    TracingClient,
+    bound_experiment_id,
+)
 from databricks_agentbricks.errors import AgentCliError
 from databricks_agentbricks.projects.agent_project import AgentProject
 from databricks_agentbricks.projects.types import AgentServer
@@ -358,6 +362,10 @@ class TracingProvisioner:
             setup_error=setup_error,
             manifest=manifest,
         )
+
+    def bound_experiment_id(self, app: Any) -> Optional[str]:
+        """The experiment deploy granted ``app`` to trace to, or None when tracing is unbound."""
+        return bound_experiment_id(app)
 
     def delete_experiment(self, experiment_id: str) -> bool:
         """Delete an MLflow experiment and its traces; False when it was already gone."""

@@ -528,30 +528,41 @@ def deployments_stop(obj, name, yes) -> None:
     "deployment is gone.",
 )
 @click.option(
-    "--keep-stores",
+    "--delete-stores",
     is_flag=True,
-    help="Keep the memory and session stores the deployment uses instead of deleting them.",
+    help="Also delete the memory and session stores (Lakebase databases) the deployment uses, "
+    "once the deployment is gone.",
 )
 @click.option(
-    "--keep-experiment",
+    "--delete-experiment",
     is_flag=True,
-    help="Keep the MLflow experiment the deployment traces to instead of deleting it.",
+    help="Also delete the MLflow experiment the deployment traces to, with its traces, once the "
+    "deployment is gone.",
+)
+@click.option(
+    "--delete-all",
+    is_flag=True,
+    help="Same as --delete-source --delete-stores --delete-experiment.",
 )
 @click.option("--yes", "-y", is_flag=True, help="Skip the confirmation prompt.")
 @click.pass_obj
-def deployments_delete(obj, name, delete_source, keep_stores, keep_experiment, yes) -> None:
-    """Delete a deployment, its Runtime Store, stores and MLflow experiment.
+def deployments_delete(
+    obj, name, delete_source, delete_stores, delete_experiment, delete_all, yes
+) -> None:
+    """Delete a deployment, and its Runtime Store when managed provisioning is enabled.
 
-    Deletes the app and, when managed provisioning is enabled, its Runtime Store. Once the app is
-    gone, it also deletes the memory store, the session store and the MLflow experiment (with its
-    traces) the deployment uses, as recorded in the deployed app - pass --keep-stores or
-    --keep-experiment to keep them. Stores and experiments can be shared: keep them when another
-    deployment binds the same ones. The workspace folder the source was uploaded to is kept unless
-    you pass --delete-source. The Lakebase project the stores live in is never deleted.
+    By default the deployment's source folder, memory and session stores and MLflow experiment are
+    kept. Pass --delete-source, --delete-stores or --delete-experiment to also delete them once the
+    app is gone, or --delete-all for all three. Delete finds them from the deployed app, so
+    it works from any directory. Stores and experiments can be shared: don't delete them while
+    another deployment binds the same ones. The Lakebase project the stores live in is never
+    deleted.
     """
+    if delete_all:
+        delete_source = delete_stores = delete_experiment = True
     service = build_deploy_service(obj)
     target = service.delete_target(
-        name, delete_stores=not keep_stores, delete_experiment=not keep_experiment
+        name, delete_stores=delete_stores, delete_experiment=delete_experiment
     )
     parts = [f"deployment '{name}'"]
     if not yes and service.deletes_runtime_store_data():
