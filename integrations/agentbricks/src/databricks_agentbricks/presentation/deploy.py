@@ -158,8 +158,14 @@ def present_deleted(result: DeleteResult, *, output: Optional[str]) -> None:
         )
     else:
         render.success(f"Deleted deployment '{result.deployment}'")
-    for resource in result.kept_resources:
-        _print_delete_command(f"Kept its {resource.label}; to delete it", resource.delete_command)
+    if result.kept_resources:
+        con = render.console()
+        con.print(
+            Text("Kept resources the deployment used; to delete them:", style=render.SECONDARY)
+        )
+        for resource in result.kept_resources:
+            # Soft-wrapped so a long command copies as one line.
+            con.print(Text(f"  {resource.delete_command}", style=render.COMMAND), soft_wrap=True)
     if path is None:
         return
     if result.source_folder_status == "kept":

@@ -190,7 +190,7 @@ def test_delete_keeps_the_stores_and_experiment_and_says_how_to_delete_them(monk
 
     assert result.exit_code == 0, result.output
     text = " ".join(result.output.split())
-    assert "Kept its memory store 'mem-123'; to delete it" in text
+    assert "Kept resources the deployment used; to delete them:" in text
     assert "agentbricks memory stores delete mem-123" in text
     assert "agentbricks sessions stores delete my-sessions" in text
     assert "databricks experiments delete-experiment 42" in text
