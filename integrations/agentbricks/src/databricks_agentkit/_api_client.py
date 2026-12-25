@@ -301,6 +301,20 @@ class _AgentBricksApiClient:
         """Look up a managed MCP service visible to the authenticated user."""
         return self._do("GET", f"{_MCP_SERVICES_PATH}/{quote(service, safe='')}")
 
+    def get_uc_function(self, name: str) -> Any:
+        """Look up a Unity Catalog function (``catalog.schema.function``) visible to the user."""
+        try:
+            return self._w.functions.get(name)
+        except Exception as exc:  # noqa: BLE001 - normalized to AgentCliError
+            raise wrap_api_error(exc) from exc
+
+    def get_genie_space(self, space_id: str) -> Any:
+        """Look up a Genie space visible to the authenticated user."""
+        try:
+            return self._w.genie.get_space(space_id)
+        except Exception as exc:  # noqa: BLE001 - normalized to AgentCliError
+            raise wrap_api_error(exc) from exc
+
     def list_mcp_services(
         self, schema: str = "system.ai", page_token: Optional[str] = None
     ) -> dict:

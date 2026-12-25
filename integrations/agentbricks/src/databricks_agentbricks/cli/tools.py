@@ -81,6 +81,60 @@ def _emit_change(
     click.echo(f"Review {project.path} to check configured managed tools and MCP bindings.")
 
 
+# UC reports a missing parent with its own code, so a typo in any of the three name parts lands here.
+_RESOURCE_NOT_FOUND_CODES = frozenset(
+    {
+        "NOT_FOUND",
+        "RESOURCE_DOES_NOT_EXIST",
+        "CATALOG_DOES_NOT_EXIST",
+        "SCHEMA_DOES_NOT_EXIST",
+        "FUNCTION_DOES_NOT_EXIST",
+    }
+)
+
+
+def _require_existing_resource(obj: Any, spec: ToolSpec) -> None:
+    """Reject a UC function or Genie space that does not exist before it reaches agent.toml.
+
+    The deployed agent discovers every configured tool on each request, so one missing resource
+    fails all requests. Only a definite not-found blocks the add: the tool may run as the app,
+    which can have access the caller lacks, so other lookup failures are reported as warnings.
+    """
+    if spec.source.kind == "uc_function":
+        label = f"Unity Catalog function {spec.source.function!r}"
+        hint = (
+            "Check the catalog.schema.function name, for example with `databricks functions get "
+            "<name>` using the same profile."
+        )
+
+        def lookup() -> Any:
+            return obj.client().get_uc_function(spec.source.function)
+
+    elif spec.source.kind == "genie_agent":
+        label = f"Genie space {spec.source.space_id!r}"
+        hint = "Copy the space ID from the Genie space URL in the same workspace."
+
+        def lookup() -> Any:
+            return obj.client().get_genie_space(spec.source.space_id)
+
+    else:
+        return
+    try:
+        lookup()
+    except AgentCliError as exc:
+        if exc.error_code in _RESOURCE_NOT_FOUND_CODES:
+            raise AgentCliError(
+                f"Could not find {label}: {exc.message}",
+                error_code=exc.error_code,
+                hint=hint,
+            ) from exc
+        render.warning(
+            f"Could not validate {label}: {exc.message.rstrip('.')}. Adding it anyway; check that the "
+            f"{spec.auth or 'user'} identity can use it before you deploy.",
+            con=render.stderr_console(),
+        )
+
+
 def _add_spec(obj: Any, source: pathlib.Path, spec: ToolSpec) -> None:
     # Managed bindings are framework-neutral agent.toml entries. Both Agent Bricks server runtime
     # adapters read them; custom-server projects wire tools directly in agent code.
@@ -99,6 +153,8 @@ def _add_spec(obj: Any, source: pathlib.Path, spec: ToolSpec) -> None:
                 or "Run `agentbricks tools list --kind mcp` with the same --profile to find "
                 "available services.",
             ) from exc
+    elif changed:
+        _require_existing_resource(obj, spec)
     changed_files = [project.write()] if changed else []
     _emit_change(obj, project, spec, changed_files)
 
@@ -290,9 +346,9 @@ def add_uc_function(
     auth: Literal["user", "app"],
     source: pathlib.Path,
 ) -> None:
-    """Add an existing Unity Catalog function (catalog.schema.function) as a tool.
+    """Validate and add an existing Unity Catalog function (catalog.schema.function) as a tool.
 
-    Review the target project's agent.toml to check configured managed tools and MCP bindings.
+    A function that does not exist is rejected. Review the target project's agent.toml to check configured managed tools and MCP bindings.
     """
     _require_arg(function_name, "Unity Catalog function name (catalog.schema.function)")
     _add_spec(
@@ -336,7 +392,11 @@ def add_genie_agent(
     auth: Literal["user", "app"],
     source: pathlib.Path,
 ) -> None:
-    """Add native Genie conversation tools for a 32-character lowercase hexadecimal SPACE_ID."""
+    """Validate and add native Genie conversation tools for a 32-character lowercase hexadecimal
+    SPACE_ID.
+
+    A space that does not exist is rejected.
+    """
     _add_spec(
         obj,
         source.resolve(),

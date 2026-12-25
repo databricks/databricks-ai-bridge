@@ -2070,9 +2070,9 @@ Review that project's agent.toml to check configured managed tools and MCP bindi
 | --- | --- |
 | [`tools add sandbox`](#agentbricks-tools-add-sandbox) | Add a sandbox tool (system.ai.sandbox) that runs code with the selected identity's access. |
 | [`tools add mcp`](#agentbricks-tools-add-mcp) | Validate and add a Databricks-managed MCP service as a tool. |
-| [`tools add uc-function`](#agentbricks-tools-add-uc-function) | Add an existing Unity Catalog function (catalog.schema.function) as a tool. |
+| [`tools add uc-function`](#agentbricks-tools-add-uc-function) | Validate and add an existing Unity Catalog function (catalog.schema.function) as a tool. |
 | [`tools add genie-one`](#agentbricks-tools-add-genie-one) | Add workspace-wide Genie One MCP tools. |
-| [`tools add genie-agent`](#agentbricks-tools-add-genie-agent) | Add native Genie conversation tools for a 32-character lowercase hexadecimal SPACE_ID. |
+| [`tools add genie-agent`](#agentbricks-tools-add-genie-agent) | Validate and add native Genie conversation tools for a 32-character lowercase hexadecimal SPACE_ID. |
 
 ##### `agentbricks tools add sandbox`
 
@@ -2122,7 +2122,9 @@ _Options_
 
 ##### `agentbricks tools add uc-function`
 
-Add an existing Unity Catalog function (catalog.schema.function) as a tool.
+Validate and add an existing Unity Catalog function (catalog.schema.function) as a tool.
+
+A function that does not exist is rejected. Review the target project's agent.toml to check configured managed tools and MCP bindings.
 
 ```
 agentbricks tools add uc-function FUNCTION_NAME [options]
@@ -2162,7 +2164,9 @@ _Options_
 
 ##### `agentbricks tools add genie-agent`
 
-Add native Genie conversation tools for a 32-character lowercase hexadecimal SPACE_ID.
+Validate and add native Genie conversation tools for a 32-character lowercase hexadecimal SPACE_ID.
+
+A space that does not exist is rejected.
 
 ```
 agentbricks tools add genie-agent SPACE_ID [options]
