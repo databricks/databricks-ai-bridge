@@ -34,11 +34,23 @@ async def invoke(messages: list[dict[str, Any]]) -> dict[str, Any]:
         if isinstance(message.get("content"), str) and message["content"]
     ]
     text = ""
-    async for event in _runner().run_async(
-        user_id="agent",
-        session_id=str(uuid4()),
-        new_message=types.Content(role="user", parts=parts),
-    ):
-        if event.author != "user" and event.content and not event.partial:
-            text += "".join(part.text for part in event.content.parts or [] if part.text)
+    runner = _runner()
+    session_id = str(uuid4())
+    try:
+        async for event in runner.run_async(
+            user_id="agent",
+            session_id=session_id,
+            new_message=types.Content(role="user", parts=parts),
+        ):
+            if event.author != "user" and event.content and not event.partial:
+                text += "".join(
+                    part.text
+                    for part in event.content.parts or []
+                    if part.text and not part.thought
+                )
+    finally:
+        # Drop the one-off session so the process doesn't keep every conversation.
+        await runner.session_service.delete_session(
+            app_name="agent", user_id="agent", session_id=session_id
+        )
     return {"output": [{"role": "assistant", "content": text}]}

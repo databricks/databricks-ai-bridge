@@ -23,10 +23,13 @@ parameters and cannot set or spoof the actor. Pass a fixed value for one shared 
 knowledge base).
 """
 
+import asyncio
+import functools
 import re
 import threading
 import unicodedata
-from typing import TYPE_CHECKING, Optional
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, Optional
 
 from google.adk.tools import FunctionTool
 
@@ -103,6 +106,20 @@ def _format_listing(memories: "list[Memory]") -> str:
     if len(memories) > _LIST_LIMIT:
         lines.append(f"…and {len(memories) - _LIST_LIMIT} more.")
     return "\n".join(lines)
+
+
+def _off_loop(fn: Callable[..., str]) -> Callable[..., Any]:
+    """``fn`` as a coroutine run on a worker thread.
+
+    ADK's ``FunctionTool`` calls a sync function on the event loop unless ``RunConfig`` sets a tool
+    thread pool, so the blocking memory API calls would stall every other request.
+    """
+
+    @functools.wraps(fn)
+    async def run(*args: Any, **kwargs: Any) -> str:
+        return await asyncio.to_thread(fn, *args, **kwargs)
+
+    return run
 
 
 def memory_tools(actor: str, store: str | None = None) -> list[FunctionTool]:
@@ -242,4 +259,4 @@ def memory_tools(actor: str, store: str | None = None) -> list[FunctionTool]:
             sorted(listed, key=lambda memory: (memory.path, memory.session_id or ""))
         )
 
-    return [FunctionTool(tool) for tool in (remember, recall, forget, list_memories)]
+    return [FunctionTool(_off_loop(tool)) for tool in (remember, recall, forget, list_memories)]

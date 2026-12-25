@@ -121,6 +121,7 @@ def approval_message(pending: list[dict[str, Any]], resume: dict[str, Any]) -> t
             not isinstance(decision, dict)
             or decision.get("type") not in ("approve", "reject")
             or ("message" in decision and not isinstance(decision["message"], str))
+            or not isinstance(decision.get("call_id"), str)
             or decision.get("call_id") not in by_call
             or decision.get("call_id") in seen
         ):

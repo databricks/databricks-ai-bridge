@@ -262,6 +262,25 @@ async def test_tools_build_the_store_once_without_fetching_it(framework, api):
     assert len(api.clients_built) == 1
 
 
+@pytest.mark.parametrize("framework", ["google-adk"])
+@pytest.mark.asyncio
+async def test_google_adk_memory_calls_run_off_the_event_loop(framework, api, monkeypatch):
+    import threading
+
+    pytest.importorskip("google.adk")
+    threads: list[int] = []
+    build = _module(framework).workspace_client
+    monkeypatch.setattr(
+        _module(framework),
+        "workspace_client",
+        lambda: threads.append(threading.get_ident()) or build(),
+    )
+
+    await _invoke(_tools(framework)["remember"], {"fact": "One.", "topic": "a"}, framework)
+
+    assert threads and threads[0] != threading.get_ident()
+
+
 @pytest.mark.asyncio
 async def test_recall_requests_five_results_by_page_size(framework, api):
     await _invoke(_tools(framework)["recall"], {"query": "email"}, framework)

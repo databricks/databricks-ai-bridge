@@ -26,7 +26,7 @@ from collections.abc import Callable
 from typing import Any, TypeVar
 
 from google.adk.events import Event, EventActions
-from google.adk.sessions import BaseSessionService, InMemorySessionService, Session
+from google.adk.sessions import BaseSessionService, InMemorySessionService, Session, State
 from google.adk.sessions.base_session_service import GetSessionConfig, ListSessionsResponse
 
 from databricks_agentkit.runtime.session_store_client import Session as _StoreSession
@@ -97,10 +97,16 @@ class DatabricksSessionService(BaseSessionService):
             stored = self._client.create_session(
                 actor_id=user_id, session_id=session_id, metadata=_CLIENT_METADATA
             )
-            if state:
+            # temp: keys stay on the live session only, as ADK's own services do.
+            durable = {
+                key: value
+                for key, value in (state or {}).items()
+                if not key.startswith(State.TEMP_PREFIX)
+            }
+            if durable:
                 # Initial state is an event like any other, so replay restores it.
                 initial = Event(
-                    invocation_id="", author="user", actions=EventActions(state_delta=state)
+                    invocation_id="", author="user", actions=EventActions(state_delta=durable)
                 )
                 self._client.append_items(stored, items=[_dump(initial)])
 
@@ -121,6 +127,9 @@ class DatabricksSessionService(BaseSessionService):
             try:
                 stored = self._client.get_session(session_id=session_id)
             except NotFound:
+                return None
+            if stored.actor_id != user_id:
+                # Another user's session reads as missing, like InMemorySessionService.
                 return None
             return [item.data for item in self._client.list_items(stored, order_by=_ORDER_BY)]
 
@@ -168,6 +177,10 @@ class DatabricksSessionService(BaseSessionService):
 
         def _delete() -> None:
             try:
+                stored = self._client.get_session(session_id=session_id)
+                if stored.actor_id != user_id:
+                    # Another user's session is left alone, like InMemorySessionService.
+                    return
                 self._store().get(session_id).delete(force=True)
             except NotFound:
                 return

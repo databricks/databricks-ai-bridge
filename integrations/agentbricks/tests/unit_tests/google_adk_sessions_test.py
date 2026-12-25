@@ -278,6 +278,72 @@ async def test_missing_session_is_none_and_recent_events_are_limited():
     assert [_parts(event)[0].text for event in limited.events] == ["two", "three"]
 
 
+@pytest.mark.asyncio
+async def test_initial_temp_state_stays_on_the_live_session_only():
+    api = _FakeSessionStoreApi()
+    session = await _service(api).create_session(
+        app_name="agent", user_id="alice", session_id="s-1", state={"temp:x": 1, "plan": "pro"}
+    )
+
+    (stored,) = api.sessions["s-1"]["items"]
+    assert stored["actions"]["stateDelta"] == {"plan": "pro"}
+    assert session.state == {"temp:x": 1, "plan": "pro"}
+
+
+@pytest.mark.asyncio
+async def test_initial_state_of_only_temp_keys_stores_no_event():
+    api = _FakeSessionStoreApi()
+    await _service(api).create_session(
+        app_name="agent", user_id="alice", session_id="s-1", state={"temp:x": 1}
+    )
+
+    assert api.sessions["s-1"]["items"] == []
+
+
+@pytest.mark.asyncio
+async def test_another_users_session_reads_as_missing():
+    api = _FakeSessionStoreApi()
+    service = _service(api)
+    session = await service.create_session(app_name="agent", user_id="alice", session_id="s-1")
+    await service.append_event(session, Event(author="user", content=types.UserContent("secret")))
+
+    assert await service.get_session(app_name="agent", user_id="mallory", session_id="s-1") is None
+    assert await service.get_session(app_name="agent", user_id="alice", session_id="s-1")
+
+
+@pytest.mark.asyncio
+async def test_chat_history_of_another_users_session_is_empty(monkeypatch):
+    from databricks_agentkit.google_adk.history import read_history
+
+    api = _FakeSessionStoreApi()
+    service = _service(api)
+    session = await service.create_session(app_name="agent", user_id="alice", session_id="s-1")
+    await service.append_event(session, Event(author="user", content=types.UserContent("secret")))
+    monkeypatch.setattr(sessions, "session_service", lambda: service)
+
+    assert (await read_history("s-1", "mallory"))["session_items"] == []
+    assert (await read_history("s-1", "alice"))["session_items"]
+
+
+@pytest.mark.asyncio
+async def test_delete_only_removes_the_callers_own_session(monkeypatch):
+    api = _FakeSessionStoreApi()
+    service = _service(api)
+    await service.create_session(app_name="agent", user_id="alice", session_id="s-1")
+    deleted: list[str] = []
+    handle = SimpleNamespace(delete=lambda force: deleted.append("s-1"))
+    monkeypatch.setattr(service, "_store", lambda: SimpleNamespace(get=lambda _id: handle))
+
+    await service.delete_session(app_name="agent", user_id="mallory", session_id="s-1")
+    assert deleted == []
+
+    await service.delete_session(app_name="agent", user_id="alice", session_id="s-1")
+    assert deleted == ["s-1"]
+
+    # A missing session is a no-op.
+    await service.delete_session(app_name="agent", user_id="alice", session_id="nope")
+
+
 def test_session_service_defaults_to_one_in_memory_service(monkeypatch):
     monkeypatch.delenv("AGENT_SESSION_STORE", raising=False)
     monkeypatch.setattr(sessions, "_local_service", None)

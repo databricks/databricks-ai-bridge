@@ -38,10 +38,11 @@ def tracing(monkeypatch, tmp_path):
     monkeypatch.setenv("MLFLOW_ENABLE_ASYNC_TRACE_LOGGING", "false")
     mlflow.set_tracking_uri(uri)
     mlflow.set_experiment("adk-tracing-test")
+    # Registered before configure_tracing() flips it, so teardown restores the original value.
+    monkeypatch.setattr(runtime_tracing, "_enabled", runtime_tracing._enabled)
     mlflow.tracing.enable()
     yield
     mlflow.litellm.autolog(disable=True)
-    monkeypatch.setattr(runtime_tracing, "_enabled", False)
     mlflow.tracing.disable()
 
 

@@ -105,3 +105,26 @@ async def test_approval_is_recorded_before_a_failing_follow_up_model_call(scaffo
     # Replaying the decision is refused rather than rerunning the tool.
     with pytest.raises(RuntimeError, match="No paused run"):
         await adapter.invoke(resume, _context())
+
+
+@pytest.mark.parametrize("call_id", [["call-1"], {"id": "call-1"}, 1, None])
+def test_a_non_string_call_id_is_an_invalid_decision(call_id):
+    from databricks_agentkit.google_adk import approval_message
+
+    pending = [{"name": "send_message", "args": {}, "call_id": "call-1", "confirmation_id": "c-1"}]
+    with pytest.raises(ValueError, match="Invalid approval decision"):
+        approval_message(pending, {"decisions": [{"type": "approve", "call_id": call_id}]})
+
+
+@pytest.mark.asyncio
+async def test_a_non_string_call_id_is_a_400_invalid_approval(scaffold):
+    from databricks_agentkit.runtime.auth import AuthError
+
+    _agent_module, adapter = scaffold
+    await adapter.invoke({"messages": [{"role": "user", "content": "Message bob"}]}, _context())
+
+    resume = {"resume": {"decisions": [{"type": "approve", "call_id": ["call-1"]}]}}
+    with pytest.raises(AuthError) as raised:
+        await adapter.invoke(resume, _context())
+
+    assert (raised.value.code, raised.value.status_code) == ("INVALID_APPROVAL", 400)
