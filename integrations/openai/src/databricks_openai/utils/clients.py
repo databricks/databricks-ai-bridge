@@ -15,6 +15,8 @@ from typing_extensions import override
 _APPS_ENDPOINT_PREFIX = "apps/"
 # Domain pattern indicating a Databricks App URL
 _DATABRICKS_APPS_DOMAIN = "databricksapps"
+# Same header databricks-sdk sets on serving calls when config.workspace_id is set.
+_WORKSPACE_ID_HEADER = "X-Databricks-Workspace-Id"
 
 
 def _get_openai_api_key():
@@ -27,12 +29,16 @@ def _get_openai_api_key():
 
 
 class BearerAuth(Auth):
-    def __init__(self, get_headers_func):
+    def __init__(self, get_headers_func, workspace_id: str | None = None):
         self.get_headers_func = get_headers_func
+        self.workspace_id = workspace_id
 
     def auth_flow(self, request: Request) -> Generator[Request, Response, None]:
         auth_headers = self.get_headers_func()
         request.headers["Authorization"] = auth_headers["Authorization"]
+        # Unified hosts need this to route serving calls; keep a caller-supplied value.
+        if self.workspace_id and _WORKSPACE_ID_HEADER not in request.headers:
+            request.headers[_WORKSPACE_ID_HEADER] = str(self.workspace_id)
         yield request
 
 
@@ -458,14 +464,20 @@ def _resolve_base_url(
 def _get_authorized_http_client(
     workspace_client: WorkspaceClient, follow_redirects: bool = True
 ) -> Client:
-    databricks_token_auth = BearerAuth(workspace_client.config.authenticate)
+    databricks_token_auth = BearerAuth(
+        workspace_client.config.authenticate,
+        workspace_id=workspace_client.config.workspace_id,
+    )
     return Client(auth=databricks_token_auth, follow_redirects=follow_redirects)
 
 
 def _get_authorized_async_http_client(
     workspace_client: WorkspaceClient, follow_redirects: bool = True
 ) -> AsyncClient:
-    databricks_token_auth = BearerAuth(workspace_client.config.authenticate)
+    databricks_token_auth = BearerAuth(
+        workspace_client.config.authenticate,
+        workspace_id=workspace_client.config.workspace_id,
+    )
     return AsyncClient(auth=databricks_token_auth, follow_redirects=follow_redirects)
 
 
