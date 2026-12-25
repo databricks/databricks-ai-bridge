@@ -96,6 +96,22 @@ class Gateway:
         deltas = self.replies.pop(0)
         finish = "tool_calls" if any("tool_calls" in delta for delta in deltas) else "stop"
         reply_id = f"chunk-{len(self.requests)}"
+        if not json.loads(request.content).get("stream"):
+            # A complete reply: one message, its calls without streaming indexes.
+            message = {k: v for delta in deltas for k, v in delta.items()}
+            if "tool_calls" in message:
+                message["tool_calls"] = [
+                    {k: v for k, v in call.items() if k != "index"}
+                    for call in message["tool_calls"]
+                ]
+            completion = {
+                "id": reply_id,
+                "object": "chat.completion",
+                "created": 0,
+                "model": "m",
+                "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+            }
+            return httpx.Response(200, json=completion)
         finishes = [None] * len(deltas)
         if self.finish_id:
             deltas, finishes = [*deltas, {}], [*finishes, finish]
@@ -471,6 +487,41 @@ async def test_gemini_signatures_and_repeated_call_ids_round_trip(gateway):
         ("get_current_time", "SIG_1"),
         ("get_current_time", "SIG_2"),
     ]
+    assert [m["tool_call_id"] for m in follow_up if m["role"] == "tool"] == [
+        "get_current_time",
+        "get_current_time",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_gemini_non_streamed_parallel_calls_keep_their_own_ids_and_signatures(gateway):
+    from agent_framework import tool
+
+    @tool
+    def get_current_time() -> str:
+        """Get the time."""
+        return "12:00"
+
+    def call(signature: str) -> dict[str, Any]:
+        return {
+            "id": "get_current_time",
+            "type": "function",
+            "function": {"name": "get_current_time", "arguments": "{}"},
+            "thoughtSignature": signature,
+        }
+
+    gateway.replies.append([{"role": "assistant", "tool_calls": [call("SIG_A"), call("SIG_B")]}])
+    gateway.replies.append([{"role": "assistant", "content": "Noon."}])
+    agent = _agent("system.ai.gemini-3-5-flash", "gemini-complete", tools=[get_current_time])
+
+    response = await agent.run("time twice?", session=AgentSession(session_id="gemini-complete"))
+
+    assert response.text == "Noon."
+    assert not gateway.bodies()[0].get("stream")
+    follow_up = gateway.bodies()[1]["messages"]
+    assistant = next(m for m in follow_up if m.get("tool_calls"))
+    # Each call keeps its own signature (not both concatenated onto each).
+    assert [c["thoughtSignature"] for c in assistant["tool_calls"]] == ["SIG_A", "SIG_B"]
     assert [m["tool_call_id"] for m in follow_up if m["role"] == "tool"] == [
         "get_current_time",
         "get_current_time",

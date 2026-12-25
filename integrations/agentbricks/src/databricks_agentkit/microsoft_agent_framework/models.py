@@ -100,7 +100,7 @@ class _GatewayCompletions(AsyncCompletions):
             return response
         for choice in getattr(response, "choices", None) or []:
             state = _ReplyState()
-            _adapt_reply(choice.message, family, state)
+            _adapt_reply(choice.message, family, state, complete=True)
             if state.details:
                 setattr(choice.message, _REASONING_FIELD, state.details)
         return response
@@ -185,8 +185,12 @@ class _AdaptedStream:
             yield chunk
 
 
-def _adapt_reply(message: Any, family: str, state: _ReplyState) -> None:
-    """Move gateway-specific reply fields where Agent Framework reads them."""
+def _adapt_reply(message: Any, family: str, state: _ReplyState, *, complete: bool = False) -> None:
+    """Move gateway-specific reply fields where Agent Framework reads them.
+
+    Streamed deltas carry call fragments keyed by ``index``; a ``complete`` (non-streamed) message
+    has no index, so each of its calls is keyed by position.
+    """
     content = getattr(message, "content", None)
     if isinstance(content, list):
         texts = []
@@ -200,8 +204,8 @@ def _adapt_reply(message: Any, family: str, state: _ReplyState) -> None:
         message.content = "".join(texts) or None
     if family != "gemini":
         return
-    for call in getattr(message, "tool_calls", None) or []:
-        index = getattr(call, "index", None)
+    for position, call in enumerate(getattr(message, "tool_calls", None) or []):
+        index = position if complete else getattr(call, "index", None)
         function = getattr(call, "function", None)
         call_id = getattr(call, "id", None)
         if call_id and call_id == getattr(function, "name", None):
@@ -210,8 +214,9 @@ def _adapt_reply(message: Any, family: str, state: _ReplyState) -> None:
             state.calls[index] = call.id
         signature = getattr(call, _GATEWAY_SIGNATURE_KEY, None)
         if signature:
-            # Streamed signatures may arrive in fragments.
-            state.signatures[index] = state.signatures.get(index, "") + signature
+            # Streamed signatures may arrive in fragments; a complete call's is whole.
+            previous = "" if complete else state.signatures.get(index, "")
+            state.signatures[index] = previous + signature
 
 
 def _with_json_arguments(call: Any) -> Any:

@@ -129,7 +129,9 @@ new invocation with the same application session:
 ```
 
 Supply one decision per `action_requests` entry, in order, using its `call_id`. A decision's `type`
-must be `approve` or `reject`; rejections may include a string `message`.
+must be `approve` or `reject`. A rejection may include a string `message`, but it is not forwarded:
+Agent Framework approval responses carry no reason, so the model sees only that the user rejected
+the call.
 
 OBO tools (`auth = "user"`) support the same interactive approval flow. The same signed-in user
 submits a new invocation with the same `session_id` and, if supplied, `input.actor`. The harness
