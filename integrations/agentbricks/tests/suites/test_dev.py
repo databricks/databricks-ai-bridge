@@ -28,6 +28,13 @@ TEMPLATES = {
     "openai-managed-ui": ["--framework", "openai"],
     "openai-managed-no-ui": ["--framework", "openai", "--disable-chat-app"],
     "openai-custom": ["--framework", "openai", "--server", "custom"],
+    "microsoft-agent-framework-managed-ui": ["--framework", "microsoft-agent-framework"],
+    "microsoft-agent-framework-custom": [
+        "--framework",
+        "microsoft-agent-framework",
+        "--server",
+        "custom",
+    ],
 }
 
 

@@ -19,7 +19,7 @@ PROJECT_VERSION_PATTERN = re.compile(
     r'(?m)^(?P<prefix>version\s*=\s*")[^"]*(?P<suffix>"[^\n]*)$'
 )
 TEMPLATE_DEPENDENCY_PATTERN = re.compile(
-    r'(?P<prefix>"databricks-agentbricks(?:\[[a-z]+\])?>=)'
+    r'(?P<prefix>"databricks-agentbricks(?:\[[a-z][a-z-]*\])?>=)'
     r'(?P<version>[0-9]+\.[0-9]+\.[0-9]+(?:\.dev[0-9]+)?)'
     r'(?P<suffix>")'
 )

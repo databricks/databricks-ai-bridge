@@ -25,9 +25,12 @@ case "${1:-}" in
       tests/integration_tests/runtime_affinity_test.py
     ;;
   framework)
-    uv run --resolution highest --exact --group tests --extra langgraph --extra openai pytest tests/unit_tests
+    uv run --resolution highest --exact --group tests --extra langgraph --extra openai \
+      --extra microsoft-agent-framework pytest tests/unit_tests
     PYTHONPATH=src/databricks_agentbricks/templates/agent-openai \
       uv run --no-sync pytest src/databricks_agentbricks/templates/agent-openai/tests
+    PYTHONPATH=src/databricks_agentbricks/templates/agent-microsoft-agent-framework \
+      uv run --no-sync pytest src/databricks_agentbricks/templates/agent-microsoft-agent-framework/tests
     ;;
   suites-fake)
     # `agentbricks dev` runs the app through `databricks apps run-local`, so the CLI must be on PATH.

@@ -131,6 +131,17 @@ class StampTest(unittest.TestCase):
         release.stamp_release(self.root, "0.4.0", templates=True)
         self.assertIn('"databricks-agentbricks>=0.4.0"', path.read_text())
 
+    def test_hyphenated_extra_receives_release_version(self) -> None:
+        path = self.root / release.TEMPLATE_BASE_PATH / "agent-maf" / "pyproject.toml"
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            '[project]\ndependencies = ["databricks-agentbricks[microsoft-agent-framework]>=0.3.0"]\n'
+        )
+        release.stamp_release(self.root, "0.4.0", templates=True)
+        self.assertIn(
+            '"databricks-agentbricks[microsoft-agent-framework]>=0.4.0"', path.read_text()
+        )
+
     def test_missing_templates_fail_before_package_write(self) -> None:
         for path in self.templates:
             path.unlink()

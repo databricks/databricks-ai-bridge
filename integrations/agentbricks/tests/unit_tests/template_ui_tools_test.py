@@ -344,6 +344,16 @@ def test_tools_row_sits_right_before_memory_and_pane_exists(framework):
         assert f'id="{element}"' in html
 
 
+@pytest.mark.parametrize("framework", [*FRAMEWORKS, "microsoft-agent-framework"])
+def test_page_icon_is_a_shipped_asset(framework):
+    # Without a declared icon the browser requests /favicon.ico and logs a 404.
+    ui = TEMPLATES / f"ui/agent-{framework}/ui"
+    [icon] = re.findall(
+        r'<link rel="icon" href="/ui-assets/([^"]+)"', (ui / "index.html").read_text()
+    )
+    assert (ui / icon).is_file()
+
+
 @pytest.mark.parametrize("framework", FRAMEWORKS)
 def test_refresh_buttons_refetch_tools(framework):
     source = (TEMPLATES / f"ui/agent-{framework}/ui/app.js").read_text()

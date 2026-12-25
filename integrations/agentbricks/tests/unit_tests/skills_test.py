@@ -63,7 +63,7 @@ def test_agent_guidance_explains_how_to_wait_on_a_deploy(relative):
 
 
 @pytest.mark.parametrize("actor_location", ["input", "top_level"])
-@pytest.mark.parametrize("framework", ["langgraph", "openai"])
+@pytest.mark.parametrize("framework", ["langgraph", "openai", "microsoft-agent-framework"])
 def test_documented_memory_payload_obeys_runtime_actor_placement(actor_location, framework):
     reference = (
         skill_mod.bundled_workflow_skill().parent.parent
@@ -159,7 +159,7 @@ def test_install_rolls_back_only_created_directories(tmp_path, monkeypatch):
     assert not (tmp_path / ".agents").exists()
 
 
-@pytest.mark.parametrize("framework", ["langgraph", "openai"])
+@pytest.mark.parametrize("framework", ["langgraph", "openai", "microsoft-agent-framework"])
 @pytest.mark.parametrize("server", ["agentbricks", "custom"])
 def test_real_scaffolds_install_workflow_skills(tmp_path, framework, server):
     destination = tmp_path / "agent"
@@ -179,3 +179,11 @@ def test_real_scaffolds_install_workflow_skills(tmp_path, framework, server):
         link = re.search(r"\]\((\.agents/[^)]+)\)", instructions.read_text())
         assert link is not None
         assert link.group(1) == (manifest.relative_to(destination).as_posix())
+
+
+def test_migration_skill_names_microsoft_agent_framework_state():
+    skill = (
+        skill_mod.bundled_workflow_skill().parent.parent / "agent-bricks-migrate" / "SKILL.md"
+    ).read_text()
+    assert "Microsoft Agent Framework" in skill.split("---")[1]
+    assert "**Microsoft Agent Framework (Python):**" in skill

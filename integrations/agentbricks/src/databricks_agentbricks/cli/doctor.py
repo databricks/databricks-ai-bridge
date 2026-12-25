@@ -26,6 +26,7 @@ from packaging.utils import canonicalize_name
 from databricks_agentbricks.errors import AgentCliError
 from databricks_agentbricks.projects.agent_project import AgentProject
 from databricks_agentbricks.projects.app_manifest import is_placeholder_command
+from databricks_agentbricks.projects.types import AgentFramework
 from databricks_agentbricks.services.deployment.names import (
     _MAX_DEPLOYMENT_NAME_LEN,
     _prefixed_name,
@@ -33,7 +34,9 @@ from databricks_agentbricks.services.deployment.names import (
     fit_base_name,
 )
 
-_SUPPORTED_FRAMEWORKS = ("langgraph", "openai")
+_SUPPORTED_FRAMEWORKS = tuple(framework.value for framework in AgentFramework)
+# "langgraph, openai, or microsoft-agent-framework", for messages that list every framework.
+_FRAMEWORK_CHOICES = ", ".join(_SUPPORTED_FRAMEWORKS[:-1]) + f", or {_SUPPORTED_FRAMEWORKS[-1]}"
 _MAX_CONFIG_BYTES = 512 * 1024
 _MAX_SOURCE_BYTES = 256 * 1024
 _MAX_SOURCE_FILES = 1_000
@@ -83,6 +86,26 @@ _FRAMEWORK_ADAPTER_CALLS = {
             "databricks_agentkit.openai.start_trace",
         }
     ),
+    "microsoft-agent-framework": frozenset(
+        {
+            "databricks_agentkit.microsoft_agent_framework.ToolSpanMiddleware",
+            "databricks_agentkit.microsoft_agent_framework.chat_client",
+            "databricks_agentkit.microsoft_agent_framework.configure_tracing",
+            "databricks_agentkit.microsoft_agent_framework.genie_tools",
+            "databricks_agentkit.microsoft_agent_framework.history_provider",
+            "databricks_agentkit.microsoft_agent_framework.mcp_tools",
+            "databricks_agentkit.microsoft_agent_framework.memory_tools",
+            "databricks_agentkit.microsoft_agent_framework.start_trace",
+        }
+    ),
+}
+# Upstream distributions that identify a project's framework from its dependencies.
+_FRAMEWORK_PACKAGES = {
+    "langgraph": "langgraph",
+    "databricks-langchain": "langgraph",
+    "openai-agents": "openai",
+    "agent-framework": "microsoft-agent-framework",
+    "agent-framework-core": "microsoft-agent-framework",
 }
 _AGENT_APP_EXPORTS = frozenset(
     {
@@ -231,7 +254,7 @@ def _agent_manifest(
         )
     framework = _framework(agent.get("framework"))
     if framework is None:
-        detail = f"{path} must declare agent.framework as langgraph or openai."
+        detail = f"{path} must declare agent.framework as {_FRAMEWORK_CHOICES}."
         return (
             _check("agent_manifest", False, detail),
             _check(
@@ -327,7 +350,7 @@ def _project_metadata(
         ), framework
     if framework is None:
         return _check(
-            "project_metadata", False, f"{path} must declare framework as langgraph or openai."
+            "project_metadata", False, f"{path} must declare framework as {_FRAMEWORK_CHOICES}."
         ), None
     template = result.data.get("template")
     if not isinstance(template, str) or not template.strip():
@@ -376,10 +399,8 @@ def _project_dependencies(
     inferred: set[str] = set()
     for requirement in parsed:
         normalized = canonicalize_name(requirement.name)
-        if normalized in {"langgraph", "databricks-langchain"}:
-            inferred.add("langgraph")
-        if normalized == "openai-agents":
-            inferred.add("openai")
+        if framework := _FRAMEWORK_PACKAGES.get(normalized):
+            inferred.add(framework)
         if normalized == "databricks-agentbricks":
             extras = {str(canonicalize_name(extra)) for extra in requirement.extras}
             inferred.update(extras & set(_SUPPORTED_FRAMEWORKS))
@@ -1022,14 +1043,14 @@ def _source_checks(
         adapter = _check(
             "framework_adapter",
             True,
-            f"A recognized databricks_agentkit.{framework} adapter call is present in "
+            f"A recognized databricks_agentkit.{framework.replace('-', '_')} adapter call is present in "
             f"{evidence.adapters[framework]}.{suffix}",
         )
     else:
         adapter = _check(
             "framework_adapter",
             False,
-            f"No Python source calls a databricks_agentkit.{framework} adapter.{suffix}",
+            f"No Python source calls a databricks_agentkit.{framework.replace('-', '_')} adapter.{suffix}",
         )
     return agent_app, adapter
 
@@ -1073,7 +1094,7 @@ def inspect_project(directory: pathlib.Path) -> dict[str, Any]:
         # Only the name is wrong: deploying under a name that fits records it, no migration needed.
         next_step = name_fix
     elif not onboarded:
-        framework_option = framework or "<langgraph|openai>"
+        framework_option = framework or "<" + "|".join(_SUPPORTED_FRAMEWORKS) + ">"
         next_step = f"agentbricks init --framework {framework_option} --existing <directory>"
     return {
         "directory": str(root),

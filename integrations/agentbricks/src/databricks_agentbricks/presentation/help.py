@@ -44,6 +44,10 @@ _EXAMPLES: dict[CommandPath, tuple[Example, ...]] = {
             "scaffold it and record a deployment name of up to 17 characters",
         ),
         (
+            "agentbricks init --framework microsoft-agent-framework my-agent",
+            "scaffold a Microsoft Agent Framework agent",
+        ),
+        (
             "agentbricks init --framework langgraph --existing .",
             "prepare a coding-agent migration bundle for an existing agent",
         ),

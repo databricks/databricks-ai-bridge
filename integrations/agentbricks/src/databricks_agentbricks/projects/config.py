@@ -15,7 +15,20 @@ from databricks_agentbricks.projects.types import AgentFramework, parse_framewor
 
 _CONFIG_PATH = pathlib.Path(".agentbricks/project.toml")
 _SCHEMA_VERSION = 1
-_CUSTOM_SERVER_TEMPLATES = frozenset({"custom-agent-langgraph", "custom-agent-openai"})
+_CUSTOM_SERVER_TEMPLATES = frozenset(
+    {
+        "custom-agent-langgraph",
+        "custom-agent-openai",
+        "custom-agent-microsoft-agent-framework",
+    }
+)
+# Framework dependencies that identify a project created before init recorded its framework.
+_FRAMEWORK_DEPENDENCIES = (
+    ("databricks-openai", AgentFramework.OPENAI),
+    ("databricks-langchain", AgentFramework.LANGGRAPH),
+    ("agent-framework", AgentFramework.MICROSOFT_AGENT_FRAMEWORK),
+    ("agent-framework-core", AgentFramework.MICROSOFT_AGENT_FRAMEWORK),
+)
 
 
 @dataclass(frozen=True)
@@ -95,22 +108,19 @@ def _infer_legacy_framework(project: pathlib.Path) -> ProjectMetadata:
         dependencies = []
     packages = {_dependency_name(item) for item in dependencies}
     candidates = {
-        framework
-        for package, framework in (
-            ("databricks-openai", AgentFramework.OPENAI),
-            ("databricks-langchain", AgentFramework.LANGGRAPH),
-        )
-        if package in packages
+        framework for package, framework in _FRAMEWORK_DEPENDENCIES if package in packages
     }
     if len(candidates) != 1:
         detail = (
-            "both framework dependencies are present"
+            "more than one framework dependency is present"
             if candidates
             else "no framework dependency was found"
         )
+        first, *rest = [framework.value for framework in AgentFramework]
+        choices = [f"`--framework {first}`", *(f"`{value}`" for value in rest)]
         raise AgentCliError(
             f"Could not determine the Agent Bricks framework for {project}: {detail}.",
-            hint="Pass `--framework openai` or `--framework langgraph`.",
+            hint=f"Pass {', '.join(choices[:-1])}, or {choices[-1]}.",
         )
     return ProjectMetadata(framework=candidates.pop(), template=None)
 

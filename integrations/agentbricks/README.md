@@ -27,7 +27,7 @@ invocation protocol to design yourself. Bring your own agent, or start from a te
 ![Deployment: from a blank directory to a running service](docs/deployment.svg)
 
 - **Agent project** - `agentbricks init` scaffolds a deployable project from a framework template
-  (LangGraph or OpenAI Agents) with the runtime, tests, and an optional chat UI wired up; you edit
+  (LangGraph, OpenAI Agents, or Microsoft Agent Framework) with the runtime, tests, and an optional chat UI wired up; you edit
   the application code (model, tools, prompts).
 - **`agent.toml`** - the declarative source of truth for the Databricks-managed infrastructure your
   agent depends on: tool bindings (data sandbox, managed MCP services, Unity Catalog functions),
@@ -54,7 +54,7 @@ The two ways to run an agent:
   server with no `DurableAgentServer`: you define your own endpoints, request/response shapes, and protocol.
   `agentbricks dev` and `agentbricks deploy` run and ship it the same way.
 
-Both managed framework templates support human approval with request-user (OBO) tools. A new
+The managed framework templates support human approval with request-user (OBO) tools. A new
 invocation from the same authenticated user resumes the saved state with that request's tool
 credentials; the browser can use its existing valid login session.
 
@@ -62,6 +62,7 @@ credentials; the browser can use its existing valid login session.
 | --- | --- |
 | LangGraph | Approve, edit, or reject according to the middleware policy |
 | OpenAI Agents SDK | Approve or reject, with the pending tool call's `call_id` |
+| Microsoft Agent Framework | Approve or reject, with the pending tool call's `call_id` |
 
 Automatic OBO failure recovery remains unsupported. Existing generated apps need the corresponding
 template source updates; upgrading the installed package does not rewrite their agent or adapter.
@@ -195,7 +196,7 @@ The shortest path from a blank directory to a running and deployed agent:
 
 ```sh
 agentbricks login --profile <profile>
-agentbricks init my-agent       # Defaults to LangGraph; add --framework=openai for OpenAI Agents SDK
+agentbricks init my-agent       # Defaults to LangGraph; --framework openai or microsoft-agent-framework for others
 cd my-agent
 agentbricks dev                 # optional: develop and test locally
 agentbricks deploy              # deploy to Databricks as agent-bricks-my-agent
@@ -422,8 +423,14 @@ agentbricks --profile <profile> deploy my-agent
 Use the URL `agentbricks dev` prints (port 8000, or `--app-port`). Agents on different ports can run
 side by side. Requests can fail with HTTP 500 for a few seconds while the app starts.
 
-Use `--framework openai` for OpenAI Agents. Templates keep agent code separate from the runtime
-adapter and declare default Session and Memory Store bindings in `agent.toml`.
+Use `--framework openai` for OpenAI Agents or `--framework microsoft-agent-framework` for Microsoft
+Agent Framework (Python 3.11+). Templates keep agent code separate from the runtime adapter and
+declare default Session and Memory Store bindings in `agent.toml`.
+
+The Microsoft Agent Framework template calls `system.ai.*` models through the AI Gateway with
+Agent Framework's Chat Completions client and your Databricks auth. Its traces hold the root, LLM,
+and tool spans; MLflow has no Agent Framework autolog, so the framework's own agent spans are not
+recorded. Workflows, hosted tools, Azure credentials, and the .NET SDK are not supported.
 
 Each managed run is an **invocation**. Send a client-generated UUID `id` and your agent's `input`:
 
@@ -626,7 +633,8 @@ Deleting a session that has such descendants requires `session.delete(force=True
 In an agent configured with `server = "agentbricks"`, you don't call these directly — the framework adapter reads and appends
 session state for you. With LangGraph, pass `checkpointer()` when you build the agent and scope each
 run with `thread_config(session_id)`; the OpenAI Agents adapter exposes the same as
-`session_store(session_id)`:
+`session_store(session_id)`, and the Microsoft Agent Framework adapter as
+`history_provider(session_id, actor)` for the agent's `context_providers`:
 
 ```python
 from databricks_agentkit.langgraph import checkpointer, thread_config
@@ -691,7 +699,9 @@ injects, and returns no tools when no store is set, so the agent runs unchanged.
 That "no store set" path is also how it runs under `agentbricks dev`, which runs locally: memory is off
 by default there (the store is provisioned and used only at deploy), even when a store is bound in
 `agent.toml`. Setting `AGENT_MEMORY_STORE` in the project's `.env` uses that store locally. The
-OpenAI Agents adapter exposes the same tools as `databricks_agentkit.openai.memory_tools(actor)`:
+OpenAI Agents and Microsoft Agent Framework adapters expose the same tools as
+`databricks_agentkit.openai.memory_tools(actor)` and
+`databricks_agentkit.microsoft_agent_framework.memory_tools(actor)`:
 
 ```python
 from databricks_agentkit.langgraph import memory_tools
@@ -978,7 +988,7 @@ see [`cli.md`](cli.md). The tree below is a quick overview.
 agentbricks [-p <profile>] [-o text|json]
   login        [--profile P]
   logout
-  init         [--framework openai|langgraph] [--server agentbricks|custom]
+  init         [--framework langgraph|openai|microsoft-agent-framework] [--server agentbricks|custom]
                [--disable-chat-app]
                [--memory-store NAME] [--session-store NAME]
                [--existing] [--profile P] [directory]
@@ -1041,6 +1051,7 @@ From the existing project, prepare a migration for your coding agent:
 ```sh
 agentbricks init --framework langgraph --existing .
 agentbricks init --framework openai --existing .
+agentbricks init --framework microsoft-agent-framework --existing .
 ```
 
 Before or after the conversion, inspect its progress without changing the repository or contacting
@@ -1078,7 +1089,8 @@ and the two pointer skills once the conversion is done, and keep them out of com
 The skill follows the shared managed-runtime contract for the selected framework, included in new projects and
 migration references:
 [LangGraph](src/databricks_agentbricks/templates/agent-langgraph/AGENTKIT_CONTRACT.md) or
-[OpenAI Agents SDK](src/databricks_agentbricks/templates/agent-openai/AGENTKIT_CONTRACT.md). It explicitly
+[OpenAI Agents SDK](src/databricks_agentbricks/templates/agent-openai/AGENTKIT_CONTRACT.md), or
+[Microsoft Agent Framework](src/databricks_agentbricks/templates/agent-microsoft-agent-framework/AGENTKIT_CONTRACT.md). It explicitly
 handles existing history, custom state and output, recovery, and client/session contracts. For
 LangGraph, switching checkpointers does not migrate old conversations (likewise, the OpenAI Agents
 SDK keeps prior Session transcripts and RunState behind); unresolved transitions require a user
@@ -1086,7 +1098,7 @@ decision.
 
 The reference honors `--disable-chat-app`, `--memory-store`, `--session-store`, and the selected
 profile. These are migration intent; init does not provision resources or change the existing
-application. Migration supports LangGraph and the OpenAI Agents SDK with the managed server (`server = "agentbricks"`);
+application. Migration supports LangGraph, the OpenAI Agents SDK, and Microsoft Agent Framework (Python) with the managed server (`server = "agentbricks"`);
 `--server custom` is not supported for `--existing`.
 
 ## Invoke HTTP endpoints
@@ -1492,7 +1504,8 @@ The local add/review/remove flows and all updated help pages are covered by the 
 (`tools_test.py`, `tools_discovery_test.py`, `cli_test.py`).
 
 In managed-server templates, custom Python tools are code-first. Write them with the framework's native
-decorator in `agent/tools/`: LangGraph uses `@tool`, while OpenAI Agents uses `@function_tool`. The
+decorator in `agent/tools/`: LangGraph and Microsoft Agent Framework use `@tool`, while OpenAI Agents
+uses `@function_tool`. The
 templates auto-discover decorated tools from that package and add them to the agent; there is no CLI
 command or `agent.toml` entry to keep in sync. Customer-managed MCP servers are likewise ordinary
 code in `agent/mcps.py` and are joined with the managed bindings by `mcp_tools(...)` or
@@ -1631,8 +1644,8 @@ again. If submission times out before a message ID is received, ask returns
 `NOT_SUBMITTED` means client setup timed out before sending the question. Query results include
 the first 100 rows, column schema, a truncation indicator, and a deep link to the conversation.
 
-Both framework modules, `databricks_agentkit.langgraph` and `databricks_agentkit.openai`, export
-`genie_tools()`. New managed-server templates (`server = "agentbricks"`) use it automatically for native Genie Agent bindings;
+The framework modules, `databricks_agentkit.langgraph`, `databricks_agentkit.openai`, and
+`databricks_agentkit.microsoft_agent_framework`, export `genie_tools()`. New managed-server templates (`server = "agentbricks"`) use it automatically for native Genie Agent bindings;
 Genie One uses the existing managed MCP helpers. In an existing project with `server = "agentbricks"`, import
 `genie_tools` from your framework module and add `*genie_tools()` to the agent's existing tool list.
 The CLI does not patch existing Python code.

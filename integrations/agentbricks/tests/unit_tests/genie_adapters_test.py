@@ -23,9 +23,16 @@ ATTACHMENT = "d" * 32
 TEMPLATES = pathlib.Path(__file__).parents[2] / "src/databricks_agentbricks/templates"
 
 
-@pytest.fixture(params=["langgraph", "openai"])
+_FRAMEWORK_IMPORTS = {
+    "langgraph": "langchain_core.tools",
+    "openai": "agents",
+    "microsoft-agent-framework": "agent_framework",
+}
+
+
+@pytest.fixture(params=list(_FRAMEWORK_IMPORTS))
 def framework(request):
-    pytest.importorskip("langchain_core.tools" if request.param == "langgraph" else "agents")
+    pytest.importorskip(_FRAMEWORK_IMPORTS[request.param])
     return request.param
 
 
@@ -52,18 +59,25 @@ def _binding(name="sales", space_id=SPACE, auth=None):
 
 
 def _tools(framework):
-    return importlib.import_module(f"databricks_agentkit.{framework}").genie_tools()
+    return importlib.import_module(
+        f"databricks_agentkit.{framework.replace('-', '_')}"
+    ).genie_tools()
 
 
 def _schema(native_tool, framework):
     if framework == "langgraph":
         return native_tool.args_schema.model_json_schema()
+    if framework == "microsoft-agent-framework":
+        return native_tool.parameters()
     return native_tool.params_json_schema
 
 
 async def _invoke(native_tool, arguments, framework):
     if framework == "langgraph":
         return await native_tool.ainvoke(arguments)
+    if framework == "microsoft-agent-framework":
+        [content] = await native_tool.invoke(arguments=arguments)
+        return json.loads(content.text)
     from agents.tool_context import ToolContext
 
     payload = json.dumps(arguments)
@@ -179,9 +193,9 @@ async def test_real_native_ask_invokes_fixed_space(framework, project, sdk, conv
 async def test_native_genie_uses_binding_auth_with_request_resolver(framework, project, sdk):
     project(_binding(auth="user"))
     resolver = MagicMock(return_value=sdk[0])
-    tools = importlib.import_module(f"databricks_agentkit.{framework}").genie_tools(
-        workspace_client_for=resolver
-    )
+    tools = importlib.import_module(
+        f"databricks_agentkit.{framework.replace('-', '_')}"
+    ).genie_tools(workspace_client_for=resolver)
 
     result = await _invoke(tools[0], {"question": "How many?", "conversation_id": None}, framework)
 
@@ -279,19 +293,32 @@ def test_native_tools_ignore_mcp_bindings(framework, project, sdk):
     sdk[1].assert_not_called()
 
 
+_MCP_IMPORTS = {
+    "langgraph": "databricks_langchain",
+    "openai": "databricks_openai.agents",
+    "microsoft-agent-framework": "agent_framework",
+}
+
+
 @pytest.fixture
 def mcp_adapter(framework):
-    pytest.importorskip(
-        "databricks_langchain" if framework == "langgraph" else "databricks_openai.agents"
-    )
-    return importlib.import_module(f"databricks_agentkit.{framework}.mcp")
+    pytest.importorskip(_MCP_IMPORTS[framework])
+    return importlib.import_module(f"databricks_agentkit.{framework.replace('-', '_')}.mcp")
 
 
-def test_mcp_skips_native_bindings_without_credentials(mcp_adapter, project, monkeypatch):
+def _declared_servers(mcp_adapter, framework):
+    if framework == "microsoft-agent-framework":
+        return mcp_adapter.mcp_tools()
+    return mcp_adapter._declared_servers()
+
+
+def test_mcp_skips_native_bindings_without_credentials(
+    framework, mcp_adapter, project, monkeypatch
+):
     project(_binding())
     workspace = MagicMock(side_effect=AssertionError("Native records must not authenticate MCP"))
     monkeypatch.setattr(mcp_adapter, "workspace_client", workspace)
-    assert mcp_adapter._declared_servers() == []
+    assert _declared_servers(mcp_adapter, framework) == []
     workspace.assert_not_called()
 
 
@@ -304,10 +331,15 @@ def test_genie_one_uses_workspace_mcp_url_and_timeout(
         monkeypatch.setattr(
             mcp_adapter, "workspace_headers", lambda: {"x-databricks-workspace-id": "123"}
         )
-    servers = mcp_adapter._declared_servers()
+    servers = _declared_servers(mcp_adapter, framework)
     assert len(servers) == 1
     server = servers[0]
     assert server.name == "workspace_genie"
+    if framework == "microsoft-agent-framework":
+        assert server._auth._workspace is sdk[0]
+        assert mcp_adapter._TIMEOUT_SECONDS == 120
+        assert server.url == "https://example.databricks.com/api/2.0/mcp/genie"
+        return
     assert server.workspace_client is sdk[0]
     if framework == "langgraph":
         connection = server.to_connection_dict()
@@ -365,9 +397,23 @@ assert 'databricks_agentkit.{framework}.genie' not in sys.modules
     assert result.returncode == 0, result.stderr
 
 
+_TEMPLATE_IMPORTS = {
+    "langgraph": "databricks_langchain",
+    "openai": "databricks_openai",
+    "microsoft-agent-framework": "agent_framework",
+}
+
+
+def _stub_agent_framework_template(module, monkeypatch):
+    # Build the Agent's arguments without a gateway client or Session Store.
+    monkeypatch.setattr(module, "_chat_client", MagicMock())
+    monkeypatch.setattr(module, "history_provider", MagicMock())
+    monkeypatch.setattr(module, "Agent", lambda *args, **kwargs: SimpleNamespace(**kwargs))
+
+
 @pytest.mark.asyncio
 async def test_template_includes_native_genie_tools(framework, project, monkeypatch):
-    pytest.importorskip("databricks_langchain" if framework == "langgraph" else "databricks_openai")
+    pytest.importorskip(_TEMPLATE_IMPORTS[framework])
     if framework == "langgraph":
         pytest.importorskip("langchain.agents")
     project(_binding())
@@ -389,6 +435,9 @@ async def test_template_includes_native_genie_tools(framework, project, monkeypa
             monkeypatch.setattr(module, "checkpointer", lambda: None)
             monkeypatch.setattr(module, "create_agent", lambda **kwargs: SimpleNamespace(**kwargs))
             agent = await module.create_agent_graph("user")
+        elif framework == "microsoft-agent-framework":
+            _stub_agent_framework_template(module, monkeypatch)
+            agent = module.create_agent("user", "session")
         else:
             agent = module.create_agent("user")
         assert {"sales_ask", "sales_poll", "sales_query_result"} <= {
@@ -403,7 +452,7 @@ async def test_template_includes_native_genie_tools(framework, project, monkeypa
 
 @pytest.mark.asyncio
 async def test_template_routes_request_client_to_native_genie(framework, project, monkeypatch):
-    pytest.importorskip("databricks_langchain" if framework == "langgraph" else "databricks_openai")
+    pytest.importorskip(_TEMPLATE_IMPORTS[framework])
     if framework == "langgraph":
         pytest.importorskip("langchain.agents")
     project(_binding(auth="user"))
@@ -428,6 +477,9 @@ async def test_template_routes_request_client_to_native_genie(framework, project
             monkeypatch.setattr(module, "checkpointer", lambda: None)
             monkeypatch.setattr(module, "create_agent", lambda **kwargs: SimpleNamespace(**kwargs))
             await module.create_agent_graph("user", workspace_client_for=resolver)
+        elif framework == "microsoft-agent-framework":
+            _stub_agent_framework_template(module, monkeypatch)
+            module.create_agent("user", "session", workspace_client_for=resolver)
         else:
             module.create_agent("user", workspace_client_for=resolver)
         native.assert_called_once_with(workspace_client_for=resolver)

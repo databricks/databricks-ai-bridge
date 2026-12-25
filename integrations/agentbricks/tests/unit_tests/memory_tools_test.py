@@ -106,14 +106,21 @@ class FakeMemoryApi:
         raise AssertionError("memory tools must not fetch the store")
 
 
-@pytest.fixture(params=["langgraph", "openai"])
+_FRAMEWORK_IMPORTS = {
+    "langgraph": "langchain_core.tools",
+    "openai": "agents",
+    "microsoft-agent-framework": "agent_framework",
+}
+
+
+@pytest.fixture(params=list(_FRAMEWORK_IMPORTS))
 def framework(request):
-    pytest.importorskip("langchain_core.tools" if request.param == "langgraph" else "agents")
+    pytest.importorskip(_FRAMEWORK_IMPORTS[request.param])
     return request.param
 
 
 def _module(framework):
-    return importlib.import_module(f"databricks_agentkit.{framework}.memory")
+    return importlib.import_module(f"databricks_agentkit.{framework.replace('-', '_')}.memory")
 
 
 @pytest.fixture
@@ -139,12 +146,17 @@ def _tools(framework, actor="alice", store: Optional[str] = STORE):
 def _schema(native_tool, framework):
     if framework == "langgraph":
         return native_tool.args_schema.model_json_schema()
+    if framework == "microsoft-agent-framework":
+        return native_tool.parameters()
     return native_tool.params_json_schema
 
 
 async def _invoke(native_tool, arguments, framework) -> str:
     if framework == "langgraph":
         return await native_tool.ainvoke(arguments)
+    if framework == "microsoft-agent-framework":
+        [content] = await native_tool.invoke(arguments=arguments)
+        return content.text
     from agents.tool_context import ToolContext
 
     payload = json.dumps(arguments)
@@ -180,7 +192,7 @@ def test_configured_store_returns_four_tools_with_stable_parameters(framework, a
 def test_remember_describes_topic_as_a_short_category(framework, api):
     remember = _tools(framework)["remember"]
 
-    if framework == "langgraph":
+    if framework in ("langgraph", "microsoft-agent-framework"):  # docstring Args in the description
         assert "category" in remember.description
     else:
         topic = _schema(remember, framework)["properties"]["topic"]

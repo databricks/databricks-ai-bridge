@@ -12,6 +12,7 @@ from importlib import resources
 from typing import Any
 
 import pytest
+import tomli
 from click.testing import CliRunner
 
 from databricks_agentbricks.cli import sandbox as sandbox_mod
@@ -841,3 +842,42 @@ def test_add_sandbox_honors_json_output(tmp_path: pathlib.Path):
         "scopes": ["catalog.schema.volume"],
         "status": "added",
     }
+
+
+def test_legacy_add_sandbox_needs_manifest_for_microsoft_agent_framework(tmp_path: pathlib.Path):
+    project, mcps = _project(tmp_path, framework="microsoft-agent-framework")
+    original = mcps.read_text()
+
+    result = CliRunner().invoke(
+        add_sandbox,
+        ["--source", str(project), "--scope", "catalog.schema.volume"],
+        obj=_TextCtx(),
+    )
+
+    assert result.exit_code != 0
+    assert "add-sandbox needs agent.toml for microsoft-agent-framework projects." in result.output
+    assert "agentbricks init --framework microsoft-agent-framework --existing ." in result.output
+    assert mcps.read_text() == original
+
+
+def test_tools_add_sandbox_on_fresh_microsoft_agent_framework_scaffold(tmp_path: pathlib.Path):
+    from databricks_agentbricks.cli.app import agentbricks
+
+    project = tmp_path / "maf"
+    init = CliRunner().invoke(
+        agentbricks, ["init", "--framework", "microsoft-agent-framework", str(project)]
+    )
+    assert init.exit_code == 0, init.output
+
+    result = CliRunner().invoke(
+        agentbricks,
+        ["tools", "add", "sandbox", "--source", str(project)],
+    )
+
+    assert result.exit_code == 0, result.output
+    records = tool_manifest.parse_tools(
+        tomli.loads((project / "agent.toml").read_text()),
+        expected_framework="microsoft-agent-framework",
+    )
+    [record] = records
+    assert record.kind == "sandbox"
