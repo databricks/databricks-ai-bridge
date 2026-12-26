@@ -262,12 +262,12 @@ async def test_tools_build_the_store_once_without_fetching_it(framework, api):
     assert len(api.clients_built) == 1
 
 
-@pytest.mark.parametrize("framework", ["google-adk"])
+# indirect: route through the ``framework`` fixture so it skips when google-adk isn't installed.
+@pytest.mark.parametrize("framework", ["google-adk"], indirect=True)
 @pytest.mark.asyncio
 async def test_google_adk_memory_calls_run_off_the_event_loop(framework, api, monkeypatch):
     import threading
 
-    pytest.importorskip("google.adk")
     threads: list[int] = []
     build = _module(framework).workspace_client
     monkeypatch.setattr(
