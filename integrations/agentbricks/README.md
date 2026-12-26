@@ -27,8 +27,8 @@ invocation protocol to design yourself. Bring your own agent, or start from a te
 ![Deployment: from a blank directory to a running service](docs/deployment.svg)
 
 - **Agent project** - `agentbricks init` scaffolds a deployable project from a framework template
-  (LangGraph, OpenAI Agents, or Microsoft Agent Framework) with the runtime, tests, and an optional chat UI wired up; you edit
-  the application code (model, tools, prompts).
+  (LangGraph, OpenAI Agents, or Microsoft Agent Framework) with the runtime, tests, and an
+  optional chat UI wired up; you edit the application code (model, tools, prompts).
 - **`agent.toml`** - the declarative source of truth for the Databricks-managed infrastructure your
   agent depends on: tool bindings (data sandbox, managed MCP services, Unity Catalog functions),
   memory, session, and durability resources, and the model services and Prompt Registry prompts
@@ -1088,7 +1088,7 @@ and the two pointer skills once the conversion is done, and keep them out of com
 
 The skill follows the shared managed-runtime contract for the selected framework, included in new projects and
 migration references:
-[LangGraph](src/databricks_agentbricks/templates/agent-langgraph/AGENTKIT_CONTRACT.md) or
+[LangGraph](src/databricks_agentbricks/templates/agent-langgraph/AGENTKIT_CONTRACT.md),
 [OpenAI Agents SDK](src/databricks_agentbricks/templates/agent-openai/AGENTKIT_CONTRACT.md), or
 [Microsoft Agent Framework](src/databricks_agentbricks/templates/agent-microsoft-agent-framework/AGENTKIT_CONTRACT.md). It explicitly
 handles existing history, custom state and output, recovery, and client/session contracts. For
