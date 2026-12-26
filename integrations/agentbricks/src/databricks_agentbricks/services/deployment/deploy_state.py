@@ -20,6 +20,7 @@ be tested without real processes or waiting.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import pathlib
@@ -98,19 +99,34 @@ def write_state(path: pathlib.Path, state: dict[str, Any]) -> None:
         raise
 
 
+# What msvcrt.locking raises while another process holds the region: LK_LOCK gives up after about
+# 10 s with EDEADLOCK, and some Windows versions report EACCES instead.
+_WINDOWS_LOCK_HELD_ERRNOS = frozenset({errno.EACCES, getattr(errno, "EDEADLOCK", errno.EDEADLK)})
+
+
 def _lock_exclusive(handle: Any) -> bool:
-    """Lock ``handle``'s file for this process; False where the filesystem can't lock files."""
-    try:
-        if sys.platform == "win32":
-            import msvcrt
+    """Lock ``handle``'s file for this process, waiting while another process holds it.
 
+    Returns False only where the filesystem can't lock files. A lock another process holds is
+    waited out, never treated as unsupported, so two deploys can't both enter the check-and-claim.
+    """
+    if sys.platform == "win32":
+        import msvcrt
+
+        while True:
             handle.seek(0)
-            # LK_LOCK retries for about 10 s, far longer than any holder keeps the lock.
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            except OSError as e:
+                if e.errno in _WINDOWS_LOCK_HELD_ERRNOS:
+                    continue
+                return False
+            return True
+    import fcntl
 
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    try:
+        # LOCK_EX blocks while another process holds the lock, so an error here means no locking.
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
     except OSError:
         return False
     return True

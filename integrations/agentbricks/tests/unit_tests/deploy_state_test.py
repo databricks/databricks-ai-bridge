@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import pathlib
@@ -311,6 +312,44 @@ def test_claim_lock_on_windows_locks_and_unlocks_the_first_byte(
     with deploy_state._claim_lock(deploy_state.state_path(tmp_path, "agent-bricks-x")):
         assert calls == [(fake.LK_LOCK, 1, 0)]
     assert calls == [(fake.LK_LOCK, 1, 0), (fake.LK_UNLCK, 1, 0)]
+
+
+def test_claim_lock_on_windows_waits_out_a_lock_another_process_holds(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+):
+    held = [getattr(errno, "EDEADLOCK", errno.EDEADLK), errno.EACCES]
+    calls: list[int] = []
+
+    def locking(fd: int, mode: int, nbytes: int) -> None:
+        calls.append(mode)
+        if mode == fake.LK_LOCK and held:
+            raise OSError(held.pop(0), "locking violation")
+
+    fake = types.SimpleNamespace(LK_LOCK=1, LK_UNLCK=0, locking=locking)
+    monkeypatch.setattr(deploy_state.sys, "platform", "win32")
+    monkeypatch.setitem(sys.modules, "msvcrt", fake)
+
+    with deploy_state._claim_lock(deploy_state.state_path(tmp_path, "agent-bricks-x")):
+        assert calls == [fake.LK_LOCK] * 3
+    assert calls == [fake.LK_LOCK] * 3 + [fake.LK_UNLCK]
+
+
+def test_claim_lock_on_windows_goes_ahead_unlocked_where_files_cannot_be_locked(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+):
+    calls: list[int] = []
+
+    def locking(fd: int, mode: int, nbytes: int) -> None:
+        calls.append(mode)
+        raise OSError(errno.EINVAL, "invalid argument")
+
+    fake = types.SimpleNamespace(LK_LOCK=1, LK_UNLCK=0, locking=locking)
+    monkeypatch.setattr(deploy_state.sys, "platform", "win32")
+    monkeypatch.setitem(sys.modules, "msvcrt", fake)
+
+    with deploy_state._claim_lock(deploy_state.state_path(tmp_path, "agent-bricks-x")):
+        assert calls == [fake.LK_LOCK]
+    assert calls == [fake.LK_LOCK]
 
 
 def test_claim_is_not_blocked_by_a_leftover_lock_file(tmp_path: pathlib.Path):
