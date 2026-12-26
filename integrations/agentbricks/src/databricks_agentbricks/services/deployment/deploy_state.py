@@ -27,10 +27,10 @@ import sys
 import tempfile
 import time
 from collections import deque
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from typing import Any, Callable, Literal, Optional
+from typing import Any, Callable, Iterator, Literal, Optional
 
 from databricks_agentbricks.clients.workspace_identity import WorkspaceIdentity
 from databricks_agentbricks.diagnostics import operation_uuid
@@ -96,6 +96,48 @@ def write_state(path: pathlib.Path, state: dict[str, Any]) -> None:
     except BaseException:
         pathlib.Path(tmp).unlink(missing_ok=True)
         raise
+
+
+def _lock_exclusive(handle: Any) -> bool:
+    """Lock ``handle``'s file for this process; False where the filesystem can't lock files."""
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            handle.seek(0)
+            # LK_LOCK retries for about 10 s, far longer than any holder keeps the lock.
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    except OSError:
+        return False
+    return True
+
+
+@contextmanager
+def _claim_lock(path: pathlib.Path) -> Iterator[None]:
+    """Hold the lock that makes checking and claiming ``path`` one step across processes.
+
+    An OS lock on a file beside the state file: the OS frees it when its holder exits, even by a
+    crash, so a leftover lock file never blocks a later deploy. The file itself is left in place.
+    Where the lock can't be taken (a filesystem without file locks), the claim goes ahead unlocked,
+    as the check did before claims existed, rather than blocking every deploy.
+    """
+    lock = path.with_name(f"{path.name}.lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with lock.open("a+b") as handle:
+        locked = _lock_exclusive(handle)
+        try:
+            yield
+        finally:
+            # flock is released when the file closes; Windows wants the region unlocked first.
+            if locked and sys.platform == "win32":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def pid_alive(pid: Any) -> bool:
@@ -172,8 +214,21 @@ def running_deploy(
     ``own_pid`` excludes the caller itself: a background deploy finds the record its parent wrote
     for it, naming its own pid, and must not refuse itself.
     """
-    state = read_state(path)
-    if state is None or state.get("pid") == (os.getpid() if own_pid is None else own_pid):
+    own = os.getpid() if own_pid is None else own_pid
+    return other_running(
+        read_state(path), now=now, is_own=lambda state: state.get("pid") == own, is_alive=is_alive
+    )
+
+
+def other_running(
+    state: Optional[dict[str, Any]],
+    *,
+    now: float,
+    is_own: Callable[[dict[str, Any]], bool],
+    is_alive: Callable[[Any], bool] = pid_alive,
+) -> Optional[dict[str, Any]]:
+    """``state`` when it records a deploy other than the caller's that is still running."""
+    if state is None or is_own(state):
         return None
     state = resolve_state(state, now=now, is_alive=is_alive)
     return state if state.get("status") == RUNNING else None
@@ -226,13 +281,15 @@ def record_background_start(
     """Record a just-spawned background deploy as running, before its process records anything.
 
     Written by the parent so `deployments wait` finds a ``running`` record the moment
-    `deploy --no-wait` returns. Skipped if the child already recorded itself (it started first).
+    `deploy --no-wait` returns, replacing the parent's own claim. Skipped if the child already
+    recorded itself (it started first).
     The log is recorded as an absolute path, so a `deployments wait` run from another directory
     still finds it. Returns the state file's path.
     """
     path = state_path(source_dir, app)
     previous = read_state(path) or {}
-    if previous.get("pid") != pid:
+    # Only the child's own record names a log; the parent's claim never does.
+    if previous.get("pid") != pid or previous.get("log") is None:
         stamp = timestamp(now)
         write_state(
             path,
@@ -274,6 +331,59 @@ class DeployStateTracker:
         self._clock = clock
         self._path: Optional[pathlib.Path] = None
         self._state: dict[str, Any] = {}
+        # What the state file held before :meth:`claim`, for :meth:`release`.
+        self._before_claim: Optional[dict[str, Any]] = None
+
+    def _is_own(self, state: dict[str, Any]) -> bool:
+        """Whether ``state`` records this deploy: the same operation, or this process.
+
+        A background deploy shares its `--no-wait` parent's operation id, so the record the parent
+        claimed for it is its own. A record without an operation id falls back to the pid.
+        """
+        recorded = state.get("operation_id")
+        if self._operation_id is not None and recorded is not None:
+            return recorded == self._operation_id
+        return state.get("pid") == self._pid
+
+    def claim(self, source_dir: pathlib.Path, app: str) -> Optional[dict[str, Any]]:
+        """Record this deploy of ``app`` as running, unless another live deploy already is.
+
+        Returns that other deploy's record, writing nothing, or None once this deploy holds the
+        record. The check and the write happen under one lock, so of two deploys started at the
+        same moment exactly one claims the app and the other is refused.
+        """
+        path = state_path(source_dir, app)
+        with _claim_lock(path):
+            previous = read_state(path)
+            running = other_running(previous, now=self._clock(), is_own=self._is_own)
+            if running is not None:
+                return running
+            self._before_claim = previous
+            self.start(source_dir, app)
+        return None
+
+    def release(self, error: Optional[str] = None) -> None:
+        """Undo a claim whose deploy stopped before it began: put back the record it replaced.
+
+        A deploy refused in preflight then leaves no record behind that `deployments wait` would
+        report as a crash. A background child took over its parent's record of this same deploy,
+        so it records ``error`` as the deploy's outcome instead. Does nothing once another process
+        has replaced the claim.
+        """
+        path = self._path
+        if path is None:
+            return
+        if self._before_claim is not None and self._is_own(self._before_claim):
+            self.failed(error or EXITED_UNEXPECTEDLY)
+            return
+        with _claim_lock(path):
+            current = read_state(path)
+            if current is not None and current.get("pid") == self._pid:
+                if self._before_claim is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    write_state(path, self._before_claim)
+        self._path = None
 
     def start(self, source_dir: pathlib.Path, app: str) -> None:
         """Begin recording a deploy of ``app``.
@@ -283,7 +393,7 @@ class DeployStateTracker:
         self._path = state_path(source_dir, app)
         now = timestamp(self._clock())
         previous = read_state(self._path) or {}
-        inherited = previous.get("pid") == self._pid and previous.get("status") == RUNNING
+        inherited = self._is_own(previous) and previous.get("status") == RUNNING
         self._state = _running_state(
             app,
             pid=self._pid,

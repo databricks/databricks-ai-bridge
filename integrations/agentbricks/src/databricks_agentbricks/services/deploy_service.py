@@ -1029,20 +1029,41 @@ class DeployService:
         """Validate the project and plan request-user auth before resource provisioning.
 
         These are the quick, synchronous checks `deploy --no-wait` runs in the foreground. A deploy
-        of the same App still running from this project is refused before anything changes.
+        of the same App still running from this project is refused before anything changes. With a
+        state tracker, this deploy claims the App's state file first, so a deploy started at the same
+        moment is refused too; if a later check fails, the claim is released.
         """
         source_dir = pathlib.Path(request.source)
         # Deploy never writes a new app.yaml: without a usable one the App could never start.
         AppManifest.require_deployable(source_dir)
         resolved = self._resolve_deployment(source_dir, request.name)
-        running = deploy_state.running_deploy(
-            deploy_state.state_path(source_dir, resolved.name), now=self._clock()
-        )
+        tracker = self._state_tracker
+        if tracker is not None:
+            running = tracker.claim(source_dir, resolved.name)
+        else:
+            running = deploy_state.running_deploy(
+                deploy_state.state_path(source_dir, resolved.name), now=self._clock()
+            )
         if running is not None:
             raise AgentCliError(
                 f"A deploy of {resolved.name} is already running (pid {running.get('pid')}).",
                 hint=f"run `agentbricks deployments wait {resolved.name}`",
             )
+        try:
+            return self._prepare_claimed(request, source_dir, resolved)
+        except BaseException as exc:
+            self.release_claim(_error_text(exc))
+            raise
+
+    def release_claim(self, error: Optional[str] = None) -> None:
+        """Release this deploy's claim on the App's state file when it stops before deploying."""
+        if self._state_tracker is not None:
+            self._state_tracker.release(error)
+
+    def _prepare_claimed(
+        self, request: DeployRequest, source_dir: pathlib.Path, resolved: _ResolvedDeployment
+    ) -> PreparedDeployment:
+        """The rest of :meth:`prepare`, once no other deploy of the App is running."""
         agent_project = resolved.agent_project
         origins_changed = False
         if request.allowed_origins is not None:

@@ -5,6 +5,10 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import sys
+import threading
+import time
+import types
 from contextlib import nullcontext
 from unittest import mock
 
@@ -154,6 +158,167 @@ def test_record_background_start_does_not_overwrite_a_child_that_already_started
     state = deploy_state.read_state(deploy_state.state_path(tmp_path, "agent-bricks-x"))
     assert state is not None
     assert state["phase"] == "Reconciling Runtime Store"
+
+
+_OPERATION = "0f8fad5b-d9cb-469f-a165-70867728950e"
+_OTHER_OPERATION = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+
+
+def _live_record(tmp_path: pathlib.Path, *, operation_id: str = _OTHER_OPERATION) -> dict:
+    record = {
+        "operation_id": operation_id,
+        "pid": os.getppid(),  # a live process that isn't this one
+        "status": "running",
+        "started_at": deploy_state.timestamp(_T0),
+        "phase_started_at": deploy_state.timestamp(time.time()),
+    }
+    deploy_state.write_state(deploy_state.state_path(tmp_path, "agent-bricks-x"), record)
+    return record
+
+
+def _claimer(**kwargs) -> DeployStateTracker:
+    return DeployStateTracker(result_payload=lambda result: {}, **kwargs)
+
+
+def test_claim_refuses_another_live_deploy_and_writes_nothing(tmp_path: pathlib.Path):
+    record = _live_record(tmp_path)
+
+    running = _claimer(pid=os.getpid(), operation_id=_OPERATION).claim(tmp_path, "agent-bricks-x")
+
+    assert running == record
+    assert deploy_state.read_state(deploy_state.state_path(tmp_path, "agent-bricks-x")) == record
+
+
+def test_second_claim_is_refused_once_the_first_holds_the_record(tmp_path: pathlib.Path):
+    first = _claimer(pid=os.getppid(), operation_id=_OPERATION)
+    second = _claimer(pid=os.getpid(), operation_id=_OTHER_OPERATION)
+
+    assert first.claim(tmp_path, "agent-bricks-x") is None
+    running = second.claim(tmp_path, "agent-bricks-x")
+
+    assert running is not None
+    assert running["pid"] == os.getppid()
+
+
+def test_background_child_claims_the_record_its_parent_claimed_for_it(tmp_path: pathlib.Path):
+    _live_record(tmp_path, operation_id=_OPERATION)
+    child = _claimer(background=True, pid=os.getpid(), operation_id=_OPERATION)
+
+    assert child.claim(tmp_path, "agent-bricks-x") is None
+
+    state = deploy_state.read_state(deploy_state.state_path(tmp_path, "agent-bricks-x"))
+    assert state is not None
+    assert (state["pid"], state["operation_id"]) == (os.getpid(), _OPERATION)
+    assert state["started_at"] == deploy_state.timestamp(_T0)
+    assert state["log"] == str(deploy_state.log_path(tmp_path, "agent-bricks-x"))
+
+
+def test_release_puts_back_the_record_the_claim_replaced(tmp_path: pathlib.Path):
+    path = deploy_state.state_path(tmp_path, "agent-bricks-x")
+    finished = {"pid": 7, "status": "succeeded", "result": {"url": "https://agent.example"}}
+    deploy_state.write_state(path, finished)
+    tracker = _claimer(pid=os.getpid())
+
+    assert tracker.claim(tmp_path, "agent-bricks-x") is None
+    tracker.release()
+
+    assert deploy_state.read_state(path) == finished
+
+
+def test_release_removes_a_claim_that_replaced_nothing(tmp_path: pathlib.Path):
+    tracker = _claimer(pid=os.getpid())
+    tracker.claim(tmp_path, "agent-bricks-x")
+
+    tracker.release()
+
+    assert not deploy_state.state_path(tmp_path, "agent-bricks-x").exists()
+
+
+def test_release_keeps_a_record_another_process_wrote_since(tmp_path: pathlib.Path):
+    tracker = _claimer(pid=os.getpid(), operation_id=_OPERATION)
+    tracker.claim(tmp_path, "agent-bricks-x")
+    deploy_state.record_background_start(
+        tmp_path, "agent-bricks-x", pid=4242, now=_T0, operation_id=_OPERATION
+    )
+
+    tracker.release()
+
+    state = deploy_state.read_state(deploy_state.state_path(tmp_path, "agent-bricks-x"))
+    assert state is not None
+    assert state["pid"] == 4242
+
+
+def test_background_child_records_its_own_preflight_failure(tmp_path: pathlib.Path):
+    _live_record(tmp_path, operation_id=_OPERATION)
+    child = _claimer(background=True, pid=os.getpid(), operation_id=_OPERATION)
+    child.claim(tmp_path, "agent-bricks-x")
+
+    child.release("app.yaml has a placeholder command")
+
+    state = deploy_state.read_state(deploy_state.state_path(tmp_path, "agent-bricks-x"))
+    assert state is not None
+    assert (state["status"], state["error"]) == ("failed", "app.yaml has a placeholder command")
+
+
+def test_claim_waits_for_a_claim_in_progress_and_then_sees_it(tmp_path: pathlib.Path):
+    path = deploy_state.state_path(tmp_path, "agent-bricks-x")
+    results: list = []
+    claimer = threading.Thread(
+        target=lambda: results.append(_claimer(pid=os.getpid()).claim(tmp_path, "agent-bricks-x"))
+    )
+
+    with deploy_state._claim_lock(path):
+        claimer.start()
+        claimer.join(timeout=0.3)
+        assert claimer.is_alive()  # blocked on the lock, so it hasn't checked the record yet
+        record = _live_record(tmp_path)
+    claimer.join(timeout=5)
+
+    assert results == [record]
+
+
+def test_claim_refuses_another_deploy_in_the_same_process(tmp_path: pathlib.Path):
+    first = _claimer(pid=os.getpid(), operation_id=_OPERATION)
+    second = _claimer(pid=os.getpid(), operation_id=_OTHER_OPERATION)
+
+    assert first.claim(tmp_path, "agent-bricks-x") is None
+    running = second.claim(tmp_path, "agent-bricks-x")
+
+    assert running is not None
+    assert running["operation_id"] == _OPERATION
+
+
+def test_claim_goes_ahead_where_files_cannot_be_locked(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(deploy_state, "_lock_exclusive", lambda handle: False)
+
+    assert _claimer(pid=os.getpid()).claim(tmp_path, "agent-bricks-x") is None
+
+
+def test_claim_lock_on_windows_locks_and_unlocks_the_first_byte(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+):
+    calls: list[tuple[int, int, int]] = []
+
+    def locking(fd: int, mode: int, nbytes: int) -> None:
+        calls.append((mode, nbytes, os.lseek(fd, 0, os.SEEK_CUR)))
+
+    fake = types.SimpleNamespace(LK_LOCK=1, LK_UNLCK=0, locking=locking)
+    monkeypatch.setattr(deploy_state.sys, "platform", "win32")
+    monkeypatch.setitem(sys.modules, "msvcrt", fake)
+
+    with deploy_state._claim_lock(deploy_state.state_path(tmp_path, "agent-bricks-x")):
+        assert calls == [(fake.LK_LOCK, 1, 0)]
+    assert calls == [(fake.LK_LOCK, 1, 0), (fake.LK_UNLCK, 1, 0)]
+
+
+def test_claim_is_not_blocked_by_a_leftover_lock_file(tmp_path: pathlib.Path):
+    lock = tmp_path / ".agentbricks" / "deploy-agent-bricks-x.json.lock"
+    lock.parent.mkdir(parents=True)
+    lock.touch()
+
+    assert _claimer(pid=os.getpid()).claim(tmp_path, "agent-bricks-x") is None
 
 
 def test_atomic_write_cleans_up_when_serialization_fails(tmp_path: pathlib.Path):

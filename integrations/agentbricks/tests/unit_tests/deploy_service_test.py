@@ -1819,6 +1819,64 @@ def test_prepare_refuses_a_running_deploy_before_any_change(
     assert deployment_fixture.project.deployment_name is None
 
 
+def test_prepare_refuses_a_deploy_started_at_the_same_moment(
+    deployment_fixture, tmp_path: pathlib.Path
+):
+    # Two deploys that both pass the "already running?" check before either records itself must not
+    # both go ahead: the first claims the state file before its slow workspace checks.
+    clock = _Clock()
+    first = _service_with(
+        deployment_fixture,
+        clock,
+        state_tracker=DeployStateTracker(result_payload=lambda result: {}, pid=os.getppid()),
+    )
+    second = _service_with(
+        deployment_fixture,
+        clock,
+        state_tracker=DeployStateTracker(result_payload=lambda result: {}, pid=os.getpid()),
+    )
+    planned = deployment_fixture.app.prepare_app_auth.return_value
+    refusals: list[AgentCliError] = []
+
+    def second_deploy_starts_meanwhile(*args, **kwargs):
+        deployment_fixture.app.prepare_app_auth.side_effect = None
+        try:
+            second.prepare(_request(tmp_path))
+        except AgentCliError as exc:
+            refusals.append(exc)
+        return planned
+
+    deployment_fixture.app.prepare_app_auth.side_effect = second_deploy_starts_meanwhile
+
+    first.prepare(_request(tmp_path))
+
+    assert [str(exc) for exc in refusals] == [
+        f"A deploy of agent-bricks-demo is already running (pid {os.getppid()})."
+    ]
+    state = deploy_state.read_state(deploy_state.state_path(tmp_path, "agent-bricks-demo"))
+    assert state is not None
+    assert (state["pid"], state["status"]) == (os.getppid(), "running")
+
+
+def test_prepare_that_fails_after_claiming_puts_back_the_previous_record(
+    deployment_fixture, tmp_path: pathlib.Path
+):
+    path = deploy_state.state_path(tmp_path, "agent-bricks-demo")
+    previous = {"status": "succeeded", "result": {"url": "https://demo.example"}}
+    deploy_state.write_state(path, previous)
+    deployment_fixture.app.prepare_app_auth.side_effect = AgentCliError("scope check failed")
+    service = _service_with(
+        deployment_fixture,
+        _Clock(),
+        state_tracker=DeployStateTracker(result_payload=lambda result: {}),
+    )
+
+    with pytest.raises(AgentCliError, match="scope check failed"):
+        service.prepare(_request(tmp_path))
+
+    assert deploy_state.read_state(path) == previous
+
+
 def test_wait_follows_the_local_record_until_it_succeeds(deployment_fixture, tmp_path):
     path = deploy_state.state_path(tmp_path, "agent-bricks-demo")
     start = 1_800_000_000.0
