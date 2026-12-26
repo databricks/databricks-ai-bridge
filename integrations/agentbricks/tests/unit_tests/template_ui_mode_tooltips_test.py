@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 UI_ROOT = Path(__file__).parents[2] / "src/databricks_agentbricks/templates/ui"
-TEMPLATES = ["agent-openai", "agent-langgraph"]
+TEMPLATES = ["agent-openai", "agent-langgraph", "agent-google-adk"]
 EXPECTED_TIPS = {
     "streaming": "Shows the answer as it's generated.",
     "background": "Runs on the server, even if you close the tab.",
@@ -79,7 +79,7 @@ def test_mode_tooltip_copy_is_one_short_line(template):
 
 
 def test_mode_tooltips_match_across_templates():
-    assert _tips("agent-openai") == _tips("agent-langgraph")
+    assert _tips("agent-openai") == _tips("agent-langgraph") == _tips("agent-google-adk")
     styles = [(UI_ROOT / name / "ui/styles.css").read_text() for name in TEMPLATES]
     assert styles[0] == styles[1]
 

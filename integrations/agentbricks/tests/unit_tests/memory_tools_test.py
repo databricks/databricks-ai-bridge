@@ -106,14 +106,21 @@ class FakeMemoryApi:
         raise AssertionError("memory tools must not fetch the store")
 
 
-@pytest.fixture(params=["langgraph", "openai"])
+_FRAMEWORK_IMPORTS = {
+    "langgraph": "langchain_core.tools",
+    "openai": "agents",
+    "google-adk": "google.adk",
+}
+
+
+@pytest.fixture(params=["langgraph", "openai", "google-adk"])
 def framework(request):
-    pytest.importorskip("langchain_core.tools" if request.param == "langgraph" else "agents")
+    pytest.importorskip(_FRAMEWORK_IMPORTS[request.param])
     return request.param
 
 
 def _module(framework):
-    return importlib.import_module(f"databricks_agentkit.{framework}.memory")
+    return importlib.import_module(f"databricks_agentkit.{framework.replace('-', '_')}.memory")
 
 
 @pytest.fixture
@@ -139,12 +146,19 @@ def _tools(framework, actor="alice", store: Optional[str] = STORE):
 def _schema(native_tool, framework):
     if framework == "langgraph":
         return native_tool.args_schema.model_json_schema()
+    if framework == "google-adk":
+        declaration = native_tool._get_declaration()
+        if declaration.parameters_json_schema is not None:
+            return declaration.parameters_json_schema
+        return declaration.parameters.model_dump(mode="json", exclude_none=True)
     return native_tool.params_json_schema
 
 
 async def _invoke(native_tool, arguments, framework) -> str:
     if framework == "langgraph":
         return await native_tool.ainvoke(arguments)
+    if framework == "google-adk":
+        return await native_tool.run_async(args=arguments, tool_context=None)
     from agents.tool_context import ToolContext
 
     payload = json.dumps(arguments)
@@ -180,7 +194,8 @@ def test_configured_store_returns_four_tools_with_stable_parameters(framework, a
 def test_remember_describes_topic_as_a_short_category(framework, api):
     remember = _tools(framework)["remember"]
 
-    if framework == "langgraph":
+    if framework in ("langgraph", "google-adk"):
+        # Both put the whole docstring, Args included, in the tool description.
         assert "category" in remember.description
     else:
         topic = _schema(remember, framework)["properties"]["topic"]
@@ -245,6 +260,25 @@ async def test_tools_build_the_store_once_without_fetching_it(framework, api):
     await _invoke(tools["recall"], {"query": "one"}, framework)
 
     assert len(api.clients_built) == 1
+
+
+# indirect: route through the ``framework`` fixture so it skips when google-adk isn't installed.
+@pytest.mark.parametrize("framework", ["google-adk"], indirect=True)
+@pytest.mark.asyncio
+async def test_google_adk_memory_calls_run_off_the_event_loop(framework, api, monkeypatch):
+    import threading
+
+    threads: list[int] = []
+    build = _module(framework).workspace_client
+    monkeypatch.setattr(
+        _module(framework),
+        "workspace_client",
+        lambda: threads.append(threading.get_ident()) or build(),
+    )
+
+    await _invoke(_tools(framework)["remember"], {"fact": "One.", "topic": "a"}, framework)
+
+    assert threads and threads[0] != threading.get_ident()
 
 
 @pytest.mark.asyncio
