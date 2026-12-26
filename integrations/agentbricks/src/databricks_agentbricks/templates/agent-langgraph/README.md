@@ -168,8 +168,11 @@ Use `agentbricks init --framework langgraph --disable-chat-app` for API-only out
   eval set with `agentbricks experimental models upgrade`. These commands are experimental, so
   their flags may change between releases.
 
+Deploy from the project directory. With no NAME, `agentbricks deploy` uses the deployment name
+`agentbricks init` recorded in `agent.toml`:
+
 ```bash
-agentbricks --profile <profile> deploy agent-langgraph --source .
+agentbricks --profile <profile> deploy
 ```
 
 When deployment provisions a dedicated Runtime Store, only the app-owned

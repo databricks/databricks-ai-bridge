@@ -26,6 +26,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import pathlib
+import shlex
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -67,6 +68,7 @@ from databricks_agentbricks.services.deployment.names import (
     _MAX_DEPLOYMENT_NAME_LEN,
     DeploymentName,
     _prefixed_name,
+    base_name_problem,
     fit_base_name,
     name_budget_hint,
 )
@@ -1015,9 +1017,28 @@ class DeployService:
         name = _prefixed_name(base_name)
         if len(name) > _MAX_DEPLOYMENT_NAME_LEN:
             # Same check DeploymentName makes, but the hint can name the deploy command that fixes it.
+            suggestion = f"agentbricks deploy {fit_base_name(base_name)}"
+            recorded = agent_project.deployment_name if agent_project is not None else None
+            if (
+                requested_name is not None
+                and recorded
+                and recorded != base_name
+                and base_name_problem(recorded) is None
+            ):
+                # A NAME copied from a template or doc overrides a recorded name that already fits.
+                source_args = (
+                    ""
+                    if source_dir.resolve() == pathlib.Path.cwd().resolve()
+                    else f" --source {shlex.quote(str(source_dir))}"
+                )
+                suggestion = (
+                    f"`agentbricks deploy{source_args}`, which deploys as {_prefixed_name(recorded)} "
+                    f"(the name recorded in agent.toml), or "
+                    f"`agentbricks deploy {fit_base_name(base_name)}{source_args}`"
+                )
             raise AgentCliError(
                 f"Deployment name {name!r} is too long ({len(name)} > {_MAX_DEPLOYMENT_NAME_LEN}).",
-                hint=name_budget_hint(f"agentbricks deploy {fit_base_name(base_name)}"),
+                hint=name_budget_hint(suggestion),
             )
         return _ResolvedDeployment(
             agent_project=agent_project,

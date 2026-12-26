@@ -19,4 +19,5 @@ curl -sS http://localhost:8000/invocations \
 ```
 
 Edit `runtime/main.py` to define your own HTTP contract. Edit `agent/agent.py` to change the model
-or agent behavior. Deploy with `agentbricks --profile <profile> deploy custom-agent-langgraph`.
+or agent behavior. Deploy from the project directory with `agentbricks --profile <profile> deploy`,
+which uses the deployment name `agentbricks init` recorded in `agent.toml`.
