@@ -1431,6 +1431,11 @@ function renderSessionTranscript(items) {
     const storedRole = String(data.role || data.type || "").toLowerCase();
     const content = extractText(data.content ?? data);
     const reasoning = extractReasoning(data) || extractReasoning(data.content);
+    // A saved function call is an assistant item with no text; show it as the live path does.
+    if (data.tool_calls?.length && !content && !reasoning) {
+      appendMessage("tool", toolSummary(data), "Tool request");
+      continue;
+    }
     if (!content && !reasoning) continue;
     if (storedRole === "human_decision") {
       appendMessage("system", content, "Human decision");
@@ -1444,6 +1449,9 @@ function renderSessionTranscript(items) {
       role === "user" ? "You" : role === "assistant" ? "Agent" : role === "tool" ? "Tool result" : "System",
     );
     if (role === "assistant") renderReasoning(message.text, reasoning);
+    if (role === "assistant" && data.tool_calls?.length) {
+      appendMessage("tool", toolSummary(data), "Tool request");
+    }
   }
 }
 
