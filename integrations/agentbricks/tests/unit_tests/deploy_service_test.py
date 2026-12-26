@@ -470,6 +470,55 @@ def test_too_long_name_fails_before_auth_or_client_with_a_suggestion(
     deployment_fixture.provider.get.assert_not_called()
 
 
+def test_too_long_name_over_a_recorded_name_suggests_the_bare_deploy(
+    deployment_fixture, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+):
+    # A NAME copied from a template overrides the recorded name, which may already fit.
+    deployment_fixture.project.set_deployment_name("abcx-demo")
+    deployment_fixture.resolver.resolve_deployment_name.return_value = "custom-agent-langgraph"
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(AgentCliError, match=r"too long \(35 > 30\)") as excinfo:
+        deployment_fixture.service.deploy(_request(tmp_path, name="custom-agent-langgraph"))
+
+    assert excinfo.value.hint.endswith(
+        "Try: `agentbricks deploy`, which deploys as agent-bricks-abcx-demo (the name recorded "
+        f"in agent.toml), or `agentbricks deploy {fit_base_name('custom-agent-langgraph')}`"
+    )
+    deployment_fixture.app.prepare_app_auth.assert_not_called()
+
+
+def test_too_long_name_hint_keeps_a_source_outside_the_current_directory(
+    deployment_fixture, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+):
+    deployment_fixture.project.set_deployment_name("abcx-demo")
+    deployment_fixture.resolver.resolve_deployment_name.return_value = "custom-agent-langgraph"
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    with pytest.raises(AgentCliError, match="too long") as excinfo:
+        deployment_fixture.service.deploy(_request(tmp_path, name="custom-agent-langgraph"))
+
+    assert f"`agentbricks deploy --source {tmp_path}`, which deploys as agent-bricks-abcx-demo" in (
+        excinfo.value.hint
+    )
+
+
+def test_too_long_name_skips_a_recorded_name_that_does_not_fit(
+    deployment_fixture, tmp_path: pathlib.Path
+):
+    deployment_fixture.project.set_deployment_name("another-name-too-long")
+    deployment_fixture.resolver.resolve_deployment_name.return_value = "custom-agent-langgraph"
+
+    with pytest.raises(AgentCliError, match="too long") as excinfo:
+        deployment_fixture.service.deploy(_request(tmp_path, name="custom-agent-langgraph"))
+
+    assert excinfo.value.hint.endswith(
+        f"Try: agentbricks deploy {fit_base_name('custom-agent-langgraph')}"
+    )
+
+
 def test_preflight_managed_tool_failure_is_before_workspace_client(
     deployment_fixture, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ):
