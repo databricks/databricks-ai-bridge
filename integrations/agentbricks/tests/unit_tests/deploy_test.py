@@ -671,6 +671,20 @@ def test_project_resolver_requires_a_name_when_manifest_has_none(tmp_path: pathl
         ProjectResolver().resolve_deployment_name(project, None)
 
 
+def test_project_resolver_names_the_missing_manifest(tmp_path: pathlib.Path):
+    with pytest.raises(AgentCliError, match="no agent.toml was found") as excinfo:
+        ProjectResolver().resolve_deployment_name(None, None, tmp_path)
+
+    assert str(tmp_path.resolve()) in excinfo.value.message
+    assert "project directory" in excinfo.value.hint
+    assert "pass the deployment name" in excinfo.value.hint
+
+
+def test_project_resolver_names_the_missing_manifest_without_a_source():
+    with pytest.raises(AgentCliError, match="no agent.toml was found to read one from"):
+        ProjectResolver().resolve_deployment_name(None, None)
+
+
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [("demo", "demo"), ("agent-bricks-demo", "agent-bricks-demo")],

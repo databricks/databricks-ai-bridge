@@ -41,15 +41,30 @@ class ProjectResolver:
         experiment = str(project.trace_experiment_name) if project.trace_experiment_name else None
         return memory, session, experiment
 
-    def resolve_deployment_name(self, project: Optional[AgentProject], name: Optional[str]) -> str:
+    def resolve_deployment_name(
+        self,
+        project: Optional[AgentProject],
+        name: Optional[str],
+        source: Optional[pathlib.Path] = None,
+    ) -> str:
         """The deployment's base name: the NAME arg if given, else agent.toml's [agent].deployment_name.
 
-        Errors when neither is available, pointing the user at the one-time `agentbricks deploy <name>`.
+        Errors when neither is available. Without agent.toml the error says so, since naming the
+        deployment alone hides that the command may have run outside the agent's project.
         """
         if name is not None and name.strip():
             return name.strip()
         if project is not None and project.deployment_name:
             return str(project.deployment_name)
+        if project is None:
+            where = f" in {source.resolve()}" if source is not None else ""
+            raise AgentCliError(
+                f"No deployment name given, and no agent.toml was found{where} to read one from.",
+                hint=(
+                    "Run from the agent's project directory (or pass `--source <dir>`) or restore "
+                    "its agent.toml. For a source without agent.toml, pass the deployment name."
+                ),
+            )
         raise AgentCliError(
             "No deployment name given and none recorded in agent.toml.",
             hint="Run `agentbricks deploy <name>` once to name the agent; later `agentbricks deploy` can omit it.",
