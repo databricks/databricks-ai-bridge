@@ -530,15 +530,27 @@ class AppsClient:
             self._raise_app_change_failed(name, f"Could not update deployment '{name}'.", result)
         return result.stdout or ""
 
-    def sync_source(self, name: str, source_dir, ws_path: str) -> None:
-        """Upload the local agent source to the app's workspace path."""
+    def sync_source(self, name: str, source_dir, ws_path: str, *, full: bool = False) -> None:
+        """Upload the local agent source to the app's workspace path.
+
+        ``full`` uploads every file instead of only those changed since the project's last sync.
+        """
         # Don't ship uv.lock: it pins exact package URLs from whatever index the developer's machine
         # resolved against (often an internal proxy). The Apps build must resolve against its own
         # configured index, so let it lock fresh in-sandbox instead of inheriting the local lock.
         # `.agentbricks/` holds local state (the deploy log and state file among it), never source.
         # Output is relayed to stderr so `-o json` stdout stays a single document.
         self._run(
-            ["sync", str(source_dir), ws_path, "--exclude", "uv.lock", "--exclude", ".agentbricks"],
+            [
+                "sync",
+                *(["--full"] if full else []),
+                str(source_dir),
+                ws_path,
+                "--exclude",
+                "uv.lock",
+                "--exclude",
+                ".agentbricks",
+            ],
             self._profile,
             to_stderr=True,
             action=f"Could not upload the agent source for '{name}'.",

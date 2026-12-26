@@ -301,8 +301,25 @@ class AppProvisioner:
         A plain workspace upload: it neither touches the App nor needs ACTIVE compute, so deploy
         runs it while the compute boots, once app.yaml is final.
         """
+        # An incremental sync trusts the project's local snapshot, so into a destination that was
+        # deleted (`deployments delete --delete-source`, or by hand) it would upload only the files
+        # changed since the last deploy and the app would crash without its code. An existing
+        # destination stays incremental because only that removes files deleted locally.
+        full = not self._workspace_path_exists(workspace_path)
         with self._reporter.progress("Uploading the agent source…"):
-            self._apps_client.sync_source(ctx.project.name, ctx.project.source_dir, workspace_path)
+            self._apps_client.sync_source(
+                ctx.project.name, ctx.project.source_dir, workspace_path, full=full
+            )
+
+    def _workspace_path_exists(self, path: str) -> bool:
+        """False only when the workspace says the path is gone; a failed lookup counts as present."""
+        try:
+            self._api_client_provider.get().workspace_client.workspace.get_status(path)
+        except NotFound:
+            return False
+        except Exception:  # noqa: BLE001 - keep the incremental upload deploy has always run
+            return True
+        return True
 
     def roll_out(self, ctx: ResourceContext, workspace_path: str) -> None:
         """Activate the synced source as the App's deployment; requires ACTIVE compute.
