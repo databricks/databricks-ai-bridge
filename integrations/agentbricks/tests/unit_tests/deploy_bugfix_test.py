@@ -91,6 +91,24 @@ def test_deployments_get_rejects_empty_name_without_calling_cli(monkeypatch):
     assert called == []  # never shelled out to `databricks apps get`
 
 
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        ([], ["apps", "logs", "agent-bricks-demo", "--follow"]),
+        (["--follow"], ["apps", "logs", "agent-bricks-demo", "--follow"]),
+        (["--no-follow"], ["apps", "logs", "agent-bricks-demo"]),
+    ],
+)
+def test_deployments_logs_streams_until_interrupted_by_default(monkeypatch, flags, expected):
+    called = []
+    monkeypatch.setattr(deploy_mod, "_databricks", lambda args, *a, **k: called.append(args))
+    result = CliRunner().invoke(
+        deploy_mod.deployments_logs, ["agent-bricks-demo", *flags], obj=_Ctx()
+    )
+    assert result.exit_code == 0, result.output
+    assert called == [expected]
+
+
 # --- ML-69246: confirmation on destructive deployment ops --------------------
 
 
