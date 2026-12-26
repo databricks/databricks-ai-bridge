@@ -1101,3 +1101,19 @@ def test_poll_null_attachments(genie, mock_workspace_client):
     result = genie.poll_for_result("conv_123", "msg_456")
     assert result.suggested_questions is None
     assert result.text_attachment_content == ""
+
+
+@pytest.mark.parametrize("type_name", ["LONG", "INT"])
+def test_parse_query_result_keeps_integers_exact_when_column_has_null(type_name):
+    large = "9007199254740993" if type_name == "LONG" else "2147483647"
+    resp = {
+        "manifest": {"schema": {"columns": [{"name": "id", "type_name": type_name}]}},
+        "result": {"data_array": [[large], [None]]},
+    }
+
+    assert large in _parse_query_result(resp, truncate_results=False)
+
+    dataframe = _parse_query_result(resp, truncate_results=False, return_pandas=True)
+    assert dataframe["id"].dtype == "Int64"
+    assert dataframe["id"][0] == int(large)
+    assert pd.isna(dataframe["id"][1])
