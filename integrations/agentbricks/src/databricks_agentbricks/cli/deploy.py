@@ -348,13 +348,18 @@ def deploy(
         # Fail fast in the foreground on anything quick to check; the child repeats these checks.
         with diagnostics.phase(FailureStage.PREFLIGHT):
             prepared = service.prepare(request)
-            service.check_auth()
-            workspace = service.workspace_identity()
         source_dir = pathlib.Path(source)
         log = deploy_state.log_path(source_dir, prepared.name)
-        pid = spawn_background_deploy(
-            _background_argv(obj, request), log=log, operation_id=diagnostics.operation_id
-        )
+        try:
+            with diagnostics.phase(FailureStage.PREFLIGHT):
+                service.check_auth()
+                workspace = service.workspace_identity()
+            pid = spawn_background_deploy(
+                _background_argv(obj, request), log=log, operation_id=diagnostics.operation_id
+            )
+        except BaseException:
+            service.release_claim()
+            raise
         state_file = deploy_state.record_background_start(
             source_dir,
             prepared.name,
