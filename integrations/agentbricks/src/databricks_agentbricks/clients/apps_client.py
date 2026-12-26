@@ -349,11 +349,16 @@ class AppsClient:
             raise AgentCliError(f"Could not parse deployment '{name}'.")
         return data
 
-    def stream_logs(self, name: str) -> None:
-        """Stream the app's logs straight to the terminal (uncaptured, so it tails live)."""
-        self._run(
-            ["apps", "logs", name], self._profile, action=f"Could not read logs for '{name}'."
-        )
+    def stream_logs(self, name: str, *, follow: bool = True) -> None:
+        """Print the app's recent logs straight to the terminal, then keep tailing them if ``follow``.
+
+        Uncaptured, so lines show as they arrive. Without `--follow`, `apps logs` prints only a
+        snapshot of the recent lines and exits.
+        """
+        args = ["apps", "logs", name]
+        if follow:
+            args.append("--follow")
+        self._run(args, self._profile, action=f"Could not read logs for '{name}'.")
 
     def start(self, name: str) -> None:
         """Start the app's compute, raising if the command fails."""

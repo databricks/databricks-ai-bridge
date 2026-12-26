@@ -530,6 +530,21 @@ def test_no_wait_calls_pass_the_flag():
     ]
 
 
+def test_stream_logs_follows_unless_told_not_to():
+    calls = []
+    client = AppsClient("prof", runner=_runner(calls))
+
+    client.stream_logs("agent-bricks-myapp")
+    client.stream_logs("agent-bricks-myapp", follow=False)
+
+    # Without --follow, `databricks apps logs` prints a snapshot of the recent lines and exits.
+    assert [call[0] for call in calls] == [
+        ["apps", "logs", "agent-bricks-myapp", "--follow"],
+        ["apps", "logs", "agent-bricks-myapp"],
+    ]
+    assert all("capture" not in call[2] for call in calls)
+
+
 def test_create_blocks_by_default_for_other_callers():
     calls = []
     AppsClient("prof", runner=_runner(calls)).create("agent-bricks-myapp", None)

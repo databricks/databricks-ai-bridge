@@ -490,10 +490,16 @@ def deployments_wait(ctx: click.Context, name, timeout_s, source) -> None:
 
 @deployments.command("logs")
 @click.argument("name", type=DeploymentName)
+@click.option(
+    "--follow/--no-follow",
+    default=True,
+    show_default=True,
+    help="Keep streaming new lines until interrupted. --no-follow prints the recent lines and exits.",
+)
 @click.pass_obj
-def deployments_logs(obj, name) -> None:
+def deployments_logs(obj, name, follow) -> None:
     """Stream a deployment's logs."""
-    build_deploy_service(obj).logs(name)
+    build_deploy_service(obj).logs(name, follow=follow)
 
 
 @deployments.command("start")

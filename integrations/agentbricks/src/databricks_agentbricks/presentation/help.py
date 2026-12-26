@@ -540,6 +540,10 @@ _EXAMPLES: dict[CommandPath, tuple[Example, ...]] = {
     ),
     ("deployments", "logs"): (
         ("agentbricks deployments logs agent-bricks-my-agent", "stream a deployment's logs"),
+        (
+            "agentbricks deployments logs agent-bricks-my-agent --no-follow",
+            "print the recent lines and exit",
+        ),
     ),
     ("deployments", "start"): (
         ("agentbricks deployments start agent-bricks-my-agent", "start a deployment"),

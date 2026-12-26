@@ -1337,7 +1337,7 @@ def test_lifecycle_verbs_delegate_to_apps_client(deployment_fixture):
     assert deployment_fixture.service.stop(name) is None
 
     deployment_fixture.apps.get.assert_called_once_with(name)
-    deployment_fixture.apps.stream_logs.assert_called_once_with(name)
+    deployment_fixture.apps.stream_logs.assert_called_once_with(name, follow=True)
     deployment_fixture.apps.start.assert_called_once_with(name)
     deployment_fixture.apps.stop.assert_called_once_with(name)
 
@@ -2022,7 +2022,7 @@ def test_deploy_fails_when_the_app_never_answers(deployment_fixture, tmp_path: p
     assert raised.value.message == (
         "Agent 'agent-bricks-demo' didn't answer within 5:00 (last: HTTP 502)."
     )
-    assert "agentbricks deployments logs agent-bricks-demo" in (raised.value.hint or "")
+    assert "agentbricks deployments logs agent-bricks-demo --no-follow" in (raised.value.hint or "")
     assert sum(clock.sleeps) == 300.0
     state = deploy_state.read_state(deploy_state.state_path(tmp_path, "agent-bricks-demo"))
     assert state is not None and state["status"] == "failed"
