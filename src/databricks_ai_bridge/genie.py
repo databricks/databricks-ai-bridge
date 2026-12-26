@@ -115,6 +115,16 @@ def _parse_query_result(
         rows.append(row)
 
     dataframe = pd.DataFrame(rows, columns=header)  # type: ignore[arg-type]: see astral-sh/ty#1714
+    # pandas stores an integer column that contains NULLs as float64, which silently rounds
+    # large values such as IDs. Rebuild those columns with a nullable integer dtype.
+    for idx, col in enumerate(columns):
+        if col["type_name"] in ["INT", "LONG", "SHORT", "BYTE"]:
+            values = [row[idx] for row in rows]
+            if None in values:
+                # to_markdown converts a nullable integer column back to float, so the
+                # markdown path keeps the Python integers in an object column instead.
+                dtype = "Int64" if return_pandas else "object"
+                dataframe.isetitem(idx, pd.Series(values, dtype=dtype))
     if return_pandas:
         return dataframe
 
