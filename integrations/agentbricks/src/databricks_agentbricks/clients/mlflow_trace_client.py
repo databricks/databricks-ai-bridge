@@ -66,8 +66,10 @@ class MLflowTraceClient:
         return self.module.get_experiment_by_name(experiment_name)
 
     def search_traces(self, experiment_id: str, limit: int) -> list[Any]:
+        # Listing reads only trace info. With spans included, MLflow silently drops every trace
+        # whose span data it cannot download, so the list would come back short or empty.
         return self.module.search_traces(
-            locations=[experiment_id], max_results=limit, return_type="list"
+            locations=[experiment_id], max_results=limit, return_type="list", include_spans=False
         )
 
     def get_trace(self, trace_id: str) -> Any | None:

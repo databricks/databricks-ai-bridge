@@ -114,8 +114,10 @@ uv run pytest tests/integration_tests/runtime_store_affinity_test.py \
 ```
 
 These tests cover claim races, recovery groups, session promotion, attempt fencing, schema upgrades,
-and process-local request-auth lifetime. They skip when the database URL is unset and do not call
-workspace APIs or verify live Databricks Apps ingress.
+runtime shutdown, and process-local request-auth lifetime. They skip when the database URL is unset
+and do not call workspace APIs or verify live Databricks Apps ingress. CI runs them in the
+`agentbricks_postgres_test` job against the runner's PostgreSQL
+(`.github/scripts/run_agentbricks_tests.sh postgres <resolution>`).
 
 ## Store permission integration tests
 

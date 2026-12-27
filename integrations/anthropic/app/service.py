@@ -7,9 +7,9 @@ App secret resources (``value_from``), so they are never in the bundle or the so
   ANTHROPIC_ENVIRONMENT_KEY     its environment key (secret resource)                    (required)
   CMA_SANDBOX_ID_KEY            HMAC key for unpredictable sandbox names (secret)        (required)
   CMA_SANDBOX_PREFIX            sandbox id prefix (default "cmaapp-"); scopes cleanup
-  CMA_MCP                       "genie-one" to serve Genie One from the sandbox, or empty
+  CMA_MCP                       "genie-one" to serve Genie One from the sandbox, or "none" (or empty) for no MCP
   CMA_LIFECYCLE                 "ephemeral" (default) or "resumable"
-  CMA_EXPORT_VOLUME             optional UC Volume folder for outputs/
+  CMA_EXPORT_VOLUME             optional UC Volume folder for outputs/, or "none" (or empty) to disable
   CMA_MAX_CONCURRENT_LAUNCHES   default 8
   CMA_MAX_IDLE                  worker idle seconds before it returns (default 300)
   ANTHROPIC_BASE_URL_OVERRIDE   https only; default https://api.anthropic.com
@@ -49,6 +49,18 @@ class ConfigError(RuntimeError):
     """The App is missing required configuration (names only; never values)."""
 
 
+# The bundle can't pass an empty value: Databricks Apps rejects an env entry whose `value` is empty ("Must specify
+# environment variable source using either `value` or `valueFrom`"), which newer CLIs send when a variable is "".
+# So optional settings use "none" for "off", and an empty value means the same.
+OFF = "none"
+
+
+def _optional(env: Mapping[str, str], name: str) -> str | None:
+    """An optional setting's value, or None when it's unset, empty or "none"."""
+    value = (env.get(name) or "").strip()
+    return None if value.lower() in ("", OFF) else value
+
+
 def build_launcher(
     env: Mapping[str, str], workspace_client: WorkspaceClient | None = None
 ) -> DatabricksSandboxLauncher:
@@ -60,10 +72,10 @@ def build_launcher(
     # would default the product to unknown/0.0.0.
     w = workspace_client or WorkspaceClient(config=Config())
     mcp_servers = []
-    mcp = (env.get("CMA_MCP") or "").strip()
+    mcp = _optional(env, "CMA_MCP")
     if mcp:
         if mcp != "genie-one":
-            raise ConfigError(f"CMA_MCP must be 'genie-one' or empty, not {mcp!r}")
+            raise ConfigError(f"CMA_MCP must be 'genie-one' or 'none', not {mcp!r}")
         from databricks_anthropic.sandbox.mcp import genie_one_server
 
         mcp_servers.append(genie_one_server(w))
@@ -75,7 +87,7 @@ def build_launcher(
         sandbox_id_prefix=env.get("CMA_SANDBOX_PREFIX") or "cmaapp-",
         sandbox_id_key=env["CMA_SANDBOX_ID_KEY"],
         lifecycle=env.get("CMA_LIFECYCLE") or "ephemeral",  # type: ignore[arg-type]  # validated by the launcher
-        export_volume_path=env.get("CMA_EXPORT_VOLUME") or None,
+        export_volume_path=_optional(env, "CMA_EXPORT_VOLUME"),
         max_idle_s=float(env.get("CMA_MAX_IDLE") or 300),
         mcp_servers=mcp_servers,
     )

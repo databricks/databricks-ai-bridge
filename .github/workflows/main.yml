@@ -371,6 +371,35 @@ jobs:
         working-directory: integrations/agentbricks
         run: bash ../../.github/scripts/run_agentbricks_tests.sh unit "${{ matrix.uv-resolution }}"
 
+  agentbricks_postgres_test:
+    runs-on: ubuntu-latest
+    name: "agentbricks_postgres_test (python: ${{ matrix.python-version }}, uv: ${{ matrix.uv-resolution }})"
+    strategy:
+      matrix:
+        python-version: ["3.10"]
+        uv-resolution: ["lowest-direct", "highest"]
+    timeout-minutes: 15
+    env:
+      AGENTKIT_TEST_POSTGRES_URL: postgresql+psycopg://postgres:postgres@localhost:5432/postgres
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - name: Install uv
+        uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ matrix.python-version }}
+      # The runner image ships PostgreSQL with its service stopped; the claim, recovery and
+      # fencing SQL only runs against a real server, the unit tests mock the connection.
+      - name: Start PostgreSQL
+        run: |
+          sudo systemctl start postgresql.service
+          pg_isready --host localhost --timeout 30
+          sudo -u postgres psql -c "ALTER USER postgres PASSWORD 'postgres'"
+      - name: Run the runtime store tests against PostgreSQL
+        working-directory: integrations/agentbricks
+        run: bash ../../.github/scripts/run_agentbricks_tests.sh postgres "${{ matrix.uv-resolution }}"
+
   agentbricks_framework_test:
     runs-on: ubuntu-latest
     name: "agentbricks_framework_test (python: 3.11, uv: highest)"

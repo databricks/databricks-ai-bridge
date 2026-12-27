@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -18,6 +19,8 @@ if TYPE_CHECKING:
 
 _WRITE_MODE_PREFIX = "MANAGED_MEMORY_ENTRY_WRITE_MODE_"
 _WRITE_MODES = frozenset({"EXCLUSIVE", "OVERWRITE", "APPEND"})
+# The server's ALREADY_EXISTS message names the entry the create conflicted with.
+_CONFLICTING_MEMORY_ID = re.compile(r"\(existing entry id: ([^)\s]+)\)")
 
 
 def _resource_id(name: str) -> str:
@@ -449,7 +452,14 @@ class MemoryStores:
             except AgentCliError as exc:
                 if exc.error_code != "ALREADY_EXISTS":
                     raise
-            existing = self._find_memory(store, actor_id=actor_id, path=path, session_id=session_id)
+                conflict = _CONFLICTING_MEMORY_ID.search(exc.message)
+            existing = self._find_memory(
+                store,
+                actor_id=actor_id,
+                path=path,
+                session_id=session_id,
+                memory_id=conflict.group(1) if conflict else None,
+            )
             if existing is not None:
                 return self._overwrite_or_append(
                     store, existing, content=content, description=description, append=append
@@ -468,13 +478,24 @@ class MemoryStores:
         actor_id: str,
         path: str,
         session_id: Optional[str],
+        memory_id: Optional[str] = None,
     ) -> Optional[Memory]:
         # The exact-path filter matches every session, so pick the requested one here. Recheck the
         # path too: a server predating the filter ignores it and returns all of the actor's memories.
+        # The entry the conflict names comes first: a server that no longer scopes memories to
+        # sessions returns it without a session.
+        in_session = None
         for memory in self._list_memories(store, actor_id=actor_id, path=path):
-            if memory.path == path and memory.session_id == session_id:
+            if memory.path != path:
+                continue
+            if memory_id is not None and memory.id == memory_id:
                 return memory
-        return None
+            if memory.session_id == session_id:
+                if memory_id is None:
+                    return memory
+                if in_session is None:
+                    in_session = memory
+        return in_session
 
     def _overwrite_or_append(
         self,

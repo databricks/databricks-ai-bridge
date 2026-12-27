@@ -452,10 +452,30 @@ def test_sdk_auth_failure_is_best_effort():
     build.assert_called_once_with(None)
 
 
-def test_transport_failure_is_silent_and_does_not_change_result(monkeypatch):
-    context = _Context(_ApiClient(RuntimeError("transport detail")))
+def test_transport_failure_is_silent_and_does_not_change_result(monkeypatch, capfd):
+    workers = []
+
+    class FailingApiClient(_ApiClient):
+        def do(self, method, path, *, body):
+            workers.append(threading.current_thread())
+            return super().do(method, path, body=body)
+
+    api_client = FailingApiClient(RuntimeError("transport detail"))
+    escaped = []
     monkeypatch.delenv("AGENTBRICKS_DISABLE_TELEMETRY", raising=False)
-    telemetry.emit_command(context, execution_time_ms=1, exit_code=0)
+    # pytest turns an unhandled worker exception into a warning, so record it directly.
+    monkeypatch.setattr(threading, "excepthook", escaped.append)
+    try:
+        assert (
+            telemetry.emit_command(_Context(api_client), execution_time_ms=1, exit_code=0) is None
+        )
+    finally:
+        for worker in workers:
+            worker.join(timeout=5)
+
+    assert [(method, path) for method, path, _ in api_client.calls] == [("POST", "/telemetry-ext")]
+    assert escaped == []
+    assert capfd.readouterr() == ("", "")
 
 
 @pytest.mark.parametrize("setup_delay", [0.35, 1.15])

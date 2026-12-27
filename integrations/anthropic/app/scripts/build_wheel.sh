@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Build the connector wheel (from the package next to app/) and point requirements.txt's wheel line at it.
-# Once databricks-anthropic is on PyPI, replace that line with `databricks-anthropic[mcp]==<version>` instead.
+# To deploy the PyPI release instead, pin `databricks-anthropic[mcp]==<version>` in requirements.txt. deploy.sh
+# still runs this script: the sed below then changes nothing and the wheel isn't used, but a failed build still
+# stops the deploy.
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 rm -rf "$here/wheels" && mkdir -p "$here/wheels"
