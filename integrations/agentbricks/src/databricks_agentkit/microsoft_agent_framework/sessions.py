@@ -45,9 +45,11 @@ def history_provider(
     """The history provider the agent persists the conversation to for ``session_id``.
 
     The store name resolves ``store`` arg → ``AGENT_SESSION_STORE`` env → the ``[session_store]``
-    binding in agent.toml (`agentbricks sessions bind`) → none (in-process). ``actor`` partitions the
-    durable store — the caller supplies it (typically the signed-in user); it defaults to
-    ``session_id`` and is ignored in-process.
+    binding in agent.toml (`agentbricks sessions bind`) → none (in-process). ``actor`` (typically
+    the signed-in user) is only recorded as the store session's creator; it defaults to
+    ``session_id`` and is ignored in-process. It does not partition lookups: the transcript is
+    found by ``session_id`` alone, so two actors passing the same id share one transcript. Callers
+    that need per-user isolation must namespace ``session_id`` themselves.
     """
     from databricks_agentkit.runtime.tool_manifest import resolve_session_store
 
@@ -88,7 +90,7 @@ class DatabricksHistoryProvider(HistoryProvider):
 
     Each message is stored as one Session Store item whose ``data`` is ``Message.to_dict()`` (opaque
     JSON to the store) and replayed in write order. The store session is created on first write
-    (get-or-create), keyed by the conversation's ``session_id`` under the configured actor.
+    (get-or-create) and looked up by ``session_id`` alone; ``actor_id`` is only set on creation.
     """
 
     def __init__(

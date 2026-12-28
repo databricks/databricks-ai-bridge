@@ -62,8 +62,9 @@ on the next agent construction or restart without another source edit.
 Add `history_provider(session_id, actor)` to the agent's `context_providers` and pass an
 `AgentSession(session_id=session_id)` to `agent.run`. The provider stores each `Message.to_dict()`
 in the bound Session Store, or keeps the transcript in process when none is bound; explicit
-arguments and environment overrides take precedence. Supply the actor so the durable store
-partitions transcripts per user. Agent Framework's server-side threads (`service_session_id`) are
+arguments and environment overrides take precedence. The actor is only recorded when the store
+session is created; transcripts are looked up by `session_id` alone, so namespace `session_id`
+yourself if users could reuse one. Agent Framework's server-side threads (`service_session_id`) are
 not used: the gateway path is stateless Chat Completions.
 
 Include `memory_tools(actor)` in the agent's tool list. It returns no tools when unconfigured.
