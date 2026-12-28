@@ -4,7 +4,8 @@ ADK pauses a tool that needs confirmation by recording an ``adk_request_confirma
 in the session, and resumes when the next user message answers it with a ``FunctionResponse``. These
 helpers map that to the Agent Bricks contract the other templates use: an ``interrupt`` whose
 ``value.action_requests`` name each paused call by ``call_id``, resumed with
-``resume.decisions[{"type": "approve" | "reject", "call_id": ...}]``.
+``resume.decisions[{"type": "approve" | "reject", "call_id": ...}]``. A rejection's optional
+``message`` reaches the model through :func:`approval_plugin`.
 """
 
 from __future__ import annotations
@@ -14,6 +15,9 @@ from collections.abc import Iterable
 from typing import Any
 
 from google.adk.events import Event
+from google.adk.plugins.base_plugin import BasePlugin
+from google.adk.tools.base_tool import BaseTool
+from google.adk.tools.tool_context import ToolContext
 from google.genai import types
 
 # ADK's name for the confirmation request it records when a gated tool is called.
@@ -108,7 +112,7 @@ def approval_message(pending: list[dict[str, Any]], resume: dict[str, Any]) -> t
     """The ADK message that answers every paused call with the client's decisions.
 
     ``resume`` is ``{"decisions": [{"type": "approve" | "reject", "call_id": ...}]}`` with exactly one
-    decision per paused call. Raises ``ValueError`` before answering any call if the batch is invalid.
+    decision per paused call; a rejection may add a string ``message``. Raises ``ValueError`` before answering any call if the batch is invalid.
     """
     decisions = resume.get("decisions")
     if not isinstance(decisions, list) or not decisions or len(decisions) != len(pending):
@@ -127,16 +131,54 @@ def approval_message(pending: list[dict[str, Any]], resume: dict[str, Any]) -> t
         ):
             raise ValueError("Invalid approval decision or mismatched pending tool call.")
         seen.add(decision["call_id"])
+        response: dict[str, Any] = {"confirmed": decision["type"] == "approve"}
+        if decision["type"] == "reject" and decision.get("message"):
+            # ADK keeps the payload on the ToolConfirmation; approval_plugin() hands it to the model.
+            response["payload"] = {"message": decision["message"]}
         parts.append(
             types.Part(
                 function_response=types.FunctionResponse(
                     id=by_call[decision["call_id"]]["confirmation_id"],
                     name=CONFIRMATION_CALL,
-                    response={"confirmed": decision["type"] == "approve"},
+                    response=response,
                 )
             )
         )
     return types.Content(role="user", parts=parts)
+
+
+class ApprovalPlugin(BasePlugin):
+    """An ADK plugin that adds a rejection's ``message`` to the rejected tool's result.
+
+    ADK answers a rejected call with a fixed ``{"error": "This tool call is rejected."}``; this keeps
+    the reason the client gave so the model sees it.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(name="agentbricks_approval")
+
+    async def after_tool_callback(
+        self,
+        *,
+        tool: BaseTool,
+        tool_args: dict[str, Any],
+        tool_context: ToolContext,
+        result: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        confirmation = tool_context.tool_confirmation
+        if confirmation is None or confirmation.confirmed:
+            return None
+        payload = confirmation.payload
+        message = payload.get("message") if isinstance(payload, dict) else None
+        if not isinstance(message, str) or not message:
+            return None
+        base = result if isinstance(result, dict) else {"error": "This tool call is rejected."}
+        return {**base, "message": message}
+
+
+def approval_plugin() -> ApprovalPlugin:
+    """The ADK plugin that passes rejection messages to the model; pass it in ``App(plugins=[...])``."""
+    return ApprovalPlugin()
 
 
 def _tool_output(response: Any) -> str:

@@ -128,3 +128,54 @@ async def test_a_non_string_call_id_is_a_400_invalid_approval(scaffold):
         await adapter.invoke(resume, _context())
 
     assert (raised.value.code, raised.value.status_code) == ("INVALID_APPROVAL", 400)
+
+
+class _RecordsRejection(BaseLlm):
+    """Calls ``send_message`` on the first turn, then records the tool results it is shown."""
+
+    model: str = "scripted"
+    calls: int = 0
+    seen: list = []
+
+    async def generate_content_async(self, llm_request, stream=False):
+        self.calls += 1
+        if self.calls == 1:
+            call = types.FunctionCall(
+                id="call-1", name="send_message", args={"recipient": "bob", "body": "hi"}
+            )
+            yield LlmResponse(
+                content=types.Content(role="model", parts=[types.Part(function_call=call)])
+            )
+            return
+        self.seen = [
+            part.function_response.response
+            for content in llm_request.contents
+            for part in content.parts or []
+            if part.function_response and part.function_response.name == "send_message"
+        ]
+        yield LlmResponse(content=types.Content(role="model", parts=[types.Part(text="Ok.")]))
+
+
+@pytest.mark.asyncio
+async def test_a_rejection_message_reaches_the_model(scaffold, monkeypatch):
+    agent_module, adapter = scaffold
+    model = _RecordsRejection()
+    monkeypatch.setattr(agent_module, "chat_model", lambda _name: model)
+    await adapter.invoke({"messages": [{"role": "user", "content": "Message bob"}]}, _context())
+
+    decision = {"type": "reject", "call_id": "call-1", "message": "Bob is on leave."}
+    result = await adapter.invoke({"resume": {"decisions": [decision]}}, _context())
+
+    assert result["status"] != "interrupted"
+    assert model.seen[-1] == {"error": "This tool call is rejected.", "message": "Bob is on leave."}
+
+
+def test_a_rejection_without_a_message_keeps_the_adk_result():
+    from databricks_agentkit.google_adk import approval_message
+
+    pending = [{"name": "send_message", "args": {}, "call_id": "call-1", "confirmation_id": "c-1"}]
+    content = approval_message(pending, {"decisions": [{"type": "reject", "call_id": "call-1"}]})
+    responses = [
+        part.function_response.response for part in content.parts or [] if part.function_response
+    ]
+    assert responses == [{"confirmed": False}]

@@ -20,6 +20,7 @@ from agent.tools import all_tools
 from databricks_agentkit import workspace_client
 from databricks_agentkit.google_adk import (
     approval_message,
+    approval_plugin,
     chat_model,
     configure_tracing,
     genie_tools,
@@ -145,7 +146,10 @@ async def run_agent(
         if not isinstance(resume, dict):
             raise ValueError("resume must be an object")
         if not pending:
-            raise RuntimeError("No paused run for this session.")
+            raise RuntimeError(
+                "No paused run for this session. If this approval was already accepted, "
+                "check its invocation status and tool side effects before starting a new turn."
+            )
         try:
             new_message = approval_message(pending, resume)
         except ValueError as error:
@@ -161,7 +165,7 @@ async def run_agent(
     )
     agent = create_agent(actor, toolsets, model=model, **auth_kwargs)
     runner = Runner(
-        app=App(name=APP_NAME, root_agent=agent, plugins=[tracing_plugin()]),
+        app=App(name=APP_NAME, root_agent=agent, plugins=[tracing_plugin(), approval_plugin()]),
         session_service=service,
         auto_create_session=True,
     )

@@ -115,7 +115,7 @@ new invocation with the same application session:
 ```
 
 Supply one decision per `action_requests` entry, using its `call_id`. A decision's `type`
-must be `approve` or `reject`; rejections may include a string `message`.
+must be `approve` or `reject`; rejections may include a string `message`, which the model sees.
 
 OBO tools (`auth = "user"`) support the same interactive approval flow. The same signed-in user
 submits a new invocation with the same `session_id` and, if supplied, `input.actor`. The agent and

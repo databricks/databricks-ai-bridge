@@ -136,8 +136,9 @@ A gated tool call pauses the run: ADK records an `adk_request_confirmation` call
 the adapter emits an `interrupt` whose `value.action_requests` carry each paused call's `name`,
 `args`, and `call_id`. Resume with a new invocation (new UUID, same `session_id` and
 `input.actor`, if set) whose input is `{"resume": {"decisions": [{"type": "approve" | "reject",
-"call_id": ...}]}}`, one decision per paused call. Invalid decisions return `INVALID_APPROVAL`
-before any call is answered. A new message while a call is paused is rejected. With request-user
+"call_id": ...}]}}`, one decision per paused call. A rejection may add a string `message`;
+`approval_plugin()` in `App(plugins=[...])` passes it to the model. Invalid decisions return
+`INVALID_APPROVAL` before any call is answered. A new message while a call is paused is rejected. With request-user
 authentication, the runtime namespaces the session by the authenticated user, and the resumed
 invocation builds its tool clients from that request's `workspace_client_for` resolver.
 

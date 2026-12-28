@@ -5,6 +5,7 @@ model, a session service, MCP toolsets declared in ``agent.toml``, long-term mem
 tracing. Each maps onto a slot ADK already has, so migrating an existing agent is a graft::
 
     from databricks_agentkit.google_adk import (
+        approval_plugin,
         chat_model,
         configure_tracing,
         mcp_toolsets,
@@ -20,7 +21,7 @@ tracing. Each maps onto a slot ADK already has, so migrating an existing agent i
         model=chat_model("system.ai.claude-sonnet-5-5"),
         tools=[*your_tools, *memory_tools(actor), *mcp_toolsets()],
     )
-    app = App(name="agent", root_agent=agent, plugins=[tracing_plugin()])
+    app = App(name="agent", root_agent=agent, plugins=[tracing_plugin(), approval_plugin()])
     runner = Runner(app=app, session_service=session_service(), auto_create_session=True)
     with start_trace("invoke", session_id=session_id):
         async for event in runner.run_async(
@@ -42,6 +43,7 @@ if TYPE_CHECKING:
     from databricks_agentkit.google_adk.events import (
         approval_interrupt,
         approval_message,
+        approval_plugin,
         chat_messages,
         pending_approvals,
     )
@@ -75,6 +77,8 @@ __all__ = [
     "pending_approvals",
     "approval_interrupt",
     "approval_message",
+    # Passes a rejection's message to the model - pass approval_plugin() in App(plugins=[...]).
+    "approval_plugin",
     # MLflow tracing (LiteLLM autolog bound in) - call configure_tracing() once at startup.
     "configure_tracing",
     # Tool spans - pass tracing_plugin() in App(plugins=[...]).
@@ -99,6 +103,7 @@ _MODULE_BY_NAME = {
     "pending_approvals": "databricks_agentkit.google_adk.events",
     "approval_interrupt": "databricks_agentkit.google_adk.events",
     "approval_message": "databricks_agentkit.google_adk.events",
+    "approval_plugin": "databricks_agentkit.google_adk.events",
     "configure_tracing": "databricks_agentkit.google_adk.tracing",
     "tracing_plugin": "databricks_agentkit.google_adk.tracing",
     "start_trace": "databricks_agentkit.runtime",
