@@ -1908,6 +1908,8 @@ _Options_
 
 Delete a deployment, and its Runtime Store when managed provisioning is enabled.
 
+By default the deployment's source folder, memory store, session store and MLflow experiment are kept. Pass --delete-source, --delete-memory-store, --delete-session-store or --delete-experiment to also delete them once the app is gone, or --delete-all for all four. Delete finds them from the deployed app, so it works from any directory. Stores and experiments can be shared: don't delete them while another deployment binds the same ones. The Lakebase project the stores live in is never deleted.
+
 ```
 agentbricks deployments delete NAME [options]
 ```
@@ -1924,6 +1926,10 @@ _Options_
 | Option | Values | Default | Required | Description |
 | --- | --- | --- | --- | --- |
 | `--delete-source` | flag | - | no | Also delete the workspace folder the deployment's source was uploaded to, once the deployment is gone. |
+| `--delete-memory-store` | flag | - | no | Also delete the memory store (a Lakebase database) the deployment uses, once the deployment is gone. |
+| `--delete-session-store` | flag | - | no | Also delete the session store (a Lakebase database) the deployment uses, once the deployment is gone. |
+| `--delete-experiment` | flag | - | no | Also delete the MLflow experiment the deployment traces to, with its traces, once the deployment is gone. |
+| `--delete-all` | flag | - | no | Same as --delete-source --delete-memory-store --delete-session-store --delete-experiment. |
 | `--yes`, `-y` | flag | - | no | Skip the confirmation prompt. |
 
 ### `agentbricks endpoint`
