@@ -1548,6 +1548,8 @@ def _convert_lc_messages_to_responses_api(messages: list[BaseMessage]) -> list[d
                             "mcp_list_tools",
                             "mcp_approval_request",
                         ):
+                            # Normalize a copy so replay does not modify the original AIMessage.
+                            block = block.copy()
                             # FMAPI rejects output-only fields on input items.
                             block.pop("status", None)
                             # Fix ids: FMAPI requires fc_ prefix on function_call ids

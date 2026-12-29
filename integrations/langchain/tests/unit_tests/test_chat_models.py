@@ -952,6 +952,27 @@ def test_convert_lc_messages_to_responses_api_with_tool_calls():
     assert result == expected
 
 
+def test_responses_api_preserves_assistant_history_when_normalizing_tool_calls():
+    message = AIMessage(
+        content=[
+            {
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "lookup",
+                "arguments": "{}",
+                "status": "completed",
+            }
+        ]
+    )
+    original = message.model_dump()
+
+    items = _convert_lc_messages_to_responses_api([message])
+
+    assert items[0]["id"] == "fc_call_1"
+    assert "status" not in items[0]
+    assert message.model_dump() == original
+
+
 def test_convert_lc_messages_to_responses_api_with_complex_content():
     """Test _convert_lc_messages_to_responses_api with complex content."""
     messages: list[BaseMessage] = [
