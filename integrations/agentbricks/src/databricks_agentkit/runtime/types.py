@@ -92,7 +92,12 @@ InvocationExecutorFn = Callable[[JsonValue, InvocationAttemptContext], Awaitable
 class InvocationContext:
     """Invocation/session metadata and event emission for a decorated agent function.
 
-    ``session_id`` is ``None` when it is a "session-less" invocation
+    ``session_id`` is ``None`` for a session-less invocation.
+
+    ``caller_id`` is an opaque, stable identifier for the signed-in Databricks Apps
+    principal within this workspace and app, independent of tool authorization.
+    It is ``None`` locally or when trusted identity was unavailable at submission,
+    including recovery of older invocations. It grants no access to user credentials.
     """
 
     invocation_id: str
@@ -100,6 +105,7 @@ class InvocationContext:
     attempt: int
     _attempt_context: InvocationAttemptContext = field(repr=False, compare=False)
     request_auth: "RequestAuthContext | None" = field(default=None, repr=False, compare=False)
+    caller_id: str | None = field(default=None, repr=False)
 
     @property
     def is_recovery(self) -> bool:
