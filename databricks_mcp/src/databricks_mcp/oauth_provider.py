@@ -1,6 +1,7 @@
+import mcp
 from databricks.sdk import WorkspaceClient
 from mcp.client.auth import OAuthClientProvider, TokenStorage
-from mcp.shared.auth import OAuthToken
+from mcp.shared.auth import OAuthClientMetadata, OAuthToken
 
 TOKEN_EXPIRATION_SECONDS = 60
 
@@ -71,9 +72,12 @@ class DatabricksOAuthClientProvider(OAuthClientProvider):
         self.workspace_client = workspace_client
         self.databricks_token_storage = DatabricksTokenStorage(workspace_client)
 
+        # MCP 2.x copies the metadata on initialization. Workspace tokens need no
+        # redirect URI, but older 1.x releases require one for a metadata object.
+        metadata = OAuthClientMetadata(redirect_uris=None) if hasattr(mcp, "Client") else None
         super().__init__(
             server_url="",
-            client_metadata=None,  # ty:ignore[invalid-argument-type]: No metadata available
+            client_metadata=metadata,  # ty:ignore[invalid-argument-type]: mcp 1.x accepts None
             storage=self.databricks_token_storage,
             redirect_handler=None,
             callback_handler=None,

@@ -1,5 +1,6 @@
 from unittest.mock import MagicMock, patch
 
+import mcp
 import pytest
 from databricks.sdk import WorkspaceClient
 
@@ -12,6 +13,8 @@ def test_oauth_provider_uses_workspace_token_without_resource_fallback():
     provider = DatabricksOAuthClientProvider(workspace_client=workspace_client)
 
     assert provider.context.server_url == ""
+    if hasattr(mcp, "Client"):
+        assert provider.context.client_metadata.redirect_uris is None
 
 
 @pytest.mark.asyncio
