@@ -118,11 +118,18 @@ An **invocation** is one managed agent run. The client-supplied UUID `id` acts a
 while its Runtime record is retained. Request-user invocation IDs are internally namespaced by the
 forwarded principal so users cannot collide with each other.
 
-For app-auth invocations the runtime saves the opaque caller ID with the request so queued work
-and recovery use the original identity. A retry must match the original caller as well as the
+For app-auth tools, the LangGraph template can opt in to `app.enable_caller_scope()` during
+startup. On Apps this requires a signed-in caller, scopes invocation and session keys before
+submission and lookup, and sets `context.caller_scoped`. The public invocation UUID is unchanged.
+Resolve the same owner on custom routes with `app.caller_scope(request)`. It returns `None`
+locally or when disabled. Caller scope and request-user authorization are mutually exclusive.
+
+App-auth invocations save the opaque caller ID so queued work and recovery use the original
+identity. With caller scope off, a retry must match the original caller as well as the
 input and session. Adding, changing or losing the caller ID returns HTTP 409. Older records have
 no caller ID and recover with `None`. A signed-in retry of such a record also returns HTTP 409.
-Invocation and session keys are unchanged.
+Enabling caller scope creates separate invocation and session keys for each caller. It does
+not migrate records from the default mode.
 
 Clients may also supply an optional top-level `session_id`. Runtime persists it separately from the
 opaque `input`, serializes invocations that share it, and exposes it as `context.session_id`. If it

@@ -335,7 +335,10 @@ class _ManagedStateClient:
             },
         )
 
-    def ensure_session(self, actor: str, session_id: str) -> dict:
+    def ensure_session(self, actor: str, session_id: str, public_id: str | None = None) -> dict:
+        metadata = {"client": "agentbricks-demo-ui"}
+        if public_id is not None:
+            metadata["public_session_id"] = public_id
         try:
             return self._do(
                 "POST",
@@ -343,7 +346,7 @@ class _ManagedStateClient:
                 query={"session_id": session_id},
                 body={
                     "actor_id": actor,
-                    "metadata": {"client": "agentbricks-demo-ui"},
+                    "metadata": metadata,
                 },
             )
         except Exception as exc:
@@ -529,9 +532,36 @@ def _chat_session_items(result: dict[str, Any]) -> dict[str, Any]:
     return {**result, "session_items": items}
 
 
+def _public_session(session: dict, scope, public_id: str) -> dict:
+    if session.get("actor_id") != scope.caller_id or session.get("session_id") != scope.session_id(
+        public_id
+    ):
+        raise HTTPException(403, "Session belongs to another actor.")
+    return {
+        "session_id": public_id,
+        "actor_id": "me",
+        "create_time": session.get("create_time"),
+        "last_activity_time": session.get("last_activity_time"),
+    }
+
+
+def _caller_memories(result: dict) -> dict:
+    entries = [
+        {k: v for k, v in entry.items() if k not in ("actor_id", "session_id")}
+        for entry in result.get("managed_memory_entries", [])
+    ]
+    return {"managed_memory_entries": entries}
+
+
 def install_ui(app: FastAPI) -> None:
     """Mount the Agent Bricks UI and its runtime control endpoints."""
     app.mount("/ui-assets", StaticFiles(directory=_UI_ROOT), name="agentbricks-demo-ui-assets")
+
+    # Older SDKs have no caller policy. Opting in checks SDK support at startup.
+    resolve_scope = getattr(app, "caller_scope", None)
+
+    def caller_scope(request: Request):
+        return resolve_scope(request) if resolve_scope else None
 
     @app.middleware("http")
     async def disable_ui_caching(request: Request, call_next):
@@ -546,7 +576,8 @@ def install_ui(app: FastAPI) -> None:
 
     @app.get("/api/ui/config", include_in_schema=False)
     async def ui_config(request: Request) -> dict:
-        actor = _request_actor(request)
+        scope = caller_scope(request)
+        actor = "me" if scope else _request_actor(request)
         memory_store = _memory_store()
         session_store = _session_store()
         default_model = _default_model()
@@ -556,6 +587,7 @@ def install_ui(app: FastAPI) -> None:
         )
         return {
             "session_id": _request_session_id(request),
+            **({"caller_scoped": True} if scope else {}),
             "instance_id": _INSTANCE_ID,
             # None when there is no signed-in identity; the page then shows a generic label.
             "viewer": actor if actor != "agent" else None,
@@ -587,7 +619,7 @@ def install_ui(app: FastAPI) -> None:
                 "store": f"memory-stores/{memory_store}" if memory_store else None,
                 "actor": actor,
                 # Memory is off under `agentbricks dev`, so pipelines need a deployed app.
-                "pipelines": _is_deployed() and bool(memory_store and session_store),
+                "pipelines": not scope and _is_deployed() and bool(memory_store and session_store),
                 # Under `agentbricks dev`, the store bound in agent.toml that connects on deploy.
                 "bound_store": os.getenv(_DEV_BOUND_MEMORY_STORE_ENV) or None,
             },
@@ -607,13 +639,16 @@ def install_ui(app: FastAPI) -> None:
 
     @app.post("/api/demo/memory/entries", include_in_schema=False)
     async def create_memory_entry(request: Request, payload: MemoryEntryRequest) -> dict:
+        scope = caller_scope(request)
         _require_memory()
-        return await _managed_call(
+        public_id = _request_session_id(request)
+        entry = await _managed_call(
             _state_client().create_memory_entry,
-            _request_actor(request),
+            scope.caller_id if scope else _request_actor(request),
             payload,
-            _request_session_id(request),
+            scope.session_id(public_id) if scope else public_id,
         )
+        return {**entry, "actor_id": "me", "session_id": public_id} if scope else entry
 
     @app.get("/api/demo/memory/entries", include_in_schema=False)
     async def list_memory_entries(
@@ -621,22 +656,24 @@ def install_ui(app: FastAPI) -> None:
         path_prefix: str | None = Query(default=None),
         actor: str | None = Query(default=None),
     ) -> dict:
-        # The UI can browse another actor's memories by passing ?actor=; default to the viewer.
+        scope = caller_scope(request)
         _require_memory()
-        return await _managed_call(
-            _state_client().list_memory_entries, actor or _request_actor(request), path_prefix
-        )
+        owner = scope.caller_id if scope else actor or _request_actor(request)
+        result = await _managed_call(_state_client().list_memory_entries, owner, path_prefix)
+        return _caller_memories(result) if scope else result
 
     @app.post("/api/demo/memory/search", include_in_schema=False)
     async def search_memory_entries(request: Request, payload: MemorySearchRequest) -> dict:
-        # payload.actor lets the UI search another actor's memories; default to the viewer.
+        scope = caller_scope(request)
         _require_memory()
-        return await _managed_call(
-            _state_client().search_memory_entries, payload.actor or _request_actor(request), payload
-        )
+        owner = scope.caller_id if scope else payload.actor or _request_actor(request)
+        result = await _managed_call(_state_client().search_memory_entries, owner, payload)
+        return _caller_memories(result) if scope else result
 
     @app.get("/api/demo/memory/pipeline", include_in_schema=False)
-    async def get_memory_pipeline() -> dict:
+    async def get_memory_pipeline(request: Request) -> dict:
+        if caller_scope(request):
+            raise HTTPException(403, "Memory pipelines operate on the entire store.")
         _require_pipeline_stores()
         pipeline = await _managed_call(_state_client().find_memory_pipeline)
         if pipeline is None:
@@ -645,7 +682,9 @@ def install_ui(app: FastAPI) -> None:
         return {"pipeline": pipeline, "runs": _recent_runs(runs)}
 
     @app.post("/api/demo/memory/pipeline/run", include_in_schema=False, response_model=None)
-    async def run_memory_pipeline() -> dict | JSONResponse:
+    async def run_memory_pipeline(request: Request) -> dict | JSONResponse:
+        if caller_scope(request):
+            raise HTTPException(403, "Memory pipelines operate on the entire store.")
         _require_pipeline_stores()
         pipeline = await _managed_call(_state_client().find_memory_pipeline)
         if pipeline is None:
@@ -654,23 +693,32 @@ def install_ui(app: FastAPI) -> None:
 
     @app.post("/api/demo/sessions", include_in_schema=False)
     async def ensure_session(request: Request) -> dict:
+        scope = caller_scope(request)
         _require_session()
+        session_id = _request_session_id(request)
+        if scope:
+            session = await _managed_call(
+                _state_client().ensure_session,
+                scope.caller_id,
+                scope.session_id(session_id),
+                session_id,
+            )
+            return _public_session(session, scope, session_id)
         return await _managed_call(
-            _state_client().ensure_session,
-            _request_actor(request),
-            _request_session_id(request),
+            _state_client().ensure_session, _request_actor(request), session_id
         )
 
     @app.get("/api/demo/sessions", include_in_schema=False)
     async def list_sessions(request: Request) -> dict:
+        scope = caller_scope(request)
         session_id = _request_session_id(request)
-        actor = _request_actor(request)
+        actor = scope.caller_id if scope else _request_actor(request)
         if not _session_store():
             return {
                 "sessions": [
                     {
                         "session_id": session_id,
-                        "actor_id": actor,
+                        "actor_id": "me" if scope else actor,
                         "metadata": {"client": "agentbricks-demo-ui-local"},
                     }
                 ],
@@ -678,6 +726,21 @@ def install_ui(app: FastAPI) -> None:
                 "managed": False,
             }
         result = await _managed_call(_state_client().list_sessions, actor)
+        if scope:
+            sessions = []
+            for row in result.get("sessions", []):
+                metadata = row.get("metadata") if isinstance(row, dict) else None
+                if not isinstance(metadata, dict):
+                    continue
+                public_id = metadata.get("public_session_id")
+                if (
+                    isinstance(public_id, str)
+                    and public_id
+                    and row.get("actor_id") == scope.caller_id
+                    and row.get("session_id") == scope.session_id(public_id)
+                ):
+                    sessions.append(_public_session(row, scope, public_id))
+            return {"sessions": sessions, "current_session_id": session_id, "managed": True}
         return {
             **result,
             "sessions": _chat_sessions(result),
@@ -687,9 +750,13 @@ def install_ui(app: FastAPI) -> None:
 
     @app.post("/api/demo/sessions/{session_id}/open", include_in_schema=False)
     async def open_session(request: Request, session_id: str) -> JSONResponse:
+        scope = caller_scope(request)
         _require_session()
-        session = await _managed_call(_state_client().get_session, session_id)
-        if session.get("actor_id") != _request_actor(request):
+        key = scope.session_id(session_id) if scope else session_id
+        session = await _managed_call(_state_client().get_session, key)
+        if scope:
+            _public_session(session, scope, session_id)
+        elif session.get("actor_id") != _request_actor(request):
             raise HTTPException(status_code=403, detail="Session belongs to another actor.")
         return JSONResponse(
             {
@@ -701,21 +768,29 @@ def install_ui(app: FastAPI) -> None:
 
     @app.get("/api/demo/session", include_in_schema=False)
     async def get_session(request: Request) -> dict:
+        scope = caller_scope(request)
         _require_session()
-        return await _managed_call(_state_client().get_session, _request_session_id(request))
+        public_id = _request_session_id(request)
+        key = scope.session_id(public_id) if scope else public_id
+        session = await _managed_call(_state_client().get_session, key)
+        return _public_session(session, scope, public_id) if scope else session
 
     @app.post("/api/demo/session/items", include_in_schema=False)
     async def append_session_items(request: Request, payload: SessionItemsRequest) -> dict:
+        scope = caller_scope(request)
         _require_session()
-        return await _managed_call(
-            _state_client().append_session_items,
-            _request_session_id(request),
-            payload.items,
-        )
+        public_id = _request_session_id(request)
+        key = scope.session_id(public_id) if scope else public_id
+        result = await _managed_call(_state_client().append_session_items, key, payload.items)
+        return {"session_items": result.get("session_items", [])} if scope else result
 
     @app.get("/api/demo/session/items", include_in_schema=False)
     async def list_session_items(request: Request) -> dict:
+        scope = caller_scope(request)
         session_id = _request_session_id(request)
+        if scope:
+            result = await _checkpoint_history(scope.session_id(session_id), scope.caller_id)
+            return {**result, "session_id": session_id}
         actor = _request_actor(request)
         if not app.auth_policy.requires_user:
             return await _checkpoint_history(session_id, actor)
