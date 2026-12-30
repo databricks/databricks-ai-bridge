@@ -23,6 +23,7 @@ from __future__ import annotations
 import base64
 import builtins
 import hashlib
+import logging
 import random
 from collections import defaultdict
 from typing import Any, Iterator, Mapping, Optional, Sequence
@@ -42,6 +43,8 @@ from langgraph.checkpoint.base import (
 from langgraph.checkpoint.memory import InMemorySaver
 
 from databricks_agentkit.runtime.session_store_client import Session, SessionStoreClient
+
+logger = logging.getLogger(__name__)
 
 # Discriminators stored inside each session item's `data` JSON.
 _EVENT_CHECKPOINT = "checkpoint"
@@ -240,9 +243,42 @@ class DatabricksSessionStoreSaver(BaseCheckpointSaver[str]):
         self._client.append_items(session, items=[item])
 
     def delete_thread(self, thread_id: str, actor_id: str = "") -> None:
-        """Remove all checkpoints and writes for a thread (via ClearSessionItems)."""
-        session = self._resolve_session(thread_id, actor_id, "")
-        self._client.clear_items(session)
+        """Remove all checkpoints and writes for a thread, in every namespace (via ClearSessionItems).
+
+        Each namespace is its own session, and the store can list sessions only by actor, so this
+        lists the actor's sessions (``actor_id``, else the default namespace session's actor) and
+        clears those that belong to the thread. A thread that was never written is left as is.
+
+        A thread with no default namespace session, such as one whose subgraph checkpoints were
+        saved before its root under ``durability="exit"``, has no actor to list by, so pass
+        ``actor_id`` to clear its other namespaces; without it they are kept.
+        """
+        default_id = _session_id(thread_id, "")
+        default = self._sessions.get(default_id)
+        if default is None:
+            try:
+                default = self._client.get_session(session_id=default_id)
+            except tuple(_not_found_errors()) as _:  # type: ignore[misc]
+                default = None
+        actor = actor_id or (default.actor_id if default is not None else "")
+        if actor and not self._client.can_list_sessions_of(actor):
+            logger.warning(
+                "delete_thread(%r) cleared only the default namespace: the session store cannot list "
+                "sessions of an actor_id that contains both quote kinds, so other namespaces are kept",
+                thread_id,
+            )
+        elif actor:
+            for session in self._client.list_sessions(actor_id=actor):
+                checkpoint_ns = session.metadata.get("checkpoint_ns", "")
+                if (
+                    checkpoint_ns
+                    and session.metadata.get("langgraph_thread_id") == thread_id
+                    and session.session_id == _session_id(thread_id, checkpoint_ns)
+                ):
+                    self._client.clear_items(session)
+        # Clear the default namespace last, so a failure above leaves it to find the rest on a retry.
+        if default is not None:
+            self._client.clear_items(default)
 
     # ----- read path ----------------------------------------------------------
 

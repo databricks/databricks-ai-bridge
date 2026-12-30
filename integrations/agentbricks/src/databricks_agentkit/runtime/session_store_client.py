@@ -20,6 +20,17 @@ from databricks.sdk import WorkspaceClient
 from databricks_agentkit.runtime.workspace import workspace_client as default_workspace_client
 
 _API_ROOT = "/api/2.0/agents"
+_LIST_SESSIONS_PAGE_SIZE = 100
+
+
+def _actor_id_filter(actor_id: str) -> Optional[str]:
+    # The store takes the text between the quotes verbatim (no escape sequences), so the id is sent
+    # raw: JSON escaping would turn non-ASCII or a backslash into text that matches no session.
+    if '"' not in actor_id:
+        return f'actor_id = "{actor_id}"'
+    if "'" not in actor_id:
+        return f"actor_id = '{actor_id}'"
+    return None
 
 
 @dataclass(frozen=True)
@@ -71,6 +82,43 @@ class SessionStoreClient:
         query = {"session_id": session_id} if session_id else None
         resp: dict[str, Any] = self._api.do("POST", self._sessions_path(), query=query, body=body)  # type: ignore[assignment]
         return self._session(resp)
+
+    @staticmethod
+    def can_list_sessions_of(actor_id: str) -> bool:
+        """Whether ``list_sessions`` can filter by ``actor_id``.
+
+        The store's filter quotes the value with no escapes, so an id holding both quote kinds can't
+        be expressed.
+        """
+        return _actor_id_filter(actor_id) is not None
+
+    def list_sessions(self, *, actor_id: str) -> Iterator[Session]:
+        """Yield every session of ``actor_id`` (paginating transparently).
+
+        Ordered by ``create_time``, the only order whose page tokens visit each session exactly once.
+        Raises ``ValueError`` when ``can_list_sessions_of(actor_id)`` is false.
+        """
+        actor_filter = _actor_id_filter(actor_id)
+        if actor_filter is None:
+            raise ValueError(
+                "actor_id contains both a double and a single quote, which the session store's "
+                "list filter cannot express"
+            )
+        page_token: Optional[str] = None
+        while True:
+            query: dict[str, Any] = {
+                "filter": actor_filter,
+                "order_by": "create_time asc",
+                "page_size": _LIST_SESSIONS_PAGE_SIZE,
+            }
+            if page_token:
+                query["page_token"] = page_token
+            resp: dict[str, Any] = self._api.do("GET", self._sessions_path(), query=query)  # type: ignore[assignment]
+            for session in resp.get("sessions", []):
+                yield self._session(session)
+            page_token = resp.get("next_page_token")
+            if not page_token:
+                return
 
     def append_items(self, session: Session, *, items: Sequence[Any]) -> None:
         if not items:
