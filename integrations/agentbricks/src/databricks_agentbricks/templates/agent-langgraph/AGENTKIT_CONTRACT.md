@@ -47,9 +47,14 @@ another source edit.
 ### Sessions and memory
 
 Use `checkpointer()` for managed state and merge `thread_config(session_id, actor)` into every
-graph run. The helper selects the bound Session Store or an in-process saver; explicit arguments
-and environment overrides take precedence. It caches the saver per process, so restart after a
-binding change. The application state must be serializable by the selected saver.
+graph run. `checkpointer()` selects the bound Session Store or an in-process saver and caches it per
+process. Explicit arguments and environment overrides take precedence. Restart after a binding
+change. The application state must be serializable by the selected saver.
+
+Use the session ID from `InvocationContext` for both execution and recovery. The durable saver
+looks up checkpoints by thread ID and checkpoint namespace. It records the actor when it creates
+the session. Changing actors does not start a new thread. Apply the same owner mapping to history
+reads as to invocations, including when adapting the chat UI.
 
 Include `memory_tools(actor)` in model and execution wiring. It returns no tools when unconfigured.
 Its closures capture actor identity, so never reuse them across users. The application owns trusted

@@ -2,7 +2,7 @@
 
 A LangGraph agent served by `databricks_agentkit.DurableAgentServer`. The managed runtime keeps invocation state and events in
 memory during `agentbricks dev`. Deployment attaches a persistent Runtime Store, so invocation state and
-events survive process loss and interrupted work can be recovered.
+events survive process loss. See [Crash recovery](#crash-recovery) for when work can resume.
 
 The generated project separates portable agent execution from the managed HTTP protocol:
 
@@ -53,9 +53,8 @@ The Session Store keeps one conversation's state, keyed by the top-level `sessio
 keeps facts the agent recalls across conversations, keyed by `actor`: `runtime/adapter.py` reads
 `input.actor` and passes it to `memory_tools(actor)`. If you leave out `actor`, it defaults to the
 `session_id`, so long-term memory won't carry across sessions. For memory that persists, pass a stable
-`actor`, such as the end user's ID, from trusted application context. With a request-user
-(`auth = "user"`) tool bound, the adapter also namespaces a supplied `actor` to the signed-in user; see
-[Request-user authorization](#request-user-authorization).
+`actor` from trusted application context. Changing `actor` alone keeps the same conversation.
+See [Request-user authorization](#request-user-authorization) for per-user scoping.
 
 Memory is off by default under `agentbricks dev`, so try it against the deployed app: two
 invocations with different `session_id`s and the same `actor`.
@@ -134,9 +133,10 @@ agentbricks sessions bind my-agent-sessions
 
 ## Crash recovery
 
-Deployment with a Runtime Store supports invocation recovery after worker loss. Graph checkpoint
-persistence requires a Session Store separately. Recovery can replay work, so tools must tolerate
-repeated side effects. See [Recovery and durability](AGENTKIT_CONTRACT.md#recovery-and-durability).
+The Runtime Store can recover work after worker loss when request-user authorization is off.
+Graph checkpoints require a separate Session Store for persistence. Recovery can replay work,
+so tools must tolerate repeated side effects.
+See [Recovery and durability](AGENTKIT_CONTRACT.md#recovery-and-durability).
 
 ## Chat app
 
@@ -162,7 +162,8 @@ Use `agentbricks init --framework langgraph --disable-chat-app` for API-only out
   ```
 
   `--path` is the entry's key in the store, not a file on your machine; the deployed chat app uses
-  the signed-in user's email as the actor.
+  the signed-in user's email as the actor when available. With request-user authorization, the
+  agent scopes that value to the user, so a raw email key won't match.
 - Route the agent's model through a Unity Gateway model service you own with
   `agentbricks experimental models bind`, then search for a better model and prompt on your own
   eval set with `agentbricks experimental models upgrade`. These commands are experimental, so
@@ -189,14 +190,33 @@ continues to use the application/default identity. Deployed user tools require t
 and never fall back to application credentials. Model, memory-service, session-service, and custom
 MCP server credentials are unchanged.
 
-`runtime/main.py` derives the invocation policy after `configure()`. The runtime adapter namespaces
-public session IDs and actor values for the request owner, then passes only `workspace_client_for`
-to the framework-native agent. Internal session keys are never returned to clients.
+With request-user authorization off (the default for app-only tools), the runtime uses supplied
+IDs directly. In this mode a trusted backend must assign or authorize each user's invocation IDs,
+session IDs, and actors, including on retries and reads. An `input.actor` value alone cannot
+establish ownership.
 
-User-policy invocations use the existing Runtime for synchronous, streaming, and background calls,
-including status polling, event replay, and invocation-ID idempotency. The Runtime Store persists no
-credential; request-user authentication remains process-local for the active first attempt. A
-replacement attempt fails with `MCP_USER_AUTH_RECOVERY_UNSUPPORTED` before agent code runs.
+To scope conversations to signed-in Databricks Apps users while keeping tools on `auth = "app"`,
+add this to the generated `agent.toml` and redeploy.
+
+```toml
+[auth.user]
+required = true
+```
+
+This enables the same request-user policy as a tool with `auth = "user"`. In either case,
+the deployed app requires a user identity and an on-behalf-of (OBO) access token from trusted
+Apps ingress. Automatic recovery of in-flight work is unavailable even when every tool runs
+as the app. Local `agentbricks dev` uses a single developer identity.
+
+The runtime scopes invocation IDs (including retries, status and event replay) and session IDs to the
+signed-in user. The adapter scopes an explicit `input.actor` to that user and otherwise uses the
+scoped session ID. The chat transcript reloads with the same public `session_id`. This policy
+does not migrate existing sessions or memories. Review the demo's store management routes
+separately before sharing the app.
+
+The adapter passes the `workspace_client_for` resolver to the agent. For synchronous, streaming,
+and background calls, the worker keeps credentials in memory only for the first attempt. A replacement
+attempt fails with `MCP_USER_AUTH_RECOVERY_UNSUPPORTED` before agent code runs.
 Interactive approval uses a new authenticated invocation and rebuilds tools with that request's
 credentials. The agent's existing namespaced memory, conversation store, and checkpointer behavior
 is unchanged; OBO does not add another saver.

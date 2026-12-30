@@ -97,10 +97,10 @@ def checkpointer(store: str | None = None) -> BaseCheckpointSaver:
 def thread_config(session_id: str, actor: str | None = None) -> RunnableConfig:
     """Run config that anchors this request to ``session_id``'s conversation thread.
 
-    Includes ``actor_id`` because the durable saver maps it onto the Session's actor; it's ignored by
-    the in-memory default. ``actor`` partitions the durable store — the caller supplies it (typically
-    the signed-in user), so each user's threads stay separate; it defaults to ``session_id`` (one
-    actor per conversation).
+    Supply a ``session_id`` scoped to the conversation's owner. The durable saver looks up a
+    session by thread ID and checkpoint namespace. It records ``actor`` (defaulting to
+    ``session_id``) when creating the session. Changing the actor does not select a different
+    thread. The in-memory saver ignores the actor.
     """
     return {"configurable": {"thread_id": session_id, "actor_id": actor or session_id}}
 
