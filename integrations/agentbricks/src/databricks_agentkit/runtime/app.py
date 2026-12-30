@@ -18,7 +18,12 @@ from pydantic import JsonValue as PydanticJsonValue
 from starlette.middleware.cors import CORSMiddleware
 from starlette.types import ASGIApp
 
-from databricks_agentkit.runtime.auth import AuthError, InvocationAuthPolicy, RequestAuthContext
+from databricks_agentkit.runtime.auth import (
+    AuthError,
+    InvocationAuthPolicy,
+    RequestAuthContext,
+    caller_id_from_headers,
+)
 from databricks_agentkit.runtime.cors import (
     allowed_origins_from_environment,
     validate_allowed_origins,
@@ -204,12 +209,14 @@ class DurableAgentServer(FastAPI):
                 reader.set()
             return sequence
 
+        caller_id = request_auth.caller_id if request_auth else invocation_request.get("caller_id")
         context = InvocationContext(
             invocation_id=invocation_id,
             session_id=attempt_context.session_id,
             attempt=attempt_context.attempt,
             _attempt_context=replace(attempt_context, _emit=emit),
             request_auth=request_auth,
+            caller_id=caller_id if isinstance(caller_id, str) else None,
         )
         function = self._recovery_hook if context.is_recovery else self._invoke_hook
         try:
@@ -249,6 +256,9 @@ class DurableAgentServer(FastAPI):
         }
         if self.auth_policy.requires_user:
             invocation_request["invocation_id"] = invocation_id
+        elif (caller_id := caller_id_from_headers(request.headers)) is not None:
+            # Keep the original caller with queued work and include it in retry equality.
+            invocation_request["caller_id"] = caller_id
         try:
             state = await self._runtime.submit(
                 runtime_invocation_id, invocation_request, session_id=session_id

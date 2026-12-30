@@ -89,6 +89,10 @@ connect framework-native agent loops to the managed runtime.
 
 - **`@app.invoke`:** Register an async handler that receives the request's `input` and an
   `InvocationContext`. Return a JSON-serializable result.
+- **`context.caller_id`:** An opaque identifier for the signed-in Databricks Apps principal,
+  stable within the same workspace and app even when all tools use app auth. It comes from
+  `X-Forwarded-User` at the trusted Apps ingress. Local runs and requests without that identity
+  receive `None`. Use it for caller-specific state. Tool authorization remains separate.
 - **`await context.emit(event)`:** Publish a JSON event from the handler or adapter. The Runtime
   stores and delivers events through its streaming API.
 - **`@app.recover`:** Register the handler the runtime calls for a replacement attempt after interrupted
@@ -113,6 +117,12 @@ Newly generated runtime code imports from `databricks_agentkit`. The AgentKit cl
 An **invocation** is one managed agent run. The client-supplied UUID `id` acts as an idempotency key
 while its Runtime record is retained. Request-user invocation IDs are internally namespaced by the
 forwarded principal so users cannot collide with each other.
+
+For app-auth invocations the runtime saves the opaque caller ID with the request so queued work
+and recovery use the original identity. A retry must match the original caller as well as the
+input and session. Adding, changing or losing the caller ID returns HTTP 409. Older records have
+no caller ID and recover with `None`. A signed-in retry of such a record also returns HTTP 409.
+Invocation and session keys are unchanged.
 
 Clients may also supply an optional top-level `session_id`. Runtime persists it separately from the
 opaque `input`, serializes invocations that share it, and exposes it as `context.session_id`. If it
