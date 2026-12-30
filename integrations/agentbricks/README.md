@@ -1304,10 +1304,10 @@ Grant those transitive dependencies manually when the called service uses the Ap
 required direct grant cannot be read, applied, or verified, deploy stops before source upload and
 leaves the currently deployed version untouched.
 
-`DurableAgentServer` derives its request-auth policy directly from the managed tool bindings in
-`agent.toml`. Projects do not maintain a separate request-auth contract marker: a managed tool with
-`auth = "user"` requires a transient request-user credential. Code-first tools can declare any
-additional API scopes that Agent Bricks cannot infer from Python:
+On Databricks Apps, `DurableAgentServer` requires user credentials for each invocation if a tool uses
+`auth = "user"` or you set `required = true` under `[auth.user]` in `agent.toml`. This setting
+applies even if every managed tool uses `auth = "app"`. Those tools still run as the App. For
+code-first tools, declare any additional API scopes that Agent Bricks cannot infer from Python:
 
 ```toml
 [auth.user]
@@ -1355,14 +1355,20 @@ enforces affinity to the accepting worker. A replacement attempt after
 failure recovery stops with `MCP_USER_AUTH_RECOVERY_UNSUPPORTED` because no user credential is
 available; neither the invoke nor recovery handler runs for that attempt.
 
-Event reconnection does not resume execution. OBO approval/resume remains unsupported
-(`MCP_USER_AUTH_HITL_UNSUPPORTED`). Upgrade all replicas before relying on affinity; see the
+To respond to a pending approval, the same signed-in user submits `input.resume.decisions` with a
+new invocation `id`, the same `session_id`, and the same `input.actor` if supplied. The new request
+provides fresh credentials. Bind a Session Store to preserve pending approvals across worker restarts.
+Reconnecting to the event stream only replays events. See the approval examples for
+[LangGraph](src/databricks_agentbricks/templates/agent-langgraph/README.md#human-approval) and
+[OpenAI Agents](src/databricks_agentbricks/templates/agent-openai/README.md#human-approval).
+
+Upgrade all replicas before relying on affinity. See the
 [runtime guide](src/databricks_agentkit/runtime/README.md#deployed-execution) for details.
 
-Before deploying user-auth tools from an older project, migrate its request handler and framework
-adapter to the current request-auth-aware `DurableAgentServer` template, then explicitly choose `user` or
-`app` on **every** managed MCP, sandbox, or Genie entry. Changing `agent.toml` alone does not
-upgrade copied Python adapter code. Outdated adapters fail closed rather than silently using App
+If your project predates request-user approvals, update `agent/agent.py` and `runtime/adapter.py`
+from the current template. Changing `agent.toml` or upgrading the package does not rewrite these
+files. Before deploying user-auth tools, explicitly choose `user` or `app` on **every** managed
+MCP, sandbox, or Genie entry. Outdated adapters fail closed rather than silently using App
 identity. App-only legacy projects and generic bring-your-own source directories keep the existing
 path.
 

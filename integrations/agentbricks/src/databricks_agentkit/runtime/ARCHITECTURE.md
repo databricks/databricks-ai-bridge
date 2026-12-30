@@ -78,9 +78,11 @@ task releases pending credentials after terminal state or takeover, checking onl
 Retries on other replicas cannot replace the owner's credentials. Credentials are never persisted.
 
 OBO recovery fails before agent code with `MCP_USER_AUTH_RECOVERY_UNSUPPORTED`, including takeover
-before the first attempt. Polling/event replay does not restore auth. New invocations get fresh auth,
-but generated LangGraph/OpenAI adapters still reject OBO approval/resume with
-`MCP_USER_AUTH_HITL_UNSUPPORTED`; checkpoint resume supports app-auth runs.
+before the first attempt. Polling and event replay do not restore credentials.
+
+Interactive approval starts a new invocation. The generated LangGraph and OpenAI Agents adapters
+resume the same user's saved interruption with a new invocation `id`, the same `session_id` and
+fresh request credentials. A bound Session Store preserves the paused state across worker restarts.
 
 Initialization adds nullable `worker_id UUID` and `recovery_affinity TEXT` columns. Legacy rows stay
 unassigned in the default group. Upgrade all replicas before relying on affinity: old SDKs issue SQL
