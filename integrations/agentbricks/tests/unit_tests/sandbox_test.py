@@ -249,6 +249,23 @@ def test_add_sandbox_rejects_ambiguous_legacy_project_without_writes(tmp_path: p
     assert mcps.read_text() == original
 
 
+def test_legacy_add_sandbox_for_google_adk_asks_for_agent_toml(tmp_path: pathlib.Path):
+    # ADK scaffolds read sandbox bindings from agent.toml; there is no mcps.py edit for them.
+    project, mcps = _project(tmp_path, framework="google-adk")
+    original = mcps.read_text()
+
+    result = CliRunner().invoke(
+        add_sandbox,
+        ["--source", str(project), "--scope", "catalog.schema.volume"],
+        obj=_TextCtx(),
+    )
+
+    assert result.exit_code != 0
+    assert "Sandbox for Google ADK needs agent.toml." in result.output
+    assert "agentbricks tools add sandbox" in result.output
+    assert mcps.read_text() == original
+
+
 def test_add_sandbox_rejects_unsupported_framework_without_writes(tmp_path: pathlib.Path):
     project, mcps = _project(tmp_path, framework="custom")
     original = mcps.read_text()

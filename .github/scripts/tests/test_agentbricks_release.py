@@ -94,20 +94,20 @@ class StampTest(unittest.TestCase):
         )
         self.templates = []
         for name in (
-            "agent-langgraph", "agent-openai", "custom-agent-langgraph", "custom-agent-openai"
+            "agent-langgraph", "agent-openai", "agent-google-adk",
+            "custom-agent-langgraph", "custom-agent-openai", "custom-agent-google-adk",
         ):
             path = self.root / release.TEMPLATE_BASE_PATH / name / "pyproject.toml"
             path.parent.mkdir(parents=True)
-            extra = "[langgraph]" if "langgraph" in name and not name.startswith("custom") else (
-                "[openai]" if "openai" in name and not name.startswith("custom") else ""
-            )
+            # The managed-server templates install their framework's extra; custom ones don't.
+            extra = "" if name.startswith("custom") else f"[{name.removeprefix('agent-')}]"
             path.write_text(
                 '[project]\nversion = "0.1.0"\n'
                 f'dependencies = ["databricks-agentbricks{extra}>=0.3.0", "rich>=13.7"]\n'
             )
             self.templates.append(path)
 
-    def test_release_stamp_updates_package_and_four_template_minimums(self) -> None:
+    def test_release_stamp_updates_package_and_template_minimums(self) -> None:
         release.stamp_release(self.root, "0.4.0", templates=True)
         self.assertIn('version = "0.4.0"  # current', self.package.read_text())
         self.assertIn('version = "9.9.9"', self.package.read_text())

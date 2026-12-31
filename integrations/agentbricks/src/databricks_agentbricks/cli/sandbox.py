@@ -18,7 +18,7 @@ from databricks_agentbricks.errors import AgentCliError
 from databricks_agentbricks.presentation import render
 from databricks_agentbricks.projects.agent_project import Scope
 from databricks_agentbricks.projects.config import load_project_metadata
-from databricks_agentbricks.projects.types import AgentFramework
+from databricks_agentbricks.projects.types import FRAMEWORK_LABELS, AgentFramework
 from databricks_agentkit.runtime import tool_manifest
 
 _BEGIN_MARKER = "# BEGIN: agentbricks add-sandbox"
@@ -767,7 +767,14 @@ def add_sandbox(
         )
 
     metadata = load_project_metadata(project, framework_override=framework)
-    adapter = _SANDBOX_ADAPTERS[metadata.framework]
+    adapter = _SANDBOX_ADAPTERS.get(metadata.framework)
+    if adapter is None:
+        # Only the legacy templates have an agent/mcps.py this path knows how to edit; newer
+        # frameworks read sandbox bindings from agent.toml.
+        raise AgentCliError(
+            f"Sandbox for {FRAMEWORK_LABELS[metadata.framework]} needs agent.toml.",
+            hint="Run agentbricks tools add sandbox.",
+        )
     target, effective_policy, changed = adapter.apply(project, policy)
     effective_scopes, effective_permission = _policy_cli_values(effective_policy)
 

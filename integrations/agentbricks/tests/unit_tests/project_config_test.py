@@ -40,6 +40,7 @@ def test_metadata_rejects_unsupported_framework_before_writing(tmp_path: pathlib
     [
         ("databricks-langchain", AgentFramework.LANGGRAPH),
         ("databricks-openai", AgentFramework.OPENAI),
+        ("google-adk", AgentFramework.GOOGLE_ADK),
     ],
 )
 def test_framework_inferred_from_dependencies_is_enum(

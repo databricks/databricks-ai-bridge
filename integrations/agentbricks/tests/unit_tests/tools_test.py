@@ -909,3 +909,66 @@ def test_write_refuses_invalid_toml_and_keeps_old_file(tmp_path: pathlib.Path, m
     with pytest.raises(AgentCliError, match="invalid agent manifest"):
         manifest.write()
     assert manifest.path.read_bytes() == before
+
+
+def test_google_adk_project_loads_cli_written_bindings(tmp_path: pathlib.Path, monkeypatch):
+    """`tools add` bindings in a google-adk project reach the ADK adapter's toolsets and tools."""
+    pytest.importorskip("google.adk", reason="Requires databricks-agentbricks[google-adk]")
+    from types import SimpleNamespace
+    from typing import Any
+
+    from databricks_agentkit.google_adk import genie as adk_genie
+    from databricks_agentkit.google_adk import mcp as adk_mcp
+
+    _disable_downscope(monkeypatch)
+    project = _project(tmp_path, "google-adk")
+    space = "0" * 32
+    for args in (
+        ("add", "sandbox"),
+        ("add", "mcp", "system.ai.web_search"),
+        ("add", "uc-function", "main.tools.lookup"),
+        ("add", "genie-one"),
+        ("add", "genie-agent", space),
+    ):
+        result = _invoke(project, *args)
+        assert result.exit_code == 0, result.output
+
+    monkeypatch.setenv("AGENTBRICKS_PROJECT_ROOT", str(project))
+    host = "https://example.cloud.databricks.com"
+    client = SimpleNamespace(config=SimpleNamespace(host=host, authenticate=lambda: {}))
+    monkeypatch.setattr(adk_mcp, "workspace_client", lambda: client)
+
+    toolsets: list[Any] = list(adk_mcp.mcp_toolsets())
+    sandbox = next(t for t in toolsets if isinstance(t, adk_mcp.DatabricksSandboxToolset))
+    assert sandbox.protected_meta()["databricks_access_token_included"] is True
+    assert sorted(
+        getattr(toolset, "url", None) or toolset._connection_params.url for toolset in toolsets
+    ) == sorted(
+        [
+            f"{host}/ai-gateway/mcp-services/system.ai.sandbox",
+            f"{host}/ai-gateway/mcp-services/system.ai.web_search",
+            f"{host}/api/2.0/mcp/functions/main/tools/lookup",
+            f"{host}/api/2.0/mcp/genie",
+        ]
+    )
+    genie_names = {tool.name for tool in adk_genie.genie_tools()}
+    assert len(genie_names) == 3
+    assert all(name.endswith(("_ask", "_poll", "_query_result")) for name in genie_names)
+
+
+def test_add_sandbox_command_writes_the_binding_in_a_google_adk_project(
+    tmp_path: pathlib.Path, monkeypatch
+):
+    from databricks_agentbricks.cli.sandbox import add_sandbox
+
+    project = _project(tmp_path, "google-adk")
+
+    result = CliRunner().invoke(
+        add_sandbox,
+        ["--source", str(project), "--scope", "main.data.files"],
+        obj=_Ctx(),
+    )
+
+    assert result.exit_code == 0, result.output
+    assert AgentProject.load(project).tools[0].source.kind == "sandbox"
+    assert (project / "agent" / "mcps.py").read_text(encoding="utf-8") == "ORIGINAL = True\n"

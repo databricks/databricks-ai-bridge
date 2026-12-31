@@ -139,7 +139,7 @@ _Options_
 
 | Option | Values | Default | Required | Description |
 | --- | --- | --- | --- | --- |
-| `--framework <langgraph|openai>` | `langgraph` \| `openai` | `langgraph` | no | Agent framework: langgraph (LangGraph, default) or openai (OpenAI Agents SDK). |
+| `--framework <langgraph|openai|google-adk>` | `langgraph` \| `openai` \| `google-adk` | `langgraph` | no | Agent framework: langgraph (LangGraph, default), openai (OpenAI Agents SDK), or google-adk (Google ADK). |
 | `--server <agentbricks|custom>` | `agentbricks` \| `custom` | `agentbricks` | no | Use the managed invocation server (`agentbricks` is the existing `agent.toml` value) or a minimal custom FastAPI server. |
 | `--profile <PROFILE>` | string | - | no | Seed a local .env with this DATABRICKS_CONFIG_PROFILE so `agentbricks dev` works immediately (defaults to the profile from -p / `agentbricks login`). |
 | `--disable-chat-app` | flag | - | no | Scaffold the API-only backend, without the browser chat app. |
@@ -147,7 +147,7 @@ _Options_
 | `--memory-store <MEMORY_STORE>` | string | - | no | Name for the declared memory store (default: a unique name derived from --name or the directory, <name>-<token>-memory). Only --server agentbricks declares stores by default. |
 | `--session-store <SESSION_STORE>` | string | - | no | Name for the declared session store (default: a unique name derived from --name or the directory, <name>-<token>-sessions). |
 | `--name <NAME>` | string | - | no | Deployment name, recorded in agent.toml as [agent].deployment_name. Deploys as agent-bricks-<name>, so it can be up to 17 lowercase letters, digits, and hyphens. Also names the default stores and tracing experiment (default: derived from the directory, shortened to fit). |
-| `--existing` | flag | - | no | Prepare a coding-agent migration bundle for an existing LangGraph or OpenAI Agents SDK project (defaults to `.`). Requires `--server agentbricks`. |
+| `--existing` | flag | - | no | Prepare a coding-agent migration bundle for an existing LangGraph, OpenAI Agents SDK, or Google ADK project (defaults to `.`). Requires `--server agentbricks`. |
 
 ### `agentbricks doctor`
 

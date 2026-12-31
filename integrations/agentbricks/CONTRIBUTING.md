@@ -39,7 +39,7 @@ re-run:
 | --- | --- | --- |
 | **CLI** | the `agentbricks` command (`databricks_agentbricks.cli` and its command modules) | editable install -> runs live from your working tree |
 | **Templates** | the project scaffolds under `src/databricks_agentbricks/templates/` | shipped inside the package; `agentbricks init` copies the template matching the installed CLI via `importlib.resources`, which for an editable install resolves to your source tree |
-| **SDK / runtime** | `databricks_agentkit.AgentKitClient`, `databricks_agentkit.runtime`, the `langgraph`/`openai` adapters, `DurableAgentServer` | a scaffold depends on the **released** `databricks-agentbricks` distribution from PyPI; opt into local or unreleased code with a `[tool.uv.sources]` override (see below) |
+| **SDK / runtime** | `databricks_agentkit.AgentKitClient`, `databricks_agentkit.runtime`, the `langgraph`/`openai`/`google_adk` adapters, `DurableAgentServer` | a scaffold depends on the **released** `databricks-agentbricks` distribution from PyPI; opt into local or unreleased code with a `[tool.uv.sources]` override (see below) |
 
 ## Editable install (CLI + templates)
 
