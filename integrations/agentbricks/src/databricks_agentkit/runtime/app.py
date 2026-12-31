@@ -68,6 +68,10 @@ class DurableAgentServer(FastAPI):
     ``agentbricks dev`` selects a process-local Runtime Store. A deployed Agent Bricks server receives a
     Lakebase-backed Runtime Store, which preserves invocation state and can recover stale work when
     a handler is registered with :meth:`recover`.
+
+    Set ``bind_caller_id=True`` to bind app-auth invocations to the signed-in Apps
+    caller for retries, polling, and event replay. This exposes ``context.caller_id``
+    without requiring user credentials. Request-user authentication is unaffected.
     """
 
     def __init__(
@@ -76,6 +80,7 @@ class DurableAgentServer(FastAPI):
         runtime_store: RuntimeStore | None = None,
         auth_policy: InvocationAuthPolicy | None = None,
         allowed_origins: list[str] | tuple[str, ...] | None = None,
+        bind_caller_id: bool = False,
     ) -> None:
         self._cors_allowed_origins = (
             allowed_origins_from_environment()
@@ -87,6 +92,7 @@ class DurableAgentServer(FastAPI):
             if auth_policy is not None
             else InvocationAuthPolicy.from_manifest(allow_missing=True)
         )
+        self._bind_caller_id = bind_caller_id and not self.auth_policy.requires_user
         self._scope_to_caller = False
         self._invoke_hook: InvocationHook | None = None
         self._recovery_hook: InvocationHook | None = None
@@ -164,6 +170,8 @@ class DurableAgentServer(FastAPI):
         if self.auth_policy.requires_user:
             raise ValueError("Caller scope requires app-auth tools and request-user auth disabled")
         self._scope_to_caller = uses_apps_ingress()
+        if self._scope_to_caller:
+            self._bind_caller_id = True
 
     def caller_scope(self, request: Request) -> CallerScope | None:
         """Resolve the same caller for custom routes as for the invocation API."""
@@ -292,9 +300,9 @@ class DurableAgentServer(FastAPI):
                 session_id = scope.session_id(session_id)
             invocation_request["caller_id"] = scope.caller_id
             invocation_request["invocation_id"] = invocation_id
-        elif (caller_id := caller_id_from_headers(request.headers)) is not None:
-            # Keep the original caller with queued work and include it in retry equality.
-            invocation_request["caller_id"] = caller_id
+        elif self._bind_caller_id:
+            # Explicit null distinguishes an anonymous bound request from a legacy request.
+            invocation_request["caller_id"] = caller_id_from_headers(request.headers)
         try:
             state = await self._runtime.submit(
                 runtime_invocation_id, invocation_request, session_id=session_id
@@ -349,23 +357,31 @@ class DurableAgentServer(FastAPI):
         assert isinstance(error, AuthError)
         return JSONResponse({"error": error.payload()}, status_code=error.status_code)
 
-    async def _get_request(self, request: Request, invocation_id: UUID) -> JSONResponse:
-        public_invocation_id = str(invocation_id)
-        runtime_invocation_id = self._runtime_invocation_id(request, public_invocation_id)
+    async def _read_invocation(self, request: Request, invocation_id: UUID) -> Invocation:
+        runtime_invocation_id = self._runtime_invocation_id(request, str(invocation_id))
         state = await self._runtime.get_invocation(runtime_invocation_id)
-        if state is None:
+        if state is None or not self._matches_caller(request, state):
             raise HTTPException(404, "invocation not found")
-        return JSONResponse(self._state_payload(state, invocation_id=public_invocation_id))
+        return state
+
+    def _matches_caller(self, request: Request, state: Invocation) -> bool:
+        saved = state.request if isinstance(state.request, dict) else {}
+        if not self._bind_caller_id:
+            return "caller_id" not in saved
+        return "caller_id" in saved and saved["caller_id"] == caller_id_from_headers(
+            request.headers
+        )
+
+    async def _get_request(self, request: Request, invocation_id: UUID) -> JSONResponse:
+        state = await self._read_invocation(request, invocation_id)
+        return JSONResponse(self._state_payload(state, invocation_id=str(invocation_id)))
 
     async def _events(
         self, request: Request, invocation_id: UUID, after: int = 0
     ) -> StreamingResponse:
-        public_invocation_id = str(invocation_id)
-        runtime_invocation_id = self._runtime_invocation_id(request, public_invocation_id)
-        if await self._runtime.get_invocation(runtime_invocation_id) is None:
-            raise HTTPException(404, "invocation not found")
+        state = await self._read_invocation(request, invocation_id)
         return StreamingResponse(
-            self._event_stream(runtime_invocation_id, after),
+            self._event_stream(state.invocation_id, after),
             media_type="text/event-stream",
         )
 
