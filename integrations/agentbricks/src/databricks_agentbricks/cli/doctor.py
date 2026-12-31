@@ -33,7 +33,7 @@ from databricks_agentbricks.services.deployment.names import (
     fit_base_name,
 )
 
-_SUPPORTED_FRAMEWORKS = ("langgraph", "openai")
+_SUPPORTED_FRAMEWORKS = ("langgraph", "openai", "pi")
 _MAX_CONFIG_BYTES = 512 * 1024
 _MAX_SOURCE_BYTES = 256 * 1024
 _MAX_SOURCE_FILES = 1_000
@@ -62,6 +62,7 @@ _TEST_DIRECTORIES = frozenset({"test", "tests", "testdata"})
 # Keep this synchronized with the public adapter calls exercised by the generated framework
 # templates. Prefix matching is intentionally forbidden: a made-up symbol is not migration proof.
 _FRAMEWORK_ADAPTER_CALLS = {
+    "pi": frozenset({"databricks_agentkit.pi.run_pi"}),
     "langgraph": frozenset(
         {
             "databricks_agentkit.langgraph.checkpointer",
@@ -231,7 +232,7 @@ def _agent_manifest(
         )
     framework = _framework(agent.get("framework"))
     if framework is None:
-        detail = f"{path} must declare agent.framework as langgraph or openai."
+        detail = f"{path} must declare agent.framework as langgraph, openai, or pi."
         return (
             _check("agent_manifest", False, detail),
             _check(
@@ -327,7 +328,7 @@ def _project_metadata(
         ), framework
     if framework is None:
         return _check(
-            "project_metadata", False, f"{path} must declare framework as langgraph or openai."
+            "project_metadata", False, f"{path} must declare framework as langgraph, openai, or pi."
         ), None
     template = result.data.get("template")
     if not isinstance(template, str) or not template.strip():
@@ -1072,6 +1073,12 @@ def inspect_project(directory: pathlib.Path) -> dict[str, Any]:
     if failed == 1 and name_fix is not None:
         # Only the name is wrong: deploying under a name that fits records it, no migration needed.
         next_step = name_fix
+    elif not onboarded and framework == "pi":
+        # Pi's init scaffolds a new app and does not support --existing.
+        target = (
+            "agent.toml" if failed == 1 and manifest_check.status == "fail" else "this Pi project"
+        )
+        next_step = f"Fix the reported issues in {target}, then run `agentbricks doctor` from the project root."
     elif not onboarded:
         framework_option = framework or "<langgraph|openai>"
         next_step = f"agentbricks init --framework {framework_option} --existing <directory>"
@@ -1126,11 +1133,13 @@ def _emit_text(report: dict[str, Any]) -> None:
                 f"Next: run `{next_step}` to deploy under a name that fits"
                 " (it is recorded in agent.toml)."
             )
-        else:
+        elif report["next_step"].startswith("agentbricks init "):
             click.echo(
                 f"Next: use `{next_step}` to prepare migration instructions"
                 " (it does not modify application source)."
             )
+        else:
+            click.echo(f"Next: {next_step}")
 
 
 @click.command()

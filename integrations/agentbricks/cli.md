@@ -139,7 +139,7 @@ _Options_
 
 | Option | Values | Default | Required | Description |
 | --- | --- | --- | --- | --- |
-| `--framework <langgraph|openai>` | `langgraph` \| `openai` | `langgraph` | no | Agent framework: langgraph (LangGraph, default) or openai (OpenAI Agents SDK). |
+| `--framework <langgraph|openai|pi>` | `langgraph` \| `openai` \| `pi` | `langgraph` | no | Agent framework: langgraph (default), openai (OpenAI Agents SDK), or pi (new managed projects only). |
 | `--server <agentbricks|custom>` | `agentbricks` \| `custom` | `agentbricks` | no | Use the managed invocation server (`agentbricks` is the existing `agent.toml` value) or a minimal custom FastAPI server. |
 | `--profile <PROFILE>` | string | - | no | Seed a local .env with this DATABRICKS_CONFIG_PROFILE so `agentbricks dev` works immediately (defaults to the profile from -p / `agentbricks login`). |
 | `--disable-chat-app` | flag | - | no | Scaffold the API-only backend, without the browser chat app. |
@@ -148,6 +148,11 @@ _Options_
 | `--session-store <SESSION_STORE>` | string | - | no | Name for the declared session store (default: a unique name derived from --name or the directory, <name>-<token>-sessions). |
 | `--name <NAME>` | string | - | no | Deployment name, recorded in agent.toml as [agent].deployment_name. Deploys as agent-bricks-<name>, so it can be up to 17 lowercase letters, digits, and hyphens. Also names the default stores and tracing experiment (default: derived from the directory, shortened to fit). |
 | `--existing` | flag | - | no | Prepare a coding-agent migration bundle for an existing LangGraph or OpenAI Agents SDK project (defaults to `.`). Requires `--server agentbricks`. |
+
+For `agentbricks init my-pi --framework pi`, use Linux x64 and run `npm ci --ignore-scripts` in
+the project before local development. Pi enables request-user auth and declares a session store.
+It rejects `--existing`, `--server custom` and `--memory-store`. Only `tools add uc-function` with
+`--auth user` is supported. See [Pi setup](src/databricks_agentbricks/templates/agent-pi/README.md).
 
 ### `agentbricks doctor`
 
