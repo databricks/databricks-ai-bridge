@@ -54,7 +54,8 @@ keeps facts the agent recalls across conversations, keyed by `actor`: `runtime/a
 `input.actor` and passes it to `memory_tools(actor)`. If you leave out `actor`, it defaults to the
 `session_id`, so long-term memory won't carry across sessions. For memory that persists, pass a stable
 `actor` from trusted application context. Changing `actor` alone keeps the same conversation.
-See [Request-user authorization](#request-user-authorization) for per-user scoping.
+With [caller scope](#caller-scope-for-app-auth-tools), the signed-in user is always the actor,
+including when you omit `input.actor`. The example below uses the default delegated mode.
 
 Memory is off by default under `agentbricks dev`, so try it against the deployed app: two
 invocations with different `session_id`s and the same `actor`.
@@ -162,8 +163,8 @@ Use `agentbricks init --framework langgraph --disable-chat-app` for API-only out
   ```
 
   `--path` is the entry's key in the store, not a file on your machine; the deployed chat app uses
-  the signed-in user's email as the actor when available. With request-user authorization, the
-  agent scopes that value to the user, so a raw email key won't match.
+  the signed-in user's email as the actor when available in delegated mode. With caller scope
+  or request-user authorization, the agent uses a scoped key, so a raw email key won't match.
 - Route the agent's model through a Unity Gateway model service you own with
   `agentbricks experimental models bind`, then search for a better model and prompt on your own
   eval set with `agentbricks experimental models upgrade`. These commands are experimental, so
@@ -183,20 +184,49 @@ used verbatim, and it takes precedence over the legacy `__Host-databricks-app-ro
 authentication and is never used as the application's session id. Send that separately as the
 top-level `session_id` in the request body.
 
-# Request-user authorization
+## Caller scope for app-auth tools
+
+To give each signed-in Databricks Apps user their own conversations and memory while tools run
+as the app, add this entry to the `env` list in `app.yaml` and redeploy.
+
+```yaml
+env:
+  - name: AGENTBRICKS_LANGGRAPH_CALLER_SCOPE
+    value: "true"
+```
+
+Use this only behind [trusted Apps ingress](https://docs.databricks.com/aws/en/dev-tools/databricks-apps/http-headers).
+The server requires the Apps user identity and returns HTTP 401 when it is missing. Tools keep
+their app permissions. This mode requires no forwarded access token and supports crash recovery.
+It cannot be combined with request-user authorization. Local `agentbricks dev` stays unscoped.
+
+Keep using public invocation and session IDs. The runtime scopes both to the signed-in caller,
+including retries, polling and event replay. The agent ignores `input.actor` and shares memory
+across that caller's sessions. The chat UI lists the caller's own chats and hides the actor
+selector and store-wide pipeline controls.
+
+**Compatibility.** Enable this option only with an SDK that provides
+`DurableAgentServer.enable_caller_scope()`. Version 0.14.0 lacks this API. The updated template
+stops at startup if enabled on an older SDK. For existing projects, update `runtime/main.py`,
+`runtime/adapter.py` and, if using the UI, `runtime/ui.py` and `ui/app.js` together.
+Older templates ignore this setting. Switching modes changes storage keys without migrating
+prior conversations, memories or invocation IDs. Drain pending work and plan data migration
+before switching. Use dedicated stores for this app.
+
+## Request-user authorization
 
 Declared tools in `agent.toml` select `auth = "user"` or `auth = "app"`; legacy missing auth
 continues to use the application/default identity. Deployed user tools require the request resolver
 and never fall back to application credentials. Model, memory-service, session-service, and custom
 MCP server credentials are unchanged.
 
-With request-user authorization off (the default for app-only tools), the runtime uses supplied
-IDs directly. In this mode a trusted backend must assign or authorize each user's invocation IDs,
-session IDs, and actors, including on retries and reads. An `input.actor` value alone cannot
-establish ownership.
+With both caller scope and request-user authorization off (the default for app-only tools),
+the runtime uses supplied IDs directly. In this mode a trusted backend must assign or authorize
+each user's invocation IDs, session IDs, and actors, including on retries and reads. An
+`input.actor` value alone cannot establish ownership.
 
-To scope conversations to signed-in Databricks Apps users while keeping tools on `auth = "app"`,
-add this to the generated `agent.toml` and redeploy.
+To require request-user credentials even with only `auth = "app"` tools, add this to
+`agent.toml` and redeploy.
 
 ```toml
 [auth.user]

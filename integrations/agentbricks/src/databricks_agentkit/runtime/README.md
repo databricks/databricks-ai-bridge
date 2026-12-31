@@ -142,7 +142,7 @@ Use the same setting on all replicas. Changing the setting prevents retries and 
 created under the other setting, including older unbound records. Older records still recover
 with `None`. Binding leaves invocation and session keys and tool authorization unchanged.
 
-To scope app-auth requests, call `app.enable_caller_scope()` during server setup. On Apps
+The LangGraph template calls `app.enable_caller_scope()` during startup when opted in. On Apps
 this enables caller binding automatically, requires a signed-in caller and scopes invocation
 and session keys before submission and lookup. Each caller gets a separate key space, even
 when reusing a public UUID from an older invocation. Existing records are not migrated.
