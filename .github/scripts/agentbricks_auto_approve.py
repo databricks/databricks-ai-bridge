@@ -339,6 +339,16 @@ def overview(review: str, decision: dict, findings: list[dict] | None = None) ->
     if approach:
         lines += ["**Approach:** " + approach + (" More in **Details**." if more else ""), ""]
 
+    # Keep the user outcome and evidence links visible outside collapsed Details.
+    # These are presentation fields; they never override the approval decision.
+    for label in ("Intent of the PR", "Documentation updated", "Documentation/code drift", "Validation evidence"):
+        match = re.search(
+            rf"^\*\*{re.escape(label)}:\*\*[^\S\n]*(.*?)(?=\n\s*\n|\n\*\*|\n#|\Z)",
+            review, re.MULTILINE | re.DOTALL,
+        )
+        if match:
+            lines += [f"**{label}:** {match[1].strip()}", ""]
+
     lines += ["### Risk", ""]
     rationale = re.search(r"^\*\*Risk rationale:\*\*\s*(.*?)(?=\n\s*\n|\n## |\Z)", review, re.MULTILINE | re.DOTALL)
     lines.append(rationale[1].strip() if rationale else "The reviewer gave no risk rationale.")
