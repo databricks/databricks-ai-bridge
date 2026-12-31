@@ -229,7 +229,18 @@ class DatabricksMCPClient:
         async with _open_mcp_session(
             self.server_url, DatabricksOAuthClientProvider(self.client)
         ) as session:
-            return (await session.list_tools()).tools
+            tools: list[Tool] = []
+            seen_cursors: set[str] = set()
+            page = await session.list_tools()
+            while True:
+                tools.extend(page.tools)
+                cursor = page.next_cursor if _MCP_V2 else page.nextCursor
+                if cursor is None:
+                    return tools
+                if cursor in seen_cursors:
+                    raise RuntimeError("MCP tools/list returned a repeated cursor")
+                seen_cursors.add(cursor)
+                page = await session.list_tools(cursor=cursor)
 
     async def _call_tools_async(
         self,

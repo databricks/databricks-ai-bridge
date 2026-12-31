@@ -1,10 +1,10 @@
 import re
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from databricks.sdk import WorkspaceClient
-from mcp.types import CallToolResult, TextContent, Tool
+from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 
 from databricks_mcp.mcp import (
     EXTERNAL_MCP,
@@ -211,7 +211,7 @@ class TestDatabricksMCPClient:
         """Test asynchronous tool fetching."""
         mock_tools = [_make_tool("test_tool", "Test tool")]
         mock_session = AsyncMock()
-        mock_session.list_tools = AsyncMock(return_value=MagicMock(tools=mock_tools))
+        mock_session.list_tools = AsyncMock(return_value=ListToolsResult(tools=mock_tools))
 
         with _patch_mcp_session(mock_session):
             workspace_client = WorkspaceClient(host="https://test.com", token="test-token")
@@ -222,6 +222,35 @@ class TestDatabricksMCPClient:
 
             assert tools == mock_tools
             mock_session.list_tools.assert_called_once()
+
+    def test_list_tools_follows_cursors_across_empty_pages(self):
+        first, last = _make_tool("first"), _make_tool("last")
+        session = AsyncMock()
+        session.list_tools.side_effect = [
+            ListToolsResult.model_validate({"tools": [first], "nextCursor": "page-2"}),
+            ListToolsResult.model_validate({"tools": [], "nextCursor": "page-3"}),
+            ListToolsResult(tools=[last]),
+        ]
+        client = DatabricksMCPClient("https://example.com/mcp", MagicMock(spec=WorkspaceClient))
+
+        with _patch_mcp_session(session):
+            assert client.list_tools() == [first, last]
+
+        assert session.list_tools.await_args_list == [
+            call(),
+            call(cursor="page-2"),
+            call(cursor="page-3"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_alist_tools_rejects_repeated_cursor(self):
+        session = AsyncMock()
+        page = ListToolsResult.model_validate({"tools": [], "nextCursor": "same"})
+        session.list_tools.side_effect = [page, page]
+        client = DatabricksMCPClient("https://example.com/mcp", MagicMock(spec=WorkspaceClient))
+
+        with _patch_mcp_session(session), pytest.raises(RuntimeError, match="repeated cursor"):
+            await client.alist_tools()
 
     @pytest.mark.asyncio
     async def test_call_tools_async(self):
