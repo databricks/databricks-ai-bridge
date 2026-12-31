@@ -18,7 +18,14 @@ from pydantic import JsonValue as PydanticJsonValue
 from starlette.middleware.cors import CORSMiddleware
 from starlette.types import ASGIApp
 
-from databricks_agentkit.runtime.auth import AuthError, InvocationAuthPolicy, RequestAuthContext
+from databricks_agentkit.runtime.auth import (
+    AuthError,
+    CallerScope,
+    InvocationAuthPolicy,
+    RequestAuthContext,
+    caller_id_from_headers,
+    uses_apps_ingress,
+)
 from databricks_agentkit.runtime.cors import (
     allowed_origins_from_environment,
     validate_allowed_origins,
@@ -61,6 +68,10 @@ class DurableAgentServer(FastAPI):
     ``agentbricks dev`` selects a process-local Runtime Store. A deployed Agent Bricks server receives a
     Lakebase-backed Runtime Store, which preserves invocation state and can recover stale work when
     a handler is registered with :meth:`recover`.
+
+    Set ``bind_caller_id=True`` to bind app-auth invocations to the signed-in Apps
+    caller for retries, polling, and event replay. This exposes ``context.caller_id``
+    without requiring user credentials. Request-user authentication is unaffected.
     """
 
     def __init__(
@@ -69,6 +80,7 @@ class DurableAgentServer(FastAPI):
         runtime_store: RuntimeStore | None = None,
         auth_policy: InvocationAuthPolicy | None = None,
         allowed_origins: list[str] | tuple[str, ...] | None = None,
+        bind_caller_id: bool = False,
     ) -> None:
         self._cors_allowed_origins = (
             allowed_origins_from_environment()
@@ -80,6 +92,8 @@ class DurableAgentServer(FastAPI):
             if auth_policy is not None
             else InvocationAuthPolicy.from_manifest(allow_missing=True)
         )
+        self._bind_caller_id = bind_caller_id and not self.auth_policy.requires_user
+        self._scope_to_caller = False
         self._invoke_hook: InvocationHook | None = None
         self._recovery_hook: InvocationHook | None = None
         self._request_auth: dict[str, RequestAuthContext] = {}
@@ -151,6 +165,18 @@ class DurableAgentServer(FastAPI):
             allow_credentials=False,
         )
 
+    def enable_caller_scope(self) -> None:
+        """Scope app-auth requests to the Apps caller. Call once during server setup."""
+        if self.auth_policy.requires_user:
+            raise ValueError("Caller scope requires app-auth tools and request-user auth disabled")
+        self._scope_to_caller = uses_apps_ingress()
+        if self._scope_to_caller:
+            self._bind_caller_id = True
+
+    def caller_scope(self, request: Request) -> CallerScope | None:
+        """Resolve the same caller for custom routes as for the invocation API."""
+        return CallerScope.from_headers(request.headers) if self._scope_to_caller else None
+
     def invoke(self, function: InvocationHook) -> InvocationHook:
         """Register the handler for an invocation's first attempt."""
         if self._invoke_hook is not None:
@@ -204,12 +230,31 @@ class DurableAgentServer(FastAPI):
                 reader.set()
             return sequence
 
+        caller_id = request_auth.caller_id if request_auth else invocation_request.get("caller_id")
+        # Recover with the original admission policy, even across a configuration change.
+        caller_scoped = attempt_context.invocation_id.startswith("caller-")
+        if caller_scoped:
+            original_id = invocation_request.get("invocation_id")
+            if (
+                not isinstance(original_id, str)
+                or not isinstance(caller_id, str)
+                or not caller_id
+                or CallerScope(caller_id).invocation_id(original_id)
+                != attempt_context.invocation_id
+            ):
+                raise AuthError(
+                    "CALLER_REQUIRED", "Missing or inconsistent saved caller scope", 500
+                )
+            invocation_id = original_id
+
         context = InvocationContext(
             invocation_id=invocation_id,
             session_id=attempt_context.session_id,
             attempt=attempt_context.attempt,
             _attempt_context=replace(attempt_context, _emit=emit),
             request_auth=request_auth,
+            caller_id=caller_id if isinstance(caller_id, str) else None,
+            caller_scoped=caller_scoped,
         )
         function = self._recovery_hook if context.is_recovery else self._invoke_hook
         try:
@@ -249,6 +294,15 @@ class DurableAgentServer(FastAPI):
         }
         if self.auth_policy.requires_user:
             invocation_request["invocation_id"] = invocation_id
+        elif scope := self.caller_scope(request):
+            runtime_invocation_id = scope.invocation_id(invocation_id)
+            if session_id is not None:
+                session_id = scope.session_id(session_id)
+            invocation_request["caller_id"] = scope.caller_id
+            invocation_request["invocation_id"] = invocation_id
+        elif self._bind_caller_id:
+            # Explicit null distinguishes an anonymous bound request from a legacy request.
+            invocation_request["caller_id"] = caller_id_from_headers(request.headers)
         try:
             state = await self._runtime.submit(
                 runtime_invocation_id, invocation_request, session_id=session_id
@@ -303,23 +357,31 @@ class DurableAgentServer(FastAPI):
         assert isinstance(error, AuthError)
         return JSONResponse({"error": error.payload()}, status_code=error.status_code)
 
-    async def _get_request(self, request: Request, invocation_id: UUID) -> JSONResponse:
-        public_invocation_id = str(invocation_id)
-        runtime_invocation_id = self._runtime_invocation_id(request, public_invocation_id)
+    async def _read_invocation(self, request: Request, invocation_id: UUID) -> Invocation:
+        runtime_invocation_id = self._runtime_invocation_id(request, str(invocation_id))
         state = await self._runtime.get_invocation(runtime_invocation_id)
-        if state is None:
+        if state is None or not self._matches_caller(request, state):
             raise HTTPException(404, "invocation not found")
-        return JSONResponse(self._state_payload(state, invocation_id=public_invocation_id))
+        return state
+
+    def _matches_caller(self, request: Request, state: Invocation) -> bool:
+        saved = state.request if isinstance(state.request, dict) else {}
+        if not self._bind_caller_id:
+            return "caller_id" not in saved
+        return "caller_id" in saved and saved["caller_id"] == caller_id_from_headers(
+            request.headers
+        )
+
+    async def _get_request(self, request: Request, invocation_id: UUID) -> JSONResponse:
+        state = await self._read_invocation(request, invocation_id)
+        return JSONResponse(self._state_payload(state, invocation_id=str(invocation_id)))
 
     async def _events(
         self, request: Request, invocation_id: UUID, after: int = 0
     ) -> StreamingResponse:
-        public_invocation_id = str(invocation_id)
-        runtime_invocation_id = self._runtime_invocation_id(request, public_invocation_id)
-        if await self._runtime.get_invocation(runtime_invocation_id) is None:
-            raise HTTPException(404, "invocation not found")
+        state = await self._read_invocation(request, invocation_id)
         return StreamingResponse(
-            self._event_stream(runtime_invocation_id, after),
+            self._event_stream(state.invocation_id, after),
             media_type="text/event-stream",
         )
 
@@ -399,6 +461,8 @@ class DurableAgentServer(FastAPI):
         return copy.deepcopy(error), status_code, state.response.get("source") == "agent"
 
     def _runtime_invocation_id(self, request: Request, invocation_id: str) -> str:
+        if scope := self.caller_scope(request):
+            return scope.invocation_id(invocation_id)
         if not self.auth_policy.requires_user:
             return invocation_id
         request_auth = RequestAuthContext.from_headers(request.headers)

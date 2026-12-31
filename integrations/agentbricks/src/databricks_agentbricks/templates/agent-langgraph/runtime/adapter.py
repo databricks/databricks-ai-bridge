@@ -1,5 +1,6 @@
 """Translate between Agent Bricks invocations and the framework-native agent entrypoint."""
 
+import os
 from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Any
 
@@ -13,6 +14,21 @@ from databricks_agentkit.langgraph.messages import delta_contents, message_items
 from databricks_agentkit.langgraph.responses import checkpointed_messages
 from databricks_agentkit.langgraph.session_store import thread_config
 from databricks_agentkit.runtime.auth import AuthError
+
+
+def configure_caller_scope(app) -> None:
+    """Require SDK support only for projects opting in to caller scoping."""
+    value = os.getenv("AGENTBRICKS_LANGGRAPH_CALLER_SCOPE", "false").strip().lower()
+    if value == "false":
+        return
+    if value != "true":
+        raise ValueError("AGENTBRICKS_LANGGRAPH_CALLER_SCOPE must be true or false")
+    if not hasattr(app, "enable_caller_scope") or not hasattr(app, "caller_scope"):
+        raise RuntimeError(
+            "Caller scope requires a databricks-agentbricks SDK with "
+            "DurableAgentServer.enable_caller_scope(). Upgrade the SDK before enabling it."
+        )
+    app.enable_caller_scope()
 
 
 def _payload(value: Any) -> dict[str, Any]:
@@ -35,6 +51,16 @@ def _actor(payload: dict[str, Any], session_id: str) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError("actor must be a non-empty string")
     return value
+
+
+def _invocation_actor(payload: dict[str, Any], context: InvocationContext, session_id: str) -> str:
+    if getattr(context, "caller_scoped", False):
+        if not context.caller_id:
+            raise AuthError("CALLER_REQUIRED", "Missing saved Apps caller identity")
+        return context.caller_id
+    actor = _actor(payload, session_id)
+    auth = getattr(context, "request_auth", None)
+    return auth.namespace("actor", actor) if auth and payload.get("actor") else actor
 
 
 def _agent_input(payload: dict[str, Any]) -> Any:
@@ -60,7 +86,7 @@ async def recover(value: Any, context: InvocationContext) -> dict:
             400,
         )
     session_id = _session_id(context)
-    actor = _actor(payload, session_id)
+    actor = _invocation_actor(payload, context, session_id)
     agent_input = await recovery_input(
         _agent_input(payload),
         session_id=session_id,
@@ -76,10 +102,8 @@ async def _invoke_agent(
     context: InvocationContext,
 ) -> dict:
     session_id = _session_id(context)
-    actor = _actor(payload, session_id)
+    actor = _invocation_actor(payload, context, session_id)
     auth = getattr(context, "request_auth", None)
-    if auth and payload.get("actor"):
-        actor = auth.namespace("actor", actor)
     user_auth = auth is not None
     run_kwargs = {"workspace_client_for": auth.client_for} if user_auth else {}
     model = payload.get("model")

@@ -89,6 +89,10 @@ connect framework-native agent loops to the managed runtime.
 
 - **`@app.invoke`:** Register an async handler that receives the request's `input` and an
   `InvocationContext`. Return a JSON-serializable result.
+- **`context.caller_id`:** An opaque identifier for the signed-in Databricks Apps principal,
+  stable within the same workspace and app. Request-user invocations provide it automatically.
+  App-auth handlers can opt in without requesting user credentials. Local runs and requests
+  without a trusted Apps identity receive `None`.
 - **`await context.emit(event)`:** Publish a JSON event from the handler or adapter. The Runtime
   stores and delivers events through its streaming API.
 - **`@app.recover`:** Register the handler the runtime calls for a replacement attempt after interrupted
@@ -113,6 +117,38 @@ Newly generated runtime code imports from `databricks_agentkit`. The AgentKit cl
 An **invocation** is one managed agent run. The client-supplied UUID `id` acts as an idempotency key
 while its Runtime record is retained. Request-user invocation IDs are internally namespaced by the
 forwarded principal so users cannot collide with each other.
+
+By default, app-auth invocations keep their original retry behavior across upgrades. A matching
+ID, input and session replay the saved invocation, and `context.caller_id` is `None`. To associate
+app-auth requests with the signed-in caller, enable binding on the server.
+
+```python
+from databricks_agentkit import DurableAgentServer
+
+app = DurableAgentServer(bind_caller_id=True)
+
+@app.invoke
+async def invoke(value, context):
+    return {"signed_in": context.caller_id is not None}
+```
+
+With binding enabled, the runtime derives the opaque ID from `X-Forwarded-User` at the trusted
+Apps ingress and saves it with the request. Queued work and recovery use that original value.
+A retry that adds, changes or loses the caller returns HTTP 409. Polling and event replay require
+the same binding and return HTTP 404 on a mismatch. Requests without an identity share the
+anonymous binding. Require a non-null caller in your handler for caller-specific work.
+
+Use the same setting on all replicas. Changing the setting prevents retries and reads of records
+created under the other setting, including older unbound records. Older records still recover
+with `None`. Binding leaves invocation and session keys and tool authorization unchanged.
+
+The LangGraph template calls `app.enable_caller_scope()` during startup when opted in. On Apps
+this enables caller binding automatically, requires a signed-in caller and scopes invocation
+and session keys before submission and lookup. Each caller gets a separate key space, even
+when reusing a public UUID from an older invocation. Existing records are not migrated.
+The public invocation UUID is unchanged and `context.caller_scoped` is true. Resolve the same
+owner on custom routes with `app.caller_scope(request)`. It returns `None` locally or when
+disabled. Caller scope and request-user authorization are mutually exclusive.
 
 Clients may also supply an optional top-level `session_id`. Runtime persists it separately from the
 opaque `input`, serializes invocations that share it, and exposes it as `context.session_id`. If it

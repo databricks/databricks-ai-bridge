@@ -692,7 +692,7 @@ function invocationHeaders() {
 function invocationPayload(payload, transport = {}) {
   const sessionId = ensureSessionId();
   const input = {
-    actor: state.config?.session.actor || sessionId,
+    ...(state.config?.caller_scoped ? {} : { actor: state.config?.session.actor || sessionId }),
     ...payload,
   };
   if (state.model) input.model = state.model;
@@ -879,6 +879,12 @@ function renderMemoryEmpty() {
   title.className = "memory-setup-title";
   title.textContent = actor ? `No memories for ${actor} yet` : "No memories yet";
   const body = document.createElement("p");
+  if (state.config?.caller_scoped) {
+    body.textContent = "The agent saves memories for you as you chat.";
+    empty.append(memoryEmptyIcon(), title, body);
+    elements.memoryEntries.append(empty);
+    return;
+  }
   body.textContent = "The agent saves them as you chat. To add one yourself, run:";
   const command = [
     "agentbricks memory entries create",
@@ -1156,7 +1162,10 @@ function openMemoryPane() {
   elements.memoryPane.hidden = false;
   elements.memoryStoreName.textContent = memoryStoreName();
   elements.memoryStore.title = state.config?.memory.store || "";
-  if (!elements.memoryActor.value) elements.memoryActor.value = state.config?.memory.actor || "";
+  const scoped = Boolean(state.config?.caller_scoped);
+  elements.memoryActor.closest(".memory-actor-field").style.display = scoped ? "none" : "";
+  elements.memoryTabPipeline.style.display = scoped ? "none" : "";
+  if (scoped || !elements.memoryActor.value) elements.memoryActor.value = state.config?.memory.actor || "";
   selectMemoryTab("entries");
   void loadMemory();
   void loadPipeline();
@@ -1608,6 +1617,9 @@ async function invokeBackground(payload) {
 }
 
 async function dispatch(payload, mode = state.mode) {
+  // The UI must record the public session ID before the first checkpoint creates the session.
+  const config = state.config || (await initialConfig) || (await loadConfig());
+  if (config.caller_scoped) await ensureManagedSession();
   state.lastAssistantText = "";
   state.pendingInterrupt = null;
   elements.approvalPanel.hidden = true;
@@ -1999,6 +2011,7 @@ elements.memoryTabPipeline.addEventListener("click", () => selectMemoryTab("pipe
 // Arrow keys, Home and End move between the tabs (the WAI-ARIA tabs pattern).
 for (const tab of [elements.memoryTabEntries, elements.memoryTabPipeline]) {
   tab.addEventListener("keydown", (event) => {
+    if (state.config?.caller_scoped) return;
     if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
     event.preventDefault();
     const next =
@@ -2075,7 +2088,7 @@ elements.rejectAction.addEventListener("click", () => resume("reject"));
 elements.resumeSession.addEventListener("click", () => resume("approve"));
 elements.rejectSession.addEventListener("click", () => resume("reject"));
 
-loadConfig().catch((error) => {
+const initialConfig = loadConfig().catch((error) => {
   appendError(error);
   elements.sessionMode.textContent = "Unavailable";
   elements.memoryMode.textContent = "Unavailable";

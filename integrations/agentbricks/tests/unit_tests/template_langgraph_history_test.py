@@ -3,6 +3,7 @@
 import asyncio
 import importlib
 import importlib.util
+import sys
 from contextlib import nullcontext
 from typing import Any, cast
 from uuid import uuid4
@@ -27,6 +28,8 @@ def template(request, monkeypatch):
     )
     assert spec and spec.loader
     ui = importlib.util.module_from_spec(spec)
+    # Pydantic resolves the UI request models' postponed annotations through their module.
+    monkeypatch.setitem(sys.modules, spec.name, ui)
     spec.loader.exec_module(ui)
     saver = (
         InMemorySaver()
@@ -256,12 +259,15 @@ async def test_ui_history_delegates_storage_errors_to_framework_adapter(template
 
 
 @pytest.mark.asyncio
-async def test_obo_history_matches_invocation_namespace_and_isolates_users(template, monkeypatch):
+@pytest.mark.parametrize("policy", ["user-tool", "explicit-user", "caller"])
+async def test_history_matches_invocation_namespace_and_isolates_users(
+    template, monkeypatch, tmp_path, policy
+):
     from langchain_core.messages import AIMessage
     from langgraph.graph import END, START
 
     from databricks_agentkit import DurableAgentServer
-    from databricks_agentkit.runtime.auth import InvocationAuthPolicy
+    from databricks_agentkit.runtime.auth import RequestAuthContext, caller_id_from_headers
     from databricks_agentkit.runtime.store import InMemoryRuntimeStore
 
     ui, agent, adapter, saver = template
@@ -275,13 +281,25 @@ async def test_obo_history_matches_invocation_namespace_and_isolates_users(templ
     builder.add_edge("answer", END)
     graph = builder.compile(checkpointer=saver)
 
-    async def create_graph(*_args, **_kwargs):
-        return graph
+    tool_auth = "user" if policy == "user-tool" else "app"
+    manifest = f"""schema_version = 1
+[agent]
+framework = "langgraph"
+server = "agentbricks"
 
-    app = DurableAgentServer(
-        runtime_store=InMemoryRuntimeStore(),
-        auth_policy=InvocationAuthPolicy(user_tools=("genie",)),
-    )
+[[tools]]
+id = "web"
+auth = "{tool_auth}"
+source = {{ kind = "mcp", service = "system.ai.web_search" }}
+"""
+    if policy == "explicit-user":
+        manifest += "\n[auth.user]\nrequired = true\n"
+    (tmp_path / "agent.toml").write_text(manifest)
+    monkeypatch.setenv("AGENTBRICKS_PROJECT_ROOT", str(tmp_path))
+    app = DurableAgentServer(runtime_store=InMemoryRuntimeStore())
+    if policy == "caller":
+        monkeypatch.setenv("AGENTBRICKS_LANGGRAPH_CALLER_SCOPE", "true")
+    adapter.configure_caller_scope(app)
     app.invoke(adapter.invoke)
     ui.install_ui(app)
     headers = {
@@ -289,6 +307,20 @@ async def test_obo_history_matches_invocation_namespace_and_isolates_users(templ
         "x-forwarded-email": "alice@example.com",
         "x-forwarded-access-token": "test-token",
     }
+    if policy == "caller":
+        del headers["x-forwarded-access-token"]
+        expected_actor = caller_id_from_headers(headers)
+        assert expected_actor
+    else:
+        owner = RequestAuthContext.from_headers(headers)
+        expected_actor = owner.namespace("actor", "alice@example.com")
+        owner.close()
+
+    async def create_graph(actor, *_args, **_kwargs):
+        assert actor == expected_actor
+        return graph
+
+    invocation_id = str(uuid4())
     await app._runtime.start()
     try:
         async with httpx.AsyncClient(
@@ -300,7 +332,7 @@ async def test_obo_history_matches_invocation_namespace_and_isolates_users(templ
                     "/api/invocations",
                     headers=headers,
                     json={
-                        "id": str(uuid4()),
+                        "id": invocation_id,
                         "session_id": "public",
                         "input": {
                             "actor": "alice@example.com",
@@ -309,6 +341,16 @@ async def test_obo_history_matches_invocation_namespace_and_isolates_users(templ
                     },
                 )
             assert invocation.status_code == 200, invocation.text
+            other_headers = {**headers, "x-forwarded-user": "bob-id"}
+            path = f"/api/invocations/{invocation_id}"
+            status = await client.get(path, headers=headers)
+            events = await client.get(f"{path}/events", headers=headers)
+            assert status.status_code == events.status_code == 200
+            assert status.json() == invocation.json()
+            assert "event: run.completed" in events.text
+            for url in (path, f"{path}/events"):
+                assert (await client.get(url, headers=other_headers)).status_code == 404
+
             result = await client.get("/api/demo/session/items?session_id=public", headers=headers)
             assert result.status_code == 200, result.text
             assert result.json()["session_id"] == "public"
@@ -318,7 +360,7 @@ async def test_obo_history_matches_invocation_namespace_and_isolates_users(templ
             ]
             other = await client.get(
                 "/api/demo/session/items?session_id=public",
-                headers={**headers, "x-forwarded-user": "bob-id"},
+                headers=other_headers,
             )
             assert other.status_code == 200, other.text
             assert other.json()["session_items"] == []
@@ -326,3 +368,132 @@ async def test_obo_history_matches_invocation_namespace_and_isolates_users(templ
             assert missing.status_code == 401
     finally:
         await app._runtime.stop()
+
+
+def test_caller_scope_requires_sdk_support_only_on_opt_in(template, monkeypatch):
+    _, _, adapter, _ = template
+    monkeypatch.delenv("AGENTBRICKS_LANGGRAPH_CALLER_SCOPE", raising=False)
+    adapter.configure_caller_scope(object())
+    monkeypatch.setenv("AGENTBRICKS_LANGGRAPH_CALLER_SCOPE", "true")
+    with pytest.raises(RuntimeError, match="Upgrade the SDK"):
+        adapter.configure_caller_scope(object())
+    monkeypatch.setenv("AGENTBRICKS_LANGGRAPH_CALLER_SCOPE", "maybe")
+    with pytest.raises(ValueError, match="true or false"):
+        adapter.configure_caller_scope(object())
+
+
+@pytest.mark.asyncio
+async def test_caller_scope_recovery_keeps_original_actor_and_thread(template, monkeypatch):
+    from types import SimpleNamespace
+
+    _, _, adapter, _ = template
+    calls = []
+
+    async def recovery_input(value, **kwargs):
+        calls.append((kwargs["session_id"], kwargs["actor"]))
+        return value
+
+    async def run(value, **kwargs):
+        calls.append((kwargs["session_id"], kwargs["actor"]))
+        if False:
+            yield
+
+    monkeypatch.setattr(adapter, "recovery_input", recovery_input)
+    monkeypatch.setattr(adapter, "run_agent", run)
+    context = SimpleNamespace(
+        caller_scoped=True, caller_id="owner", session_id="thread", invocation_id="invocation"
+    )
+    await adapter.recover({"actor": "ignored", "messages": []}, context)
+    assert calls == [("thread", "owner"), ("thread", "owner")]
+
+
+@pytest.mark.parametrize("template", ["managed"], indirect=True)
+def test_caller_scoped_ui_uses_one_owner_for_sessions_and_memory(template, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from fastapi.testclient import TestClient
+
+    from databricks_agentkit import DurableAgentServer
+    from databricks_agentkit.runtime.auth import CallerScope, InvocationAuthPolicy
+    from databricks_agentkit.runtime.store import InMemoryRuntimeStore
+
+    ui, _, adapter, _ = template
+    monkeypatch.setenv("DATABRICKS_APP_NAME", "history-test")
+    monkeypatch.setenv("AGENT_SESSION_STORE", "sessions")
+    monkeypatch.setenv("AGENT_MEMORY_STORE", "memory")
+    monkeypatch.setenv("AGENTBRICKS_LANGGRAPH_CALLER_SCOPE", "true")
+    # Keep the UI's managed client and intercept only the workspace REST transport.
+    api = Mock()
+    monkeypatch.setattr(ui, "workspace_client", lambda: SimpleNamespace(api_client=api))
+    app = DurableAgentServer(
+        runtime_store=InMemoryRuntimeStore(), auth_policy=InvocationAuthPolicy()
+    )
+    adapter.configure_caller_scope(app)
+    app.invoke(adapter.invoke)
+    ui.install_ui(app)
+    client = TestClient(app, base_url="https://test")
+    client.params = {"session_id": "public"}
+    entry = {"path": "/notes", "content": "hello"}
+    for method, path, body in (
+        ("GET", "/api/ui/config", None),
+        ("GET", "/api/demo/session", None),
+        ("GET", "/api/demo/session/items", None),
+        ("POST", "/api/demo/session/items", {"items": [entry]}),
+        ("GET", "/api/demo/sessions", None),
+        ("POST", "/api/demo/sessions", None),
+        ("POST", "/api/demo/sessions/public/open", None),
+        ("POST", "/api/demo/memory/entries", entry),
+        ("GET", "/api/demo/memory/entries", None),
+        ("POST", "/api/demo/memory/search", {"query": "notes"}),
+        ("GET", "/api/demo/memory/pipeline", None),
+        ("POST", "/api/demo/memory/pipeline/run", None),
+    ):
+        assert client.request(method, path, json=body).status_code == 401
+    api.do.assert_not_called()
+
+    client.headers["x-forwarded-user"] = "alice"
+    owner = CallerScope.from_headers(client.headers)
+    key = owner.session_id("public")
+    session = {
+        "session_id": key,
+        "actor_id": owner.caller_id,
+        "metadata": {"public_session_id": "public"},
+    }
+    api.do.return_value = session
+    created = client.post("/api/demo/sessions")
+    assert created.json()["session_id"] == "public"
+    assert key not in created.text and owner.caller_id not in created.text
+    request = api.do.call_args.kwargs
+    assert request["query"] == {"session_id": key}
+    assert request["body"]["actor_id"] == owner.caller_id
+    assert request["body"]["metadata"]["public_session_id"] == "public"
+    assert client.get("/api/demo/session").json() == created.json()
+    assert api.do.call_args.args[1].endswith(f"/sessions/{key}")
+    assert client.post("/api/demo/sessions/public/open").json()["session_id"] == "public"
+    assert api.do.call_args.args[1].endswith(f"/sessions/{key}")
+    api.do.return_value = {"sessions": [session, {**session, "session_id": "unrelated"}]}
+    assert client.get("/api/demo/sessions").json()["sessions"] == [created.json()]
+    assert owner.caller_id in api.do.call_args.kwargs["query"]["filter"]
+    api.do.return_value = {}
+    assert client.post("/api/demo/session/items", json={"items": [entry]}).status_code == 200
+    assert api.do.call_args.args[1].endswith(f"/sessions/{key}/items:append")
+
+    api.do.return_value = {**entry, "actor_id": owner.caller_id, "session_id": key}
+    assert client.post("/api/demo/memory/entries", json=entry).json()["session_id"] == "public"
+    assert api.do.call_args.kwargs["body"] == api.do.return_value
+    api.do.return_value = {"managed_memory_entries": [api.do.return_value]}
+    listed = client.get("/api/demo/memory/entries", params={"actor": "ignored"})
+    assert api.do.call_args.kwargs["query"]["actor_id"] == owner.caller_id
+    search = client.post("/api/demo/memory/search", json={"actor": "ignored", "query": "notes"})
+    assert api.do.call_args.kwargs["body"]["actor_id"] == owner.caller_id
+    assert listed.json() == search.json() == {"managed_memory_entries": [entry]}
+    assert client.get("/api/demo/memory/pipeline").status_code == 403
+    assert client.post("/api/demo/memory/pipeline/run").status_code == 403
+
+    client.headers["x-forwarded-user"] = "bob"
+    api.do.return_value = {"sessions": [session]}
+    assert client.get("/api/demo/sessions").json()["sessions"] == []
+    api.do.return_value = session
+    assert client.post("/api/demo/sessions/public/open").status_code == 403
+    assert not api.do.call_args.args[1].endswith(f"/sessions/{key}")

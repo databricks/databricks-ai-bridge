@@ -47,15 +47,22 @@ another source edit.
 ### Sessions and memory
 
 Use `checkpointer()` for managed state and merge `thread_config(session_id, actor)` into every
-graph run. The helper selects the bound Session Store or an in-process saver; explicit arguments
-and environment overrides take precedence. It caches the saver per process, so restart after a
-binding change. The application state must be serializable by the selected saver.
+graph run. `checkpointer()` selects the bound Session Store or an in-process saver and caches it per
+process. Explicit arguments and environment overrides take precedence. Restart after a binding
+change. The application state must be serializable by the selected saver.
+
+Use the session ID from `InvocationContext` for both execution and recovery. The durable saver
+looks up checkpoints by thread ID and checkpoint namespace. It records the actor when it creates
+the session. Changing actors does not start a new thread. Apply the same owner mapping to history
+reads as to invocations, including when adapting the chat UI.
 
 Include `memory_tools(actor)` in model and execution wiring. It returns no tools when unconfigured.
 Its closures capture actor identity, so never reuse them across users. The application owns trusted
 actor/tenant authentication; a payload field alone does not establish identity. The
-template adapter reads `input.actor` and defaults it to the session ID, so memory carries across
-sessions only when the client sends a stable actor.
+template adapter normally reads `input.actor` and defaults it to the session ID.
+With [caller scope](README.md#caller-scope-for-app-auth-tools), use `context.caller_id` as the
+actor whenever `context.caller_scoped` is true. Ignore the payload actor on both invocation and
+recovery. The runtime has already scoped `context.session_id`.
 
 ### Tracing
 
@@ -86,6 +93,8 @@ interrupts require explicit mappings and must not be discarded to fit the exampl
 ### Invocation requests
 
 This template uses `/api/invocations`. Framework-specific fields belong under `input`.
+The examples here assume caller scope is off. With caller scope enabled, omit `input.actor`
+and use the same Apps identity for both requests.
 For an authorized cross-conversation memory check, put `actor` inside the `input` object alongside
 `messages`, not at the top level of the invocation:
 

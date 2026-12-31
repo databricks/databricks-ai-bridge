@@ -63,14 +63,17 @@ The UI reads local history from the LangGraph checkpoint and managed history fro
 items. It keeps a stable application session UUID in browser local storage, sends it as every
 durable invocation's top-level `session_id`, and also uses the same value in the independent
 `X-Routing-Key` header for sticky routing; each turn gets a separate invocation UUID.
-It also sends the signed-in user as `input.actor`, so memory carries across that user's chat
-sessions.
+By default it sends the signed-in user as `input.actor`. With
+[caller scope](README.md#caller-scope-for-app-auth-tools), the server derives the actor
+from trusted Apps ingress. The Memory pane then shows only that caller's entries. Actor
+selection and store-wide pipeline operations are disabled.
 
 The Sessions card creates new session UUIDs in the browser. With a managed Session Store,
 `GET /api/demo/sessions` lists the most recent sessions for the signed-in actor and each Open action
 calls `POST /api/demo/sessions/{session_id}/open`. Opening a session verifies ownership and reloads
 its transcript and pending LangGraph state. In local in-memory mode only the current browser session
-can be listed because there is no shared session index.
+can be listed because there is no shared session index. In caller-scoped mode the list includes
+UI-created sessions with a recorded public ID. API clients should retain their public IDs.
 
 Transcript responses include only user, assistant, tool, system, and human-decision message items;
 checkpoint fragments remain in Session Store but are never returned to the chat UI.
