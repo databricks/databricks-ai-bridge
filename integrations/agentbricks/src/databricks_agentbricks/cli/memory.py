@@ -12,6 +12,7 @@ import click
 from databricks_agentbricks.cli.memory_changes import changes
 from databricks_agentbricks.cli.permissions import store_permissions
 from databricks_agentbricks.cli.pipeline import pipeline
+from databricks_agentbricks.cli.store_links import store_link_field
 from databricks_agentbricks.errors import AgentCliError
 from databricks_agentbricks.presentation import render
 from databricks_agentbricks.presentation.render import field
@@ -205,6 +206,7 @@ def _render_store_detail(obj, store: dict) -> None:
         {
             "Name": field(store, "display_name"),
             "Resource name": field(store, "name"),
+            **store_link_field(obj, store),
             "Workspace": field(store, "workspace_id"),
             "Creator": field(store, "owner_user_id"),
             "Storage": render.field(field(store, "storage_backend") or {}, "backend_id"),
@@ -237,7 +239,7 @@ def stores_create(obj, display_name, description) -> None:
     store_id = _store_id(data)
     render.success(
         f"Created memory store '{display_name}'",
-        fields={"Store ID": store_id, "Name": field(data, "name")},
+        fields={"Store ID": store_id, "Name": field(data, "name"), **store_link_field(obj, data)},
         next_steps=[
             (
                 f"agentbricks memory entries create --store {store_id} "

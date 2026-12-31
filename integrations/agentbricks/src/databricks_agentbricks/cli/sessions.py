@@ -11,6 +11,7 @@ from typing import Any, Optional
 import click
 
 from databricks_agentbricks.cli.permissions import store_permissions
+from databricks_agentbricks.cli.store_links import store_link_field
 from databricks_agentbricks.errors import AgentCliError
 from databricks_agentbricks.presentation import render
 from databricks_agentbricks.presentation.render import field
@@ -130,14 +131,15 @@ def sessions_unbind(obj, source: pathlib.Path) -> None:
 # --- session stores ---------------------------------------------------------
 
 
-def _render_store_detail(store: dict) -> None:
+def _render_store_detail(obj, store: dict) -> None:
     name = field(store, "session_store_name")
     render.detail(
         f"{_BREADCRUMB} Store",
         name or "—",
         {
             "Name": name,
-            "Resource name": f"session-stores/{name}" if name else None,
+            "Resource name": field(store, "name") or (f"session-stores/{name}" if name else None),
+            **store_link_field(obj, store, legacy_session_name=name),
             "Store ID": field(store, "session_store_id"),
             "Creator": field(store, "creator_user_id"),
             "Storage": render.field(field(store, "storage_backend") or {}, "backend_id"),
@@ -169,7 +171,10 @@ def stores_create(obj, name, description, metadata) -> None:
         return
     render.success(
         f"Created session store '{name}'",
-        fields={"Store ID": field(data, "session_store_id")},
+        fields={
+            "Store ID": field(data, "session_store_id"),
+            **store_link_field(obj, data, legacy_session_name=name),
+        },
         next_steps=[
             (
                 f"agentbricks sessions create --store {name} --actor-id <id>",
@@ -301,7 +306,7 @@ def stores_get(obj, name) -> None:
     if obj.output == "json":
         render.emit_json(data)
         return
-    _render_store_detail(data)
+    _render_store_detail(obj, data)
 
 
 @stores.command("update")
@@ -315,7 +320,7 @@ def stores_update(obj, name, description, metadata) -> None:
     if obj.output == "json":
         render.emit_json(data)
         return
-    _render_store_detail(data)
+    _render_store_detail(obj, data)
 
 
 @stores.command("delete")
