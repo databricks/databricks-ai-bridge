@@ -999,23 +999,33 @@ class _AgentBricksApiClient:
     def append_session_items(
         self, store: str, session_id: str, items: list[dict]
     ) -> models.SessionItemList:
-        body = {"items": [{"data": item} for item in items]}
-        return _as(
-            models.SessionItemList,
-            self._do(
-                "POST",
+        # A lost append response must not be replayed by the SDK: the first attempt may have added the items.
+        # Imported here: runtime.workspace loads databricks.sdk, which importing the client must not.
+        from databricks_agentkit.runtime.workspace import post_once
+
+        try:
+            response = post_once(
+                self._w.api_client,
                 f"{_BASE}/session-stores/{store}/sessions/{session_id}/items:append",
-                body=body,
-            ),
-        )
+                body={"items": [{"data": item} for item in items]},
+            )
+        except Exception as exc:  # noqa: BLE001 - normalized to AgentCliError, as _do does
+            raise wrap_api_error(exc) from exc
+        return _as(models.SessionItemList, response)
 
     def pop_session_item(self, store: str, session_id: str) -> models.PoppedSessionItem:
-        return _as(
-            models.PoppedSessionItem,
-            self._do(
-                "POST", f"{_BASE}/session-stores/{store}/sessions/{session_id}/items:pop", body={}
-            ),
-        )
+        # A lost pop response must not be replayed by the SDK: the first attempt may have removed an item.
+        from databricks_agentkit.runtime.workspace import post_once
+
+        try:
+            response = post_once(
+                self._w.api_client,
+                f"{_BASE}/session-stores/{store}/sessions/{session_id}/items:pop",
+                body={},
+            )
+        except Exception as exc:  # noqa: BLE001 - normalized to AgentCliError, as _do does
+            raise wrap_api_error(exc) from exc
+        return _as(models.PoppedSessionItem, response)
 
     def clear_session_items(self, store: str, session_id: str) -> dict:
         return self._do(

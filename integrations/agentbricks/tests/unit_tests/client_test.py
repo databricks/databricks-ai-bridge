@@ -653,14 +653,22 @@ def test_get_session_uses_store_scoped_path(workspace_client):
 
 @mock.patch("databricks.sdk.WorkspaceClient")
 def test_append_wraps_items_in_data(workspace_client):
+    # Append is sent once through the SDK transport (no retry loop), so the transport gets the body.
     c, do = _client(workspace_client)
+    api_client = workspace_client.return_value.api_client
+    api_client._cfg._custom_headers = {}
+    api_client._cfg.host = "https://ws.example.com"
+    transport = api_client._api_client
+    transport._user_agent_base = "test-agent"
+    transport._perform.return_value.content = b""
     c.append_session_items("store1", "sid", [{"role": "user", "content": "hi"}])
-    do.assert_called_once_with(
+    transport._perform.assert_called_once_with(
         "POST",
-        "/api/2.0/agents/session-stores/store1/sessions/sid/items:append",
-        query=None,
+        "https://ws.example.com/api/2.0/agents/session-stores/store1/sessions/sid/items:append",
+        headers={"User-Agent": "test-agent"},
         body={"items": [{"data": {"role": "user", "content": "hi"}}]},
     )
+    do.assert_not_called()
 
 
 @mock.patch("databricks.sdk.WorkspaceClient")
@@ -938,13 +946,19 @@ def test_do_does_not_retry_non_transient_error(workspace_client, sleep):
 @mock.patch("databricks_agentkit._api_client.time.sleep")
 @mock.patch("databricks.sdk.WorkspaceClient")
 def test_do_does_not_retry_transient_error_for_pop(workspace_client, sleep):
-    client, do = _client(workspace_client)
-    do.side_effect = _TransientError(None)
+    # Pop is sent once through the SDK transport (no retry loop), so the transport is what fails here.
+    client, _ = _client(workspace_client)
+    api_client = workspace_client.return_value.api_client
+    api_client._cfg._custom_headers = {}
+    api_client._cfg.host = "https://ws.example.com"
+    transport = api_client._api_client
+    transport._user_agent_base = "test-agent"
+    transport._perform.side_effect = _TransientError(None)
 
     with pytest.raises(AgentCliError):
         client.pop_session_item("store1", "sid")
 
-    assert do.call_count == 1
+    assert transport._perform.call_count == 1
     sleep.assert_not_called()
 
 
