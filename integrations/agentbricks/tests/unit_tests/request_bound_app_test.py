@@ -701,6 +701,39 @@ async def test_app_caller_scope_keys_submission_retrieval_and_recovery(deployed)
 
 
 @pytest.mark.asyncio
+async def test_app_caller_scope_never_replays_a_legacy_invocation(deployed):
+    store = InMemoryRuntimeStore()
+    invocation_id = str(uuid4())
+    body = {"id": invocation_id, "session_id": "shared", "input": "same"}
+    await store.accept(invocation_id, {"input": body["input"]}, session_id=body["session_id"])
+    claimed = await store.claim(invocation_id)
+    assert claimed is not None
+    assert await store.complete(invocation_id, claimed.attempt, "legacy")
+
+    app = DurableAgentServer(runtime_store=store, auth_policy=InvocationAuthPolicy())
+    app.enable_caller_scope()
+
+    @app.invoke
+    async def handler(value, context):
+        assert context.caller_scoped and context.caller_id
+        assert context.session_id and context.session_id != body["session_id"]
+        return "scoped"
+
+    path = f"/api/invocations/{invocation_id}"
+    async with running_client(app) as client:
+        client.headers["x-forwarded-user"] = "alice"
+        for url in (path, f"{path}/events"):
+            assert (await client.get(url)).status_code == 404
+        response = await client.post("/api/invocations", json=body)
+        assert response.status_code == 200, response.text
+        assert response.json()["output"] == "scoped"
+        assert (await client.get(path)).json() == response.json()
+
+    assert store.states[invocation_id].response == "legacy"
+    assert len(store.states) == 2
+
+
+@pytest.mark.asyncio
 async def test_app_caller_scope_leaves_local_ids_unchanged(deployed, monkeypatch):
     monkeypatch.setenv(RUNTIME_STORE_LOCAL_ENV, "true")
     app = DurableAgentServer(
