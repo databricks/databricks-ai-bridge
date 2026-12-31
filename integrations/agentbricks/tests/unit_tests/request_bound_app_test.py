@@ -723,3 +723,126 @@ async def test_unavailable_caller_stays_anonymous_on_retry_and_recovery(
 
     await app._execute({"input": body["input"]}, InvocationAttemptContext(body["id"], 2))
     assert seen == [None, None]
+
+
+@pytest.mark.asyncio
+async def test_app_caller_scope_keys_submission_retrieval_and_recovery(deployed):
+    seen = []
+
+    async def handler(value, context):
+        assert context.request_auth is None
+        assert context.caller_scoped
+        seen.append((context.invocation_id, context.session_id, context.caller_id))
+        return value
+
+    store = InMemoryRuntimeStore()
+    app = DurableAgentServer(runtime_store=store, auth_policy=InvocationAuthPolicy())
+    app.enable_caller_scope()
+    app.invoke(handler)
+    invocation_id = str(uuid4())
+    body = {"id": invocation_id, "session_id": "shared", "input": "first"}
+    path = f"/api/invocations/{invocation_id}"
+    alice = {"x-forwarded-user": "alice"}
+    bob = {"x-forwarded-user": "bob"}
+    async with running_client(app) as client:
+        for absent in ({}, {"x-forwarded-user": " "}):
+            missing = await client.post("/api/invocations", json=body, headers=absent)
+            assert missing.status_code == 401
+            for url in (path, f"{path}/events"):
+                assert (await client.get(url, headers=absent)).status_code == 401
+        assert not store.states
+
+        first = await client.post("/api/invocations", json=body, headers=alice)
+        assert first.json() == {"id": invocation_id, "status": "completed", "output": "first"}
+        retry = await client.post("/api/invocations", json=body, headers=headers("alice"))
+        assert retry.json() == first.json()
+        for url in (path, f"{path}/events"):
+            assert (await client.get(url, headers=alice)).status_code == 200
+            assert (await client.get(url, headers=bob)).status_code == 404
+        second = await client.post(
+            "/api/invocations", json={**body, "input": "second"}, headers=bob
+        )
+        assert second.json()["output"] == "second"
+        assert (await client.get(path, headers=alice)).json() == first.json()
+
+    assert len(seen) == 2
+    assert seen[0][0] == seen[1][0] == invocation_id
+    assert seen[0][1] != seen[1][1] and seen[0][2] != seen[1][2]
+    assert_auth_not_persisted(store)
+    assert "alice" not in repr(store.states)
+    assert not app._request_auth
+
+    replacement = DurableAgentServer(runtime_store=store, auth_policy=InvocationAuthPolicy())
+    replacement.recover(handler)
+    saved = next(iter(store.states.values()))
+    attempt = InvocationAttemptContext(saved.invocation_id, 2, session_id=saved.session_id)
+    assert isinstance(saved.request, dict)
+    await replacement._execute(saved.request, attempt)
+    assert seen[2] == seen[0]
+    for key in ("caller_id", "invocation_id"):
+        incomplete = dict(saved.request)
+        del incomplete[key]
+        with pytest.raises(AuthError, match="saved caller scope"):
+            await replacement._execute(incomplete, attempt)
+    assert len(seen) == 3
+
+
+@pytest.mark.asyncio
+async def test_app_caller_scope_never_replays_a_legacy_invocation(deployed):
+    store = InMemoryRuntimeStore()
+    invocation_id = str(uuid4())
+    body = {"id": invocation_id, "session_id": "shared", "input": "same"}
+    await store.accept(invocation_id, {"input": body["input"]}, session_id=body["session_id"])
+    claimed = await store.claim(invocation_id)
+    assert claimed is not None
+    assert await store.complete(invocation_id, claimed.attempt, "legacy")
+
+    app = DurableAgentServer(runtime_store=store, auth_policy=InvocationAuthPolicy())
+    app.enable_caller_scope()
+
+    @app.invoke
+    async def handler(value, context):
+        assert context.caller_scoped and context.caller_id
+        assert context.session_id and context.session_id != body["session_id"]
+        return "scoped"
+
+    path = f"/api/invocations/{invocation_id}"
+    async with running_client(app) as client:
+        client.headers["x-forwarded-user"] = "alice"
+        for url in (path, f"{path}/events"):
+            assert (await client.get(url)).status_code == 404
+        response = await client.post("/api/invocations", json=body)
+        assert response.status_code == 200, response.text
+        assert response.json()["output"] == "scoped"
+        assert (await client.get(path)).json() == response.json()
+
+    assert store.states[invocation_id].response == "legacy"
+    assert len(store.states) == 2
+
+
+@pytest.mark.asyncio
+async def test_app_caller_scope_leaves_local_ids_unchanged(deployed, monkeypatch):
+    monkeypatch.setenv(RUNTIME_STORE_LOCAL_ENV, "true")
+    app = DurableAgentServer(
+        runtime_store=InMemoryRuntimeStore(), auth_policy=InvocationAuthPolicy()
+    )
+    app.enable_caller_scope()
+
+    @app.invoke
+    async def handler(value, context):
+        assert not context.caller_scoped and context.caller_id is None
+        return context.session_id
+
+    async with running_client(app) as client:
+        response = await client.post(
+            "/api/invocations", json={"id": str(uuid4()), "session_id": "local"}, headers=headers()
+        )
+        assert response.json()["output"] == "local"
+
+
+def test_app_caller_scope_refuses_mixed_user_auth():
+    app = DurableAgentServer(
+        runtime_store=InMemoryRuntimeStore(), auth_policy=InvocationAuthPolicy(user_required=True)
+    )
+    with pytest.raises(ValueError, match="request-user"):
+        app.enable_caller_scope()

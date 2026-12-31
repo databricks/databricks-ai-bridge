@@ -96,9 +96,12 @@ class InvocationContext:
 
     ``caller_id`` is an opaque, stable identifier for the signed-in Databricks Apps
     principal within this workspace and app. Request-user invocations provide it
-    automatically. App-auth invocations opt in with ``DurableAgentServer(bind_caller_id=True)``.
+    automatically. App-auth invocations opt in with ``DurableAgentServer(bind_caller_id=True)``
+    or by enabling caller scope on Apps.
     It is ``None`` locally and when the original invocation has no trusted caller binding,
     including recovery of older invocations. It grants no access to user credentials.
+    When ``caller_scoped`` is true the runtime has already scoped the session and invocation
+    to this caller. Use the caller ID as the actor, including during recovery.
     """
 
     invocation_id: str
@@ -107,6 +110,7 @@ class InvocationContext:
     _attempt_context: InvocationAttemptContext = field(repr=False, compare=False)
     request_auth: "RequestAuthContext | None" = field(default=None, repr=False, compare=False)
     caller_id: str | None = field(default=None, repr=False)
+    caller_scoped: bool = False
 
     @property
     def is_recovery(self) -> bool:

@@ -142,6 +142,14 @@ Use the same setting on all replicas. Changing the setting prevents retries and 
 created under the other setting, including older unbound records. Older records still recover
 with `None`. Binding leaves invocation and session keys and tool authorization unchanged.
 
+To scope app-auth requests, call `app.enable_caller_scope()` during server setup. On Apps
+this enables caller binding automatically, requires a signed-in caller and scopes invocation
+and session keys before submission and lookup. Each caller gets a separate key space, even
+when reusing a public UUID from an older invocation. Existing records are not migrated.
+The public invocation UUID is unchanged and `context.caller_scoped` is true. Resolve the same
+owner on custom routes with `app.caller_scope(request)`. It returns `None` locally or when
+disabled. Caller scope and request-user authorization are mutually exclusive.
+
 Clients may also supply an optional top-level `session_id`. Runtime persists it separately from the
 opaque `input`, serializes invocations that share it, and exposes it as `context.session_id`. If it
 is omitted, the invocation remains sessionless; Runtime does not infer it from the invocation ID,

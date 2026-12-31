@@ -20,9 +20,11 @@ from starlette.types import ASGIApp
 
 from databricks_agentkit.runtime.auth import (
     AuthError,
+    CallerScope,
     InvocationAuthPolicy,
     RequestAuthContext,
     caller_id_from_headers,
+    uses_apps_ingress,
 )
 from databricks_agentkit.runtime.cors import (
     allowed_origins_from_environment,
@@ -91,6 +93,7 @@ class DurableAgentServer(FastAPI):
             else InvocationAuthPolicy.from_manifest(allow_missing=True)
         )
         self._bind_caller_id = bind_caller_id and not self.auth_policy.requires_user
+        self._scope_to_caller = False
         self._invoke_hook: InvocationHook | None = None
         self._recovery_hook: InvocationHook | None = None
         self._request_auth: dict[str, RequestAuthContext] = {}
@@ -162,6 +165,18 @@ class DurableAgentServer(FastAPI):
             allow_credentials=False,
         )
 
+    def enable_caller_scope(self) -> None:
+        """Scope app-auth requests to the Apps caller. Call once during server setup."""
+        if self.auth_policy.requires_user:
+            raise ValueError("Caller scope requires app-auth tools and request-user auth disabled")
+        self._scope_to_caller = uses_apps_ingress()
+        if self._scope_to_caller:
+            self._bind_caller_id = True
+
+    def caller_scope(self, request: Request) -> CallerScope | None:
+        """Resolve the same caller for custom routes as for the invocation API."""
+        return CallerScope.from_headers(request.headers) if self._scope_to_caller else None
+
     def invoke(self, function: InvocationHook) -> InvocationHook:
         """Register the handler for an invocation's first attempt."""
         if self._invoke_hook is not None:
@@ -216,6 +231,22 @@ class DurableAgentServer(FastAPI):
             return sequence
 
         caller_id = request_auth.caller_id if request_auth else invocation_request.get("caller_id")
+        # Recover with the original admission policy, even across a configuration change.
+        caller_scoped = attempt_context.invocation_id.startswith("caller-")
+        if caller_scoped:
+            original_id = invocation_request.get("invocation_id")
+            if (
+                not isinstance(original_id, str)
+                or not isinstance(caller_id, str)
+                or not caller_id
+                or CallerScope(caller_id).invocation_id(original_id)
+                != attempt_context.invocation_id
+            ):
+                raise AuthError(
+                    "CALLER_REQUIRED", "Missing or inconsistent saved caller scope", 500
+                )
+            invocation_id = original_id
+
         context = InvocationContext(
             invocation_id=invocation_id,
             session_id=attempt_context.session_id,
@@ -223,6 +254,7 @@ class DurableAgentServer(FastAPI):
             _attempt_context=replace(attempt_context, _emit=emit),
             request_auth=request_auth,
             caller_id=caller_id if isinstance(caller_id, str) else None,
+            caller_scoped=caller_scoped,
         )
         function = self._recovery_hook if context.is_recovery else self._invoke_hook
         try:
@@ -261,6 +293,12 @@ class DurableAgentServer(FastAPI):
             "input": copy.deepcopy(body.input),
         }
         if self.auth_policy.requires_user:
+            invocation_request["invocation_id"] = invocation_id
+        elif scope := self.caller_scope(request):
+            runtime_invocation_id = scope.invocation_id(invocation_id)
+            if session_id is not None:
+                session_id = scope.session_id(session_id)
+            invocation_request["caller_id"] = scope.caller_id
             invocation_request["invocation_id"] = invocation_id
         elif self._bind_caller_id:
             # Explicit null distinguishes an anonymous bound request from a legacy request.
@@ -423,6 +461,8 @@ class DurableAgentServer(FastAPI):
         return copy.deepcopy(error), status_code, state.response.get("source") == "agent"
 
     def _runtime_invocation_id(self, request: Request, invocation_id: str) -> str:
+        if scope := self.caller_scope(request):
+            return scope.invocation_id(invocation_id)
         if not self.auth_policy.requires_user:
             return invocation_id
         request_auth = RequestAuthContext.from_headers(request.headers)
