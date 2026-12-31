@@ -1,7 +1,7 @@
 # Managed agent deployment and runtime
 
 Agent Bricks CLI takes your agent code from a local project to a hosted endpoint on Databricks. Start with a
-LangGraph or OpenAI Agents template, or bring an existing agent.
+LangGraph, OpenAI Agents, or Microsoft Agent Framework template, or bring an existing agent.
 
 - **Deployment:** Scaffold a project, run it locally, and deploy it to Databricks Apps. The CLI
   provisions the stores declared in your project, grants the app access, and configures tracing.
@@ -40,7 +40,8 @@ agentbricks dev
 agentbricks --profile <profile> deploy my-agent
 ```
 
-Use `--framework openai` for OpenAI Agents. Managed-server templates include a chat UI and tests;
+Use `--framework openai` for OpenAI Agents or `--framework microsoft-agent-framework` for
+Microsoft Agent Framework. Managed-server templates include a chat UI and tests;
 pass `--disable-chat-app` for an API-only project.
 
 1. **Initialize:** `agentbricks init` generates the agent code and runtime adapter separately. It records
@@ -83,8 +84,10 @@ See the [CLI documentation](../../../README.md#commands) for command options.
 ## Connect your agent to the runtime
 
 Keep framework code in `agent/` and HTTP setup and event translation in `runtime/`. The generated
-[LangGraph](../../databricks_agentbricks/templates/agent-langgraph/runtime/adapter.py) and
-[OpenAI Agents](../../databricks_agentbricks/templates/agent-openai/runtime/adapter.py) adapters show how to
+[LangGraph](../../databricks_agentbricks/templates/agent-langgraph/runtime/adapter.py),
+[OpenAI Agents](../../databricks_agentbricks/templates/agent-openai/runtime/adapter.py), and
+[Microsoft Agent Framework](../../databricks_agentbricks/templates/agent-microsoft-agent-framework/runtime/adapter.py)
+adapters show how to
 connect framework-native agent loops to the managed runtime.
 
 - **`@app.invoke`:** Register an async handler that receives the request's `input` and an

@@ -70,12 +70,18 @@ _TEMPLATES = {
         "agent-langgraph", "custom-agent-langgraph", "ui/agent-langgraph"
     ),
     AgentFramework.OPENAI: _AgentTemplate("agent-openai", "custom-agent-openai", "ui/agent-openai"),
+    AgentFramework.MICROSOFT_AGENT_FRAMEWORK: _AgentTemplate(
+        "agent-microsoft-agent-framework",
+        "custom-agent-microsoft-agent-framework",
+        "ui/agent-microsoft-agent-framework",
+    ),
 }
 
 # Framework -> display label for user-facing text (prompts, help).
 _FRAMEWORK_LABELS = {
     AgentFramework.LANGGRAPH: "LangGraph",
     AgentFramework.OPENAI: "OpenAI Agents SDK",
+    AgentFramework.MICROSOFT_AGENT_FRAMEWORK: "Microsoft Agent Framework",
 }
 
 
@@ -93,6 +99,12 @@ def _or_join(items: list[str]) -> str:
 # evaluates `help=` strings at import time, not at call time.
 _FRAMEWORK_LABEL_PHRASE = _or_join(list(_FRAMEWORK_LABELS.values()))
 _FRAMEWORK_VALUE_PHRASE = ", ".join(framework.value for framework in AgentFramework)
+_FRAMEWORK_HELP = "Agent framework: " + _or_join(
+    [
+        f"{framework.value} ({label}{', default' if framework == AgentFramework.LANGGRAPH else ''})"
+        for framework, label in _FRAMEWORK_LABELS.items()
+    ]
+)
 
 _MIGRATION_DIR = "agent-bricks-migrate"
 # Each coding agent discovers skills in its own configuration directory, so the bundle lives in one
@@ -372,7 +384,7 @@ def _prepare_migration(
     "--framework",
     type=click.Choice([framework.value for framework in AgentFramework]),
     default=AgentFramework.LANGGRAPH.value,
-    help="Agent framework: langgraph (LangGraph, default) or openai (OpenAI Agents SDK).",
+    help=f"{_FRAMEWORK_HELP}.",
 )
 @click.option(
     "--server",

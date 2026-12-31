@@ -25,9 +25,19 @@ case "${1:-}" in
       tests/integration_tests/runtime_affinity_test.py
     ;;
   framework)
-    uv run --resolution highest --exact --group tests --extra langgraph --extra openai pytest tests/unit_tests
+    # Release cuts run this script against older checkouts that predate the
+    # microsoft-agent-framework extra and its template.
+    extras=(--extra langgraph --extra openai)
+    if grep -q '^microsoft-agent-framework = \[' pyproject.toml; then
+      extras+=(--extra microsoft-agent-framework)
+    fi
+    uv run --resolution highest --exact --group tests "${extras[@]}" pytest tests/unit_tests
     PYTHONPATH=src/databricks_agentbricks/templates/agent-openai \
       uv run --no-sync pytest src/databricks_agentbricks/templates/agent-openai/tests
+    maf_template=src/databricks_agentbricks/templates/agent-microsoft-agent-framework
+    if [ -d "$maf_template/tests" ]; then
+      PYTHONPATH="$maf_template" uv run --no-sync pytest "$maf_template/tests"
+    fi
     ;;
   suites-fake)
     # `agentbricks dev` runs the app through `databricks apps run-local`, so the CLI must be on PATH.

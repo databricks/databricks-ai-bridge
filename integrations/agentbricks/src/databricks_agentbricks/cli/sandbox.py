@@ -707,9 +707,29 @@ class _LangGraphSandboxAdapter:
         return target, effective_policy, True
 
 
+class _ManifestOnlySandboxAdapter:
+    """Frameworks added after agent.toml: their adapters read the sandbox from the manifest only."""
+
+    def __init__(self, framework: AgentFramework) -> None:
+        self._framework = framework
+
+    def apply(
+        self,
+        project: pathlib.Path,
+        policy: dict[str, list[dict[str, str]]],
+    ) -> tuple[pathlib.Path, dict[str, list[dict[str, str]]], bool]:
+        raise AgentCliError(
+            f"add-sandbox needs agent.toml for {self._framework.value} projects.",
+            hint=f"agentbricks init --framework {self._framework.value} --existing .",
+        )
+
+
 _SANDBOX_ADAPTERS: dict[AgentFramework, _SandboxAdapter] = {
     AgentFramework.LANGGRAPH: _LangGraphSandboxAdapter(),
     AgentFramework.OPENAI: _OpenAISandboxAdapter(),
+    AgentFramework.MICROSOFT_AGENT_FRAMEWORK: _ManifestOnlySandboxAdapter(
+        AgentFramework.MICROSOFT_AGENT_FRAMEWORK
+    ),
 }
 
 

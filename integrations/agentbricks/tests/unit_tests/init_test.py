@@ -86,6 +86,12 @@ def test_framework_templates_map_to_names():
         "custom-agent-openai",
         "ui/agent-openai",
     )
+    maf = init_mod._TEMPLATES[AgentFramework.MICROSOFT_AGENT_FRAMEWORK]
+    assert (maf.agentbricks_server, maf.custom_server, maf.chat_app) == (
+        "agent-microsoft-agent-framework",
+        "custom-agent-microsoft-agent-framework",
+        "ui/agent-microsoft-agent-framework",
+    )
 
 
 def test_init_scaffolds_default_directory(tmp_path: pathlib.Path):
@@ -145,7 +151,7 @@ def test_init_defaults_to_langgraph_with_chat_app(tmp_path: pathlib.Path):
     }
 
 
-@pytest.mark.parametrize("framework", ["langgraph", "openai"])
+@pytest.mark.parametrize("framework", ["langgraph", "openai", "microsoft-agent-framework"])
 def test_init_custom_server_uses_minimal_template(tmp_path: pathlib.Path, framework: str):
     dest = tmp_path / "proj"
     with mock.patch.object(
@@ -212,6 +218,8 @@ def test_init_langgraph_does_not_vendor_runtime_plumbing(tmp_path: pathlib.Path)
         (["--framework", "langgraph", "--enable-chat-app"], ("ui/agent-langgraph",)),
         (["--framework", "openai"], ("ui/agent-openai",)),
         (["--framework", "openai", "--disable-chat-app"], ()),
+        (["--framework", "microsoft-agent-framework"], ("ui/agent-microsoft-agent-framework",)),
+        (["--framework", "microsoft-agent-framework", "--disable-chat-app"], ()),
     ],
 )
 def test_init_chat_app_overlay(
@@ -264,8 +272,13 @@ def test_init_rejects_unknown_framework(tmp_path: pathlib.Path):
 def test_init_help_keeps_lowercase_selection_values():
     result = CliRunner().invoke(init_mod.init, ["--help"], obj=_Ctx())
     assert result.exit_code == 0, result.output
-    assert "[langgraph|openai]" in result.output
+    assert "[langgraph|openai|microsoft-agent-framework]" in result.output
     assert "[agentbricks|custom]" in result.output
+    # The labels come from the framework list, so every framework is named in the help.
+    help_text = " ".join(result.output.split())
+    assert "microsoft-agent-framework (Microsoft Agent Framework)" in help_text
+    assert "LangGraph, OpenAI Agents SDK, or Microsoft Agent Framework project" in help_text
+    assert "agentbricks init --framework microsoft-agent-framework my-agent" in result.output
     assert "AgentFramework" not in result.output
     assert "AgentServer" not in result.output
 
@@ -361,7 +374,7 @@ def test_init_store_name_overrides(tmp_path: pathlib.Path):
 
 
 @pytest.mark.parametrize("chat_app", [True, False])
-@pytest.mark.parametrize("framework", ["langgraph", "openai"])
+@pytest.mark.parametrize("framework", ["langgraph", "openai", "microsoft-agent-framework"])
 def test_existing_prepares_migration_without_changing_application(
     tmp_path: pathlib.Path, framework: str, chat_app: bool
 ):
@@ -412,7 +425,11 @@ def test_existing_prepares_migration_without_changing_application(
     assert payload["mode"] == "existing"
     assert payload["framework"] == framework
     assert payload["chat_app_enabled"] is chat_app
-    label = {"langgraph": "LangGraph", "openai": "OpenAI Agents SDK"}[framework]
+    label = {
+        "langgraph": "LangGraph",
+        "openai": "OpenAI Agents SDK",
+        "microsoft-agent-framework": "Microsoft Agent Framework",
+    }[framework]
     assert label in payload["prompt"]
     assert "agent-bricks-migrate/SKILL.md" in payload["prompt"]
     settings = json.loads((skill / "references/migration.json").read_text())
@@ -714,6 +731,7 @@ def test_init_json_reports_the_deployment_name(
 _FRAMEWORK_DEPS = {
     "langgraph": ("databricks_langchain", "langgraph", "langchain", "langchain_mcp_adapters"),
     "openai": ("agents", "databricks_openai"),
+    "microsoft-agent-framework": ("agent_framework", "agent_framework.openai"),
 }
 
 
@@ -743,7 +761,7 @@ def _scaffold(monkeypatch: pytest.MonkeyPatch, dest: pathlib.Path, framework: st
     assert result.exit_code == 0, result.output
 
 
-@pytest.mark.parametrize("framework", ["langgraph", "openai"])
+@pytest.mark.parametrize("framework", ["langgraph", "openai", "microsoft-agent-framework"])
 def test_init_agent_defaults_to_claude_sonnet_5_5(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, scaffolded_modules, framework: str
 ):
@@ -756,7 +774,7 @@ def test_init_agent_defaults_to_claude_sonnet_5_5(
     assert scaffolded_modules(dest, "runtime.ui")._default_model() == "system.ai.claude-sonnet-5-5"
 
 
-@pytest.mark.parametrize("framework", ["langgraph", "openai"])
+@pytest.mark.parametrize("framework", ["langgraph", "openai", "microsoft-agent-framework"])
 def test_init_agent_bound_model_service_overrides_default(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, scaffolded_modules, framework: str
 ):
@@ -779,3 +797,43 @@ def test_existing_with_name_records_it(tmp_path: pathlib.Path):
     settings = json.loads((reference / "migration.json").read_text())
     assert settings["deployment_name"] == "billing-bot"
     assert "Deploy name" in result.output
+
+
+@pytest.mark.parametrize("server", ["agentbricks", "custom"])
+def test_init_microsoft_agent_framework_writes_real_scaffold(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, server: str
+):
+    monkeypatch.setattr(init_mod, "_copy_packaged_template", _REAL_COPY)
+    dest = tmp_path / "proj"
+    result = CliRunner().invoke(
+        init_mod.init,
+        ["--framework", "microsoft-agent-framework", "--server", server, str(dest)],
+        obj=_Ctx(output="json"),
+    )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["framework"] == "microsoft-agent-framework"
+    assert _manifest(dest)["agent"]["framework"] == "microsoft-agent-framework"
+    with (dest / ".agentbricks" / "project.toml").open("rb") as config_file:
+        assert tomli.load(config_file)["framework"] == "microsoft-agent-framework"
+    with (dest / "pyproject.toml").open("rb") as pyproject_file:
+        project = tomli.load(pyproject_file)["project"]
+    assert project["requires-python"] == ">=3.11"
+    assert any(
+        dependency.startswith("databricks-agentbricks[microsoft-agent-framework]")
+        for dependency in project["dependencies"]
+    )
+    agent_source = (dest / "agent" / "agent.py").read_text()
+    assert "from agent_framework import" in agent_source
+    assert "databricks_agentkit.microsoft_agent_framework" in agent_source
+    if server == "agentbricks":
+        assert payload["chat_app_enabled"] is True
+        assert (dest / "ui" / "index.html").is_file()
+        assert (dest / "runtime" / "ui.py").is_file()
+        assert "Microsoft Agent Framework" in (dest / "ui" / "app.js").read_text()
+        assert (
+            '_FRAMEWORK = "microsoft-agent-framework"' in (dest / "runtime" / "ui.py").read_text()
+        )
+    else:
+        assert not (dest / "ui").exists()
