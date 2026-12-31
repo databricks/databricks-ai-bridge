@@ -95,8 +95,9 @@ class InvocationContext:
     ``session_id`` is ``None`` for a session-less invocation.
 
     ``caller_id`` is an opaque, stable identifier for the signed-in Databricks Apps
-    principal within this workspace and app, independent of tool authorization.
-    It is ``None`` locally or when trusted identity was unavailable at submission,
+    principal within this workspace and app. Request-user invocations provide it
+    automatically. App-auth invocations opt in with ``DurableAgentServer(bind_caller_id=True)``.
+    It is ``None`` locally and when the original invocation has no trusted caller binding,
     including recovery of older invocations. It grants no access to user credentials.
     """
 

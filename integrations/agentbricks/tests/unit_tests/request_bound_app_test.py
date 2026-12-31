@@ -23,10 +23,11 @@ def headers(subject="user-a", token="token-sentinel"):
     return {"x-forwarded-user": subject, "x-forwarded-access-token": token}
 
 
-def make_app(handler):
+def make_app(handler, *, bind_caller_id=False):
     app = DurableAgentServer(
         runtime_store=InMemoryRuntimeStore(),
         auth_policy=InvocationAuthPolicy(user_tools=("sandbox",)),
+        bind_caller_id=bind_caller_id,
     )
     app.invoke(handler)
     return app
@@ -53,7 +54,8 @@ async def running_client(app: DurableAgentServer) -> AsyncIterator[httpx.AsyncCl
 
 
 @pytest.mark.asyncio
-async def test_request_user_sync_uses_runtime_without_persisting_auth(deployed):
+@pytest.mark.parametrize("bind_caller_id", [False, True])
+async def test_request_user_sync_uses_runtime_without_persisting_auth(deployed, bind_caller_id):
     contexts = []
 
     async def handler(value, context):
@@ -64,7 +66,7 @@ async def test_request_user_sync_uses_runtime_without_persisting_auth(deployed):
         ]
         return {"value": value, "sequences": sequences}
 
-    app = make_app(handler)
+    app = make_app(handler, bind_caller_id=bind_caller_id)
     invocation_id = str(uuid4())
     body = {"id": invocation_id, "input": "hello"}
     async with running_client(app) as client:
@@ -93,7 +95,9 @@ async def test_request_user_sync_uses_runtime_without_persisting_auth(deployed):
     store = app._runtime.runtime_store
     assert isinstance(store, InMemoryRuntimeStore)
     assert contexts[0].session_id is None
-    assert next(iter(store.states.values())).session_id == contexts[0].session_id
+    state = next(iter(store.states.values()))
+    assert state.session_id == contexts[0].session_id
+    assert state.request == {"input": "hello", "invocation_id": invocation_id}
     assert_auth_not_persisted(store)
     with pytest.raises(AuthError):
         contexts[0].request_auth.client_for("user")
@@ -518,6 +522,71 @@ async def test_request_user_recovery_fails_before_handlers(deployed):
 
 
 @pytest.mark.asyncio
+async def test_default_app_auth_replays_legacy_signed_in_request(deployed):
+    store = InMemoryRuntimeStore()
+    invocation_id = str(uuid4())
+    body = {"id": invocation_id, "session_id": "shared", "input": "hello"}
+    # Earlier app-auth servers persisted only the input, even for signed-in requests.
+    await store.accept(invocation_id, {"input": "hello"}, session_id="shared")
+    claimed = await store.claim(invocation_id)
+    assert claimed is not None
+    assert await store.complete(invocation_id, claimed.attempt, "original")
+    seen = []
+
+    async def handler(value, context):
+        seen.append(context.caller_id)
+        return "new"
+
+    app = DurableAgentServer(runtime_store=store, auth_policy=InvocationAuthPolicy())
+    app.invoke(handler)
+    async with running_client(app) as client:
+        retry = await client.post("/api/invocations", json=body, headers=headers())
+        assert retry.status_code == 200
+        assert retry.json()["output"] == "original"
+        assert not seen
+        for change in ({"input": "different"}, {"session_id": "other"}):
+            conflict = await client.post(
+                "/api/invocations", json={**body, **change}, headers=headers()
+            )
+            assert conflict.status_code == 409
+        fresh_id = str(uuid4())
+        fresh = await client.post(
+            "/api/invocations", json={**body, "id": fresh_id}, headers=headers()
+        )
+        assert fresh.status_code == 200
+        assert seen == [None]
+        assert store.states[fresh_id].request == {"input": "hello"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("original_binding", [False, True])
+@pytest.mark.parametrize("identity", [{}, headers()])
+async def test_app_auth_does_not_replay_across_binding_modes(deployed, original_binding, identity):
+    store = InMemoryRuntimeStore()
+    body = {"id": str(uuid4()), "input": "hello"}
+
+    async def handler(value, context):
+        return "ok"
+
+    for enabled in (original_binding, not original_binding):
+        app = DurableAgentServer(
+            runtime_store=store, auth_policy=InvocationAuthPolicy(), bind_caller_id=enabled
+        )
+        app.invoke(handler)
+        async with running_client(app) as client:
+            response = await client.post("/api/invocations", json=body, headers=identity)
+            if enabled == original_binding:
+                assert response.status_code == 200
+                continue
+            assert response.status_code == 409
+            for suffix in ("", "/events"):
+                result = await client.get(
+                    f"/api/invocations/{body['id']}{suffix}", headers=identity
+                )
+                assert result.status_code == 404
+
+
+@pytest.mark.asyncio
 async def test_caller_id_is_independent_of_tool_auth(deployed):
     contexts = []
 
@@ -526,7 +595,9 @@ async def test_caller_id_is_independent_of_tool_auth(deployed):
         return "ok"
 
     store = InMemoryRuntimeStore()
-    app = DurableAgentServer(runtime_store=store, auth_policy=InvocationAuthPolicy())
+    app = DurableAgentServer(
+        runtime_store=store, auth_policy=InvocationAuthPolicy(), bind_caller_id=True
+    )
     app.invoke(handler)
     body = {"id": str(uuid4()), "session_id": "shared", "input": {"caller_id": "ignored"}}
     async with running_client(app) as client:
@@ -534,7 +605,19 @@ async def test_caller_id_is_independent_of_tool_auth(deployed):
             "/api/invocations", json=body, headers={"X-Forwarded-User": "user-a"}
         )
         assert response.status_code == 200
-        assert (await client.get(f"/api/invocations/{body['id']}")).json() == response.json()
+        for suffix in ("", "/events"):
+            url = f"/api/invocations/{body['id']}{suffix}"
+            replay = await client.get(url, headers=headers())
+            assert replay.status_code == 200
+            if not suffix:
+                assert replay.json() == response.json()
+            for other in ({}, headers("user-b")):
+                assert (await client.get(url, headers=other)).status_code == 404
+        for change in ({"input": "different"}, {"session_id": "other"}):
+            conflict = await client.post(
+                "/api/invocations", json={**body, **change}, headers=headers()
+            )
+            assert conflict.status_code == 409
         rejected = await client.post("/api/invocations", json={**body, "caller_id": "ignored"})
         assert rejected.status_code == 422
 
@@ -574,7 +657,9 @@ async def test_queued_caller_id_survives_retry_and_recovery(deployed):
         return "ok"
 
     store = InMemoryRuntimeStore()
-    app = DurableAgentServer(runtime_store=store, auth_policy=InvocationAuthPolicy())
+    app = DurableAgentServer(
+        runtime_store=store, auth_policy=InvocationAuthPolicy(), bind_caller_id=True
+    )
     app.invoke(handler)
     app.recover(handler)
     body = {"id": str(uuid4()), "session_id": "shared", "input": "second", "background": True}
@@ -618,7 +703,9 @@ async def test_unavailable_caller_stays_anonymous_on_retry_and_recovery(
         seen.append(context.caller_id)
 
     app = DurableAgentServer(
-        runtime_store=InMemoryRuntimeStore(), auth_policy=InvocationAuthPolicy()
+        runtime_store=InMemoryRuntimeStore(),
+        auth_policy=InvocationAuthPolicy(),
+        bind_caller_id=True,
     )
     app.invoke(handler)
     app.recover(handler)
