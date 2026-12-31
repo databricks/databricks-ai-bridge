@@ -73,6 +73,19 @@ class InvocationAuthPolicy:
         )
 
 
+def uses_apps_ingress() -> bool:
+    local_runtime = os.getenv(RUNTIME_STORE_LOCAL_ENV, "").lower() == "true"
+    return not local_runtime and bool(os.getenv("DATABRICKS_APP_NAME"))
+
+
+def _forwarded_header(headers: Mapping[str, str], name: str) -> str:
+    value = ""
+    for key, item in headers.items():
+        if key.lower() == name:
+            value = item
+    return value.strip()
+
+
 class RequestAuthContext:
     """Private request credentials, never part of a persisted invocation payload.
 
@@ -103,12 +116,10 @@ class RequestAuthContext:
 
     @classmethod
     def from_headers(cls, headers: Mapping[str, str]) -> RequestAuthContext:
-        local_runtime = os.getenv(RUNTIME_STORE_LOCAL_ENV, "").lower() == "true"
-        if local_runtime or not os.getenv("DATABRICKS_APP_NAME"):
+        if not uses_apps_ingress():
             return cls(token=None, principal="local-developer", local=True)
-        normalized = {name.lower(): value for name, value in headers.items()}
-        token = normalized.get("x-forwarded-access-token", "").strip()
-        principal = normalized.get("x-forwarded-user", "").strip()
+        token = _forwarded_header(headers, "x-forwarded-access-token")
+        principal = _forwarded_header(headers, "x-forwarded-user")
         if not token:
             raise AuthError("MCP_USER_AUTH_REQUIRED", "Missing request-user access token")
         if not principal:
@@ -127,6 +138,11 @@ class RequestAuthContext:
             separators=(",", ":"),
         )
         return hashlib.sha256(material.encode()).hexdigest()
+
+    @property
+    def caller_id(self) -> str | None:
+        """Opaque Apps principal scoped to this workspace and app."""
+        return None if self._local else self.namespace("caller", "")
 
     def secrets(self) -> tuple[str, ...]:
         """Credential values to redact from caller-facing error messages."""
@@ -164,3 +180,36 @@ class RequestAuthContext:
         self._closed = True
         self._token = None
         self._clients.clear()
+
+
+def caller_id_from_headers(headers: Mapping[str, str]) -> str | None:
+    """Resolve app-auth caller metadata without reading forwarded credentials."""
+    if not uses_apps_ingress():
+        return None
+    principal = _forwarded_header(headers, "x-forwarded-user")
+    if not principal:
+        return None
+    return RequestAuthContext(token=None, principal=principal, local=False).caller_id
+
+
+@dataclass(frozen=True)
+class CallerScope:
+    """Keys for an app-auth invocation that belongs to one signed-in Apps caller."""
+
+    caller_id: str
+
+    @classmethod
+    def from_headers(cls, headers: Mapping[str, str]) -> CallerScope:
+        caller_id = caller_id_from_headers(headers)
+        if not caller_id:
+            raise AuthError("CALLER_REQUIRED", "Missing trusted Apps caller identity")
+        return cls(caller_id)
+
+    def _key(self, kind: str, value: str) -> str:
+        return hashlib.sha256(f"{self.caller_id}:{kind}:{value}".encode()).hexdigest()
+
+    def session_id(self, public_id: str) -> str:
+        return self._key("session", public_id)
+
+    def invocation_id(self, public_id: str) -> str:
+        return "caller-" + self._key("invocation", public_id)
