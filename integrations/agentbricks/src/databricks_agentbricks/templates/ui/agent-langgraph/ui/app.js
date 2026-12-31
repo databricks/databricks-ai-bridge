@@ -1617,6 +1617,9 @@ async function invokeBackground(payload) {
 }
 
 async function dispatch(payload, mode = state.mode) {
+  // The UI must record the public session ID before the first checkpoint creates the session.
+  const config = state.config || (await initialConfig) || (await loadConfig());
+  if (config.caller_scoped) await ensureManagedSession();
   state.lastAssistantText = "";
   state.pendingInterrupt = null;
   elements.approvalPanel.hidden = true;
@@ -2085,7 +2088,7 @@ elements.rejectAction.addEventListener("click", () => resume("reject"));
 elements.resumeSession.addEventListener("click", () => resume("approve"));
 elements.rejectSession.addEventListener("click", () => resume("reject"));
 
-loadConfig().catch((error) => {
+const initialConfig = loadConfig().catch((error) => {
   appendError(error);
   elements.sessionMode.textContent = "Unavailable";
   elements.memoryMode.textContent = "Unavailable";
