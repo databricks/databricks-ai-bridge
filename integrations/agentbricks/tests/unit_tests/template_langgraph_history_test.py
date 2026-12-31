@@ -256,12 +256,15 @@ async def test_ui_history_delegates_storage_errors_to_framework_adapter(template
 
 
 @pytest.mark.asyncio
-async def test_obo_history_matches_invocation_namespace_and_isolates_users(template, monkeypatch):
+@pytest.mark.parametrize("tool_auth", ["user", "app"])
+async def test_obo_history_matches_invocation_namespace_and_isolates_users(
+    template, monkeypatch, tmp_path, tool_auth
+):
     from langchain_core.messages import AIMessage
     from langgraph.graph import END, START
 
     from databricks_agentkit import DurableAgentServer
-    from databricks_agentkit.runtime.auth import InvocationAuthPolicy
+    from databricks_agentkit.runtime.auth import RequestAuthContext
     from databricks_agentkit.runtime.store import InMemoryRuntimeStore
 
     ui, agent, adapter, saver = template
@@ -275,13 +278,21 @@ async def test_obo_history_matches_invocation_namespace_and_isolates_users(templ
     builder.add_edge("answer", END)
     graph = builder.compile(checkpointer=saver)
 
-    async def create_graph(*_args, **_kwargs):
-        return graph
+    manifest = f"""schema_version = 1
+[agent]
+framework = "langgraph"
+server = "agentbricks"
 
-    app = DurableAgentServer(
-        runtime_store=InMemoryRuntimeStore(),
-        auth_policy=InvocationAuthPolicy(user_tools=("genie",)),
-    )
+[[tools]]
+id = "web"
+auth = "{tool_auth}"
+source = {{ kind = "mcp", service = "system.ai.web_search" }}
+"""
+    if tool_auth == "app":
+        manifest += "\n[auth.user]\nrequired = true\n"
+    (tmp_path / "agent.toml").write_text(manifest)
+    monkeypatch.setenv("AGENTBRICKS_PROJECT_ROOT", str(tmp_path))
+    app = DurableAgentServer(runtime_store=InMemoryRuntimeStore())
     app.invoke(adapter.invoke)
     ui.install_ui(app)
     headers = {
@@ -289,6 +300,15 @@ async def test_obo_history_matches_invocation_namespace_and_isolates_users(templ
         "x-forwarded-email": "alice@example.com",
         "x-forwarded-access-token": "test-token",
     }
+    owner = RequestAuthContext.from_headers(headers)
+    expected_actor = owner.namespace("actor", "alice@example.com")
+    owner.close()
+
+    async def create_graph(actor, *_args, **_kwargs):
+        assert actor == expected_actor
+        return graph
+
+    invocation_id = str(uuid4())
     await app._runtime.start()
     try:
         async with httpx.AsyncClient(
@@ -300,7 +320,7 @@ async def test_obo_history_matches_invocation_namespace_and_isolates_users(templ
                     "/api/invocations",
                     headers=headers,
                     json={
-                        "id": str(uuid4()),
+                        "id": invocation_id,
                         "session_id": "public",
                         "input": {
                             "actor": "alice@example.com",
@@ -309,6 +329,16 @@ async def test_obo_history_matches_invocation_namespace_and_isolates_users(templ
                     },
                 )
             assert invocation.status_code == 200, invocation.text
+            other_headers = {**headers, "x-forwarded-user": "bob-id"}
+            path = f"/api/invocations/{invocation_id}"
+            status = await client.get(path, headers=headers)
+            events = await client.get(f"{path}/events", headers=headers)
+            assert status.status_code == events.status_code == 200
+            assert status.json() == invocation.json()
+            assert "event: run.completed" in events.text
+            for url in (path, f"{path}/events"):
+                assert (await client.get(url, headers=other_headers)).status_code == 404
+
             result = await client.get("/api/demo/session/items?session_id=public", headers=headers)
             assert result.status_code == 200, result.text
             assert result.json()["session_id"] == "public"
@@ -318,7 +348,7 @@ async def test_obo_history_matches_invocation_namespace_and_isolates_users(templ
             ]
             other = await client.get(
                 "/api/demo/session/items?session_id=public",
-                headers={**headers, "x-forwarded-user": "bob-id"},
+                headers=other_headers,
             )
             assert other.status_code == 200, other.text
             assert other.json()["session_items"] == []
