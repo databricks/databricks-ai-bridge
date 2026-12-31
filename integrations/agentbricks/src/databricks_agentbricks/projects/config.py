@@ -98,19 +98,20 @@ def _infer_legacy_framework(project: pathlib.Path) -> ProjectMetadata:
         framework
         for package, framework in (
             ("databricks-openai", AgentFramework.OPENAI),
+            ("claude-agent-sdk", AgentFramework.CLAUDE),
             ("databricks-langchain", AgentFramework.LANGGRAPH),
         )
         if package in packages
     }
     if len(candidates) != 1:
         detail = (
-            "both framework dependencies are present"
+            "multiple framework dependencies are present"
             if candidates
             else "no framework dependency was found"
         )
         raise AgentCliError(
             f"Could not determine the Agent Bricks framework for {project}: {detail}.",
-            hint="Pass `--framework openai` or `--framework langgraph`.",
+            hint="Pass `--framework` with langgraph, openai, or claude.",
         )
     return ProjectMetadata(framework=candidates.pop(), template=None)
 

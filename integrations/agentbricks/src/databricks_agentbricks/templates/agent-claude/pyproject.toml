@@ -1,0 +1,24 @@
+[project]
+name = "agent-claude"
+version = "0.1.0"
+description = "Claude Agent SDK on Agent Bricks for Databricks Apps"
+requires-python = ">=3.11"
+dependencies = [
+    "databricks-agentbricks[claude]>=0.15.0.dev0",
+    "claude-agent-sdk==0.2.200",
+    "python-dotenv==1.2.4",
+    "uvicorn==0.58.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["agent", "runtime"]
+
+[dependency-groups]
+dev = ["pytest>=9.0.2"]
+
+[project.scripts]
+start-server = "runtime.main:main"

@@ -1,0 +1,1 @@
+command: ["uv", "run", "--no-dev", "start-server"]

@@ -767,7 +767,9 @@ def add_sandbox(
         )
 
     metadata = load_project_metadata(project, framework_override=framework)
-    adapter = _SANDBOX_ADAPTERS[metadata.framework]
+    adapter = _SANDBOX_ADAPTERS.get(metadata.framework)
+    if adapter is None:
+        raise AgentCliError(f"Sandbox is unsupported for {metadata.framework}.")
     target, effective_policy, changed = adapter.apply(project, policy)
     effective_scopes, effective_permission = _policy_cli_values(effective_policy)
 

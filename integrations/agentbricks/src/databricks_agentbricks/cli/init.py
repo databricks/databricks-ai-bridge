@@ -60,7 +60,7 @@ class _AgentTemplate:
     """The bundled templates for one framework (directories under databricks_agentbricks/templates/)."""
 
     agentbricks_server: str  # scaffold for the Agent Bricks invocation server (the default)
-    custom_server: str  # scaffold for the minimal custom FastAPI server (--server custom)
+    custom_server: str | None  # scaffold for the minimal custom FastAPI server (--server custom)
     chat_app: str  # browser chat-app template, overlaid on the Agent Bricks server scaffold
 
 
@@ -69,6 +69,7 @@ _TEMPLATES = {
     AgentFramework.LANGGRAPH: _AgentTemplate(
         "agent-langgraph", "custom-agent-langgraph", "ui/agent-langgraph"
     ),
+    AgentFramework.CLAUDE: _AgentTemplate("agent-claude", None, "ui/agent-claude"),
     AgentFramework.OPENAI: _AgentTemplate("agent-openai", "custom-agent-openai", "ui/agent-openai"),
 }
 
@@ -76,6 +77,7 @@ _TEMPLATES = {
 _FRAMEWORK_LABELS = {
     AgentFramework.LANGGRAPH: "LangGraph",
     AgentFramework.OPENAI: "OpenAI Agents SDK",
+    AgentFramework.CLAUDE: "Claude Agent SDK",
 }
 
 
@@ -287,7 +289,9 @@ def _prepare_migration(
             reference,
             framework=framework,
             server=AgentServer.AGENTBRICKS,
-            memory_store=memory_store or default_store_name(resource_name, "memory", token),
+            memory_store=None
+            if framework == AgentFramework.CLAUDE
+            else memory_store or default_store_name(resource_name, "memory", token),
             session_store=session_store or default_store_name(resource_name, "sessions", token),
         )
         reference_project.set_deployment_name(deployment_name)
@@ -372,7 +376,7 @@ def _prepare_migration(
     "--framework",
     type=click.Choice([framework.value for framework in AgentFramework]),
     default=AgentFramework.LANGGRAPH.value,
-    help="Agent framework: langgraph (LangGraph, default) or openai (OpenAI Agents SDK).",
+    help="Agent framework: langgraph (LangGraph, default), openai (OpenAI Agents SDK), or claude (Claude Agent SDK).",
 )
 @click.option(
     "--server",
@@ -465,6 +469,10 @@ def init(
     agentbricks_server = selected_server == AgentServer.AGENTBRICKS
     template = _TEMPLATES[selected_framework]
     template_name = template.agentbricks_server if agentbricks_server else template.custom_server
+    if template_name is None:
+        raise click.UsageError("--framework claude requires --server agentbricks.")
+    if selected_framework == AgentFramework.CLAUDE and memory_store:
+        raise click.UsageError("--framework claude does not support long-term memory.")
     chat_app_enabled = agentbricks_server and not disable_chat_app
     _validate_name(name, directory, existing)
     if existing:
@@ -513,10 +521,11 @@ def init(
         deployment_name = name or fit_base_name(dest.name, token)
         truncated = name is None and deployment_name != dest.name
         resource_name = name or dest.name
-        if agentbricks_server:
+        if agentbricks_server and selected_framework != AgentFramework.CLAUDE:
             memory_store = memory_store or default_store_name(resource_name, "memory", token)
-            session_store = session_store or default_store_name(resource_name, "sessions", token)
             experiment_name = default_experiment_name(resource_name, token)
+        if agentbricks_server:
+            session_store = session_store or default_store_name(resource_name, "sessions", token)
         project = AgentProject.create(
             dest,
             framework=selected_framework,

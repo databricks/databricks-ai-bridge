@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Claude · Agent Bricks</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header>
+    <div><strong>Agent Bricks</strong> <span>/</span> Claude Agent SDK</div>
+    <button id="new" type="button">New chat</button>
+  </header>
+  <main>
+    <section id="chat" role="log" aria-label="Conversation">
+      <div id="intro">
+        <svg viewBox="0 0 48 48" width="48" height="48" aria-hidden="true">
+          <path d="M24 4 45 15 24 26 3 15ZM3 24l21 11 21-11M3 33l21 11 21-11"
+                stroke="currentColor" stroke-width="3" fill="none" stroke-linejoin="round"/>
+        </svg>
+        <h1>Ask Claude</h1>
+        <p>Start a conversation with your Databricks agent.</p>
+      </div>
+    </section>
+    <form>
+      <label for="prompt">Message Claude</label>
+      <div class="composer">
+        <textarea id="prompt" placeholder="Ask a question…" required maxlength="16384" rows="2"></textarea>
+        <button id="send" type="submit">Send</button>
+      </div>
+      <small id="status" role="status">Enter to send · Shift + Enter for a new line</small>
+    </form>
+  </main>
+</body>
+</html>

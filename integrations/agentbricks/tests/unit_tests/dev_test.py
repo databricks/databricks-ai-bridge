@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import pathlib
+import shlex
 import subprocess
 import types
 from unittest import mock
@@ -21,6 +23,7 @@ from databricks_agentbricks.errors import AgentCliError
 from databricks_agentbricks.presentation.endpoint import agent_invoke_command
 from databricks_agentbricks.projects.agent_project import AgentProject, ToolSpec
 from databricks_agentbricks.projects.config import write_project_metadata
+from databricks_agentbricks.projects.types import AgentFramework
 
 
 @pytest.mark.parametrize("listened", [False, True])
@@ -588,6 +591,64 @@ def test_dev_announces_chat_ui_when_overlay_present(tmp_path: pathlib.Path):
     assert "--url http://localhost:9000" in output
     assert "--path /api/invocations" in output
     assert "$(uuidgen)" in output
+
+
+@pytest.mark.parametrize(
+    "server,index,chat",
+    [("agentbricks", True, True), ("agentbricks", False, False), ("custom", True, False)],
+)
+def test_dev_detects_static_chat_overlay(tmp_path, server, index, chat):
+    (tmp_path / "app.yaml").write_text("command: []\n")
+    AgentProject.create(tmp_path, framework="langgraph", server=server).write()
+    ui = tmp_path / "ui"
+    ui.mkdir()
+    if index:
+        (ui / "index.html").write_text("<title>Chat</title>")
+    with mock.patch.object(dev_mod, "_databricks", side_effect=_run_local_starts):
+        result = CliRunner().invoke(
+            dev_mod.dev,
+            ["--source", str(tmp_path), "--prepare-environment", "--app-port", "8000"],
+            obj=_Ctx(),
+        )
+    assert result.exit_code == 0, result.output
+    assert ("Chat UI" in result.output) is chat
+    assert ("API-only" in result.output) is not chat
+    assert "http://localhost:8000" in result.output
+    path = "/api/invocations" if server == "agentbricks" else "/invocations"
+    assert f"--path {path}" in _panel_text(result.output)
+
+
+@pytest.mark.parametrize("framework", list(AgentFramework))
+@pytest.mark.parametrize("chat_ui", [False, True])
+def test_dev_suggests_supported_managed_bindings(tmp_path, framework, chat_ui, monkeypatch):
+    monkeypatch.setenv("COLUMNS", "300")
+    (tmp_path / "app.yaml").write_text("command: []\n")
+    AgentProject.create(tmp_path, framework=framework, server="agentbricks").write()
+    if chat_ui:
+        (tmp_path / "ui").mkdir()
+        (tmp_path / "ui" / "index.html").write_text("<title>Chat</title>")
+    with mock.patch.object(dev_mod, "_databricks", side_effect=_run_local_starts):
+        result = CliRunner().invoke(dev_mod.dev, ["--source", str(tmp_path)], obj=_Ctx())
+    assert result.exit_code == 0, result.output
+    output = _panel_text(result.output)
+    if not chat_ui:
+        sample = next(line.strip("│ ") for line in result.output.splitlines() if "curl -X" in line)
+        args = shlex.split(sample)
+        assert args[3].endswith("/api/invocations")
+        payload = json.loads(args[args.index("-d") + 1])
+        assert payload == {
+            "id": "$(uuidgen)",
+            "session_id": "$(uuidgen)",
+            "input": [{"role": "user", "content": "hi"}],
+        }
+    if framework in (AgentFramework.LANGGRAPH, AgentFramework.OPENAI):
+        assert "agentbricks tools add mcp" in output
+        assert ("agentbricks memory bind" in output) is chat_ui
+    else:
+        assert "agentbricks tools add uc-function <catalog.schema.function> --auth user" in output
+        assert ("agentbricks sessions bind" in output) is chat_ui
+        assert "agentbricks tools add mcp" not in output
+        assert "agentbricks memory bind" not in output
 
 
 def test_dev_announces_api_endpoint_when_no_ui(tmp_path: pathlib.Path):
