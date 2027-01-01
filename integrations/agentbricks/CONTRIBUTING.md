@@ -209,6 +209,18 @@ existing command, exit-code, and error-category fields and account for missing t
 `proto/logs/frontend/agentbricks_cli/agentbricks_cli_log.proto` schema in Universe before releasing
 a CLI that emits `failure_message`.
 
+`AgentBricksCommand.invoke` gives every leaf an `invocation_id` before its callback runs, and
+deploy attribution reuses it for details links. After building the event, `emit_command` records
+the ID and command path in `recent-invocations.json` under the config home
+(`telemetry/recent_invocations.py`); `agentbricks feedback` (`cli/feedback.py`) reads it to set
+`FastFeedbackLog.reference_event_id`. Feedback runs and the deploy `--no-wait` child are not
+recorded, and nothing is recorded when telemetry is disabled. Feedback itself goes through
+`send_feedback`, which, unlike command telemetry, ignores the opt-out, waits for
+`numProtoSuccess`, and reports whether a failed upload was not sent or only unconfirmed. Its
+`parent_ui` routes tickets to the `AgentBricks.CustomAgent` FEEDBACK component; keep `origin`
+derived from the Click tree (`cli_<command path>`), never from free text. Cover changes in
+`tests/unit_tests/feedback_test.py`.
+
 Run `uv run pytest tests/suites/test_telemetry.py --workspace fake -q` from
 `integrations/agentbricks` to exercise the installed CLI, Click hook, SDK authentication, and HTTP
 upload against the fake workspace's receiver. It verifies the FrontendLog payload without workspace
@@ -328,7 +340,7 @@ denominator and report them separately. Missing events are unknown coverage, not
 
 Deployment operation UUIDs remain in local state and the background worker; they are not uploaded.
 The uploaded `invocation_id` is generated separately for each command and joins details-link
-arrivals to that command. It is independent of the local deployment operation UUID connecting
+arrivals and feedback reports to that command. It is independent of the local deployment operation UUID connecting
 launcher, worker, and waits. Use the FrontendLog event ID to deduplicate uploads. These logs measure
 command invocations, not unique deployment attempts: repeated `deployments wait` rows must not be
 added to the deployment failure-rate denominator. The current schema cannot correlate a launcher

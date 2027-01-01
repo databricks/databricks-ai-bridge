@@ -271,6 +271,7 @@ class AgentBricksCommand(_FlushEpilog, click.Command):
         """Run one leaf and record its outcome without changing Click's exception behavior."""
 
         started = time.monotonic()
+        self._begin_telemetry(ctx)
         try:
             result = super().invoke(ctx)
         except BaseException as exc:
@@ -290,6 +291,15 @@ class AgentBricksCommand(_FlushEpilog, click.Command):
         else:
             self._emit_telemetry(ctx, started, exit_code=0)
             return result
+
+    @staticmethod
+    def _begin_telemetry(ctx: click.Context) -> None:
+        try:
+            from databricks_agentbricks.cli import telemetry
+
+            telemetry.begin_invocation(ctx)
+        except BaseException:
+            return
 
     @staticmethod
     def _telemetry_exit_code(exc: BaseException) -> int:

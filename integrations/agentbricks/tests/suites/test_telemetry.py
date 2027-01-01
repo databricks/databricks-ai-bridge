@@ -38,6 +38,37 @@ def test_telemetry(
     assert "diagnostics" not in log
 
 
+def test_feedback_links_to_the_command_it_is_about(
+    agentbricks_cli: AgentbricksCli, target_workspace: TargetWorkspace, tmp_path: pathlib.Path
+) -> None:
+    workspace = require_fake_workspace(target_workspace, "a telemetry receiver")
+    uploaded = len(workspace.telemetry)
+    agentbricks_cli.run(
+        f"init --framework openai --server custom {tmp_path / 'agent'}",
+        env={"AGENTBRICKS_DISABLE_TELEMETRY": ""},
+    )
+    command = json.loads(_next_upload(workspace.telemetry, uploaded).body["protoLogs"][0])
+    invocation_id = command["entry"]["agentbricks_cli_log"]["invocation_id"]
+
+    # Feedback is sent even though the harness opts this command out of telemetry.
+    result = agentbricks_cli.run('-o json feedback --command init "init took a while"')
+
+    receipt = json.loads(result.stdout)
+    assert receipt["linked_invocation_id"] == invocation_id
+    feedback = next(
+        entry
+        for upload in workspace.telemetry[uploaded:]
+        for entry in map(json.loads, upload.body["protoLogs"])
+        if "fast_feedback_log" in entry["entry"]
+    )
+    assert feedback["frontend_log_event_id"] == receipt["feedback_id"]
+    log = feedback["entry"]["fast_feedback_log"]
+    assert log["parent_ui"] == "AgentBricks.CustomAgent"
+    assert log["origin"] == "cli_init"
+    assert log["reference_event_id"] == invocation_id
+    assert log["text"] == "init took a while"
+
+
 def _next_upload(uploads: list[TelemetryUpload], already_seen: int) -> TelemetryUpload:
     """The upload is sent on a daemon thread the CLI waits for only briefly, so allow it to land."""
     deadline = time.monotonic() + 10

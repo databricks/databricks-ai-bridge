@@ -55,7 +55,8 @@ class FakeWorkspaceServer:
                 outer.requests.append(("POST", self.path))
                 if self.path == TELEMETRY_PATH:
                     outer.telemetry.append(TelemetryUpload(body, self.headers.get("Authorization")))
-                    self._send(200, {})
+                    # The real endpoint reports how many logs it stored; feedback relies on it.
+                    self._send(200, {"errors": [], "numProtoSuccess": len(body["protoLogs"])})
                 elif self.path.rstrip("/").endswith("/chat/completions"):
                     outer.chat(self, body)
                 else:
