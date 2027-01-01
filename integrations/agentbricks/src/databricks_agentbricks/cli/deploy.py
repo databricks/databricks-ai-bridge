@@ -169,6 +169,8 @@ def _background_argv(obj, request: DeployRequest) -> list[str]:
         argv += ["--instances", str(request.instance_count)]
     if request.allow_user_scope_update:
         argv.append("--allow-user-scope-update")
+    if request.include_lock:
+        argv.append("--include-lock")
     if request.allowed_origins is not None:
         if request.allowed_origins:
             for origin in request.allowed_origins:
@@ -270,6 +272,14 @@ def _ignore_hangup() -> None:
     "inference and [auth.user] additions. Once added, later deploys do not need this flag.",
 )
 @click.option(
+    "--include-lock",
+    is_flag=True,
+    help="Upload uv.lock with the agent source so the app installs the locked dependency "
+    "versions (e.g. with `uv run --frozen`) instead of re-resolving on start. Only use this "
+    "when every package in the lock comes from an index the Apps build can reach; by default "
+    "the lock is excluded because it may pin URLs from a local/internal index.",
+)
+@click.option(
     "--no-wait",
     is_flag=True,
     help="Run the quick checks, then finish the deploy in a background process and exit. Follow "
@@ -286,6 +296,7 @@ def deploy(
     workspace_path,
     instance_count,
     allow_user_scope_update,
+    include_lock,
     allowed_origin,
     clear_allowed_origins,
     no_wait,
@@ -340,6 +351,7 @@ def deploy(
         instance_count=instance_count,
         allow_user_scope_update=allow_user_scope_update,
         allowed_origins=() if clear_allowed_origins else (allowed_origin or None),
+        include_lock=include_lock,
     )
     if background_child:
         _ignore_hangup()

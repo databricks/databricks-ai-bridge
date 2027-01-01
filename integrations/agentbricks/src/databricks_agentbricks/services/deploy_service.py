@@ -122,6 +122,8 @@ class DeployRequest:
     instance_count: Optional[int]
     allow_user_scope_update: bool
     allowed_origins: tuple[str, ...] | None = None
+    # Opt-in: upload uv.lock so the app installs locked versions instead of re-resolving.
+    include_lock: bool = False
 
 
 @dataclass(frozen=True)
@@ -970,7 +972,9 @@ class DeployService:
                 workspace_path = self._app_provisioner.resolve_workspace_path(
                     ctx, request.workspace_path
                 )
-                self._app_provisioner.sync_source(ctx, workspace_path)
+                self._app_provisioner.sync_source(
+                    ctx, workspace_path, include_lock=request.include_lock
+                )
             # The join: everything below updates the App or rolls out, which needs ACTIVE compute.
             with timer(FailureStage.COMPUTE_WAIT):
                 self._app_provisioner.wait_for_compute(ctx)
@@ -992,7 +996,9 @@ class DeployService:
                 workspace_path = self._app_provisioner.resolve_workspace_path(
                     ctx, request.workspace_path
                 )
-                self._app_provisioner.sync_source(ctx, workspace_path)
+                self._app_provisioner.sync_source(
+                    ctx, workspace_path, include_lock=request.include_lock
+                )
         with timer(FailureStage.ROLLOUT):
             self._app_provisioner.roll_out(ctx, workspace_path)
         return _RolledOut(

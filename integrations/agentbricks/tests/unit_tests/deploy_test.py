@@ -96,7 +96,13 @@ class _DeployApi:
 
     host = "https://workspace.example"
     current_user = "me@example.com"
-    workspace_client = object()
+    # Source sync reconciles uv.lock through the SDK workspace API.
+    workspace_client = types.SimpleNamespace(
+        workspace=types.SimpleNamespace(
+            delete=lambda path: None,
+            upload=lambda *args, **kwargs: None,
+        )
+    )
 
     def __init__(self, events: list[tuple], *, fail_memory_grant: bool = False):
         self.events = events
@@ -1262,3 +1268,53 @@ def test_real_cli_failure_after_early_create_names_the_kept_app(
     assert result.exit_code == 1
     assert "App 'agent-bricks-demo' was created but has no deployment yet" in result.stderr
     assert "agentbricks deployments delete agent-bricks-demo" in result.stderr
+
+
+def test_apps_client_sync_source_excludes_uv_lock_by_default_and_includes_on_request(tmp_path):
+    calls = []
+
+    def runner(args, profile, **kwargs):
+        calls.append(args)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    client = AppsClient("prof", runner=runner)
+    client.sync_source("agent-bricks-demo", tmp_path, "/Workspace/demo")
+    client.sync_source("agent-bricks-demo", tmp_path, "/Workspace/demo", include_lock=True)
+
+    assert calls[0] == [
+        "sync",
+        str(tmp_path),
+        "/Workspace/demo",
+        "--exclude",
+        "uv.lock",
+        "--exclude",
+        ".agentbricks",
+    ]
+    # Opt-in: the lock ships so `uv run --frozen` can install the locked versions.
+    # `--include` is explicit because sync honours `.gitignore`; local state is
+    # still never source.
+    assert calls[1] == [
+        "sync",
+        str(tmp_path),
+        "/Workspace/demo",
+        "--include",
+        "uv.lock",
+        "--exclude",
+        ".agentbricks",
+    ]
+
+
+def test_background_argv_forwards_include_lock(tmp_path):
+    request = DeployRequest(
+        name="demo",
+        source=str(tmp_path),
+        pip_index_url=_DEFAULT_PIP_INDEX_URL,
+        workspace_path=None,
+        instance_count=None,
+        allow_user_scope_update=False,
+        include_lock=True,
+    )
+    assert "--include-lock" in deploy_mod._background_argv(_Ctx(), request)
+    assert "--include-lock" not in deploy_mod._background_argv(
+        _Ctx(), replace(request, include_lock=False)
+    )
