@@ -3,6 +3,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from agents.mcp import MCPServerStreamableHttpParams
 from databricks.sdk import WorkspaceClient
+from databricks_mcp import DatabricksOAuthClientProvider
+
+from databricks_openai.agents.mcp_server import _MCP_V2
 
 
 @pytest.fixture
@@ -142,6 +145,7 @@ class TestMcpServerInit:
 
 
 class TestMcpServerCreateStreams:
+    @pytest.mark.skipif(_MCP_V2, reason="mcp 1 transport")
     @pytest.mark.parametrize(
         "params,expected_values",
         [
@@ -186,6 +190,14 @@ class TestMcpServerCreateStreams:
                     assert call_kwargs[key] == value
                 if params is None:
                     assert "httpx_client_factory" not in call_kwargs
+
+    @pytest.mark.skipif(not _MCP_V2, reason="mcp 2 transport")
+    def test_create_streams_mcp_v2_uses_databricks_auth(self, mock_workspace_client):
+        from databricks_openai.agents.mcp_server import McpServer
+
+        server = McpServer(url="https://test.com/mcp", workspace_client=mock_workspace_client)
+        server.create_streams()
+        assert isinstance(server.params["auth"], DatabricksOAuthClientProvider)
 
 
 class TestMcpServerFromUCResource:

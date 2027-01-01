@@ -13,7 +13,13 @@ from __future__ import annotations
 import os
 
 import pytest
-from mcp.shared.exceptions import McpError
+
+try:
+    from mcp.shared.exceptions import MCPError as McpError
+except ImportError:  # mcp < 2.0.0
+    from mcp.shared.exceptions import McpError  # ty: ignore[unresolved-import]
+
+from databricks_openai.agents.mcp_server import _MCP_V2
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("RUN_MCP_INTEGRATION_TESTS") != "1",
@@ -455,7 +461,8 @@ class TestMcpServerAgentsVectorSearch:
             assert len(tools) > 0
             tool = tools[0]
             # Dynamically extract first param from tool's inputSchema
-            properties = tool.inputSchema.get("properties", {})
+            schema = tool.input_schema if _MCP_V2 else tool.inputSchema
+            properties = schema.get("properties", {})
             param_name = next(iter(properties), "query")
             result = await server.call_tool(tool.name, {param_name: "test"})
             assert isinstance(result, CallToolResult)
