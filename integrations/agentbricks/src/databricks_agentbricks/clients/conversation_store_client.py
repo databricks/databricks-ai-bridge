@@ -100,6 +100,17 @@ def _store_access_error(name: str, kind: str) -> AgentCliError:
     )
 
 
+def _delete_store(delete: Callable[[str], Any], name: str) -> bool:
+    """Delete a store by its API identifier; False when it was already gone."""
+    try:
+        delete(name)
+    except AgentCliError as exc:
+        if exc.error_code in ("NOT_FOUND", "RESOURCE_DOES_NOT_EXIST"):
+            return False
+        raise
+    return True
+
+
 class MemoryStoreClient:
     """Provisions and grants access to the memory store declared in agent.toml.
 
@@ -190,6 +201,10 @@ class MemoryStoreClient:
             return exc.hint or str(exc)
         return None
 
+    def delete(self, store_id: str) -> bool:
+        """Delete (soft-delete) a memory store by its bare id; False when it was already gone."""
+        return _delete_store(self._api_client_provider.get().delete_memory_store, store_id)
+
 
 class SessionStoreClient:
     """Provisions and grants access to the session store declared in agent.toml.
@@ -255,3 +270,7 @@ class SessionStoreClient:
         except AgentCliError as exc:
             return exc.hint or str(exc)
         return None
+
+    def delete(self, name: str) -> bool:
+        """Delete a session store by name; False when it was already gone."""
+        return _delete_store(self._api_client_provider.get().delete_session_store, name)

@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import io
 import json
 import types
+from unittest import mock
 
 import pytest
 from click.testing import CliRunner
+from databricks.sdk.service.apps import (
+    AppResource,
+    AppResourceExperiment,
+    AppResourceExperimentExperimentPermission,
+)
 from delete_test_fixtures import fake_workspace_client
 
 from databricks_agentbricks.cli import deploy as deploy_mod
@@ -136,6 +143,196 @@ def test_delete_proceeds_with_yes(monkeypatch):
     )
     assert result.exit_code == 0, result.output
     assert called and called[0][:3] == ["apps", "delete", "myapp"]
+
+
+_SOURCE = "/Workspace/Users/u@example.com/agentbricks_deployments/myapp"
+_APP_YAML = b"""command: ["python", "app.py"]
+env:
+  - name: AGENT_MEMORY_STORE
+    value: mem-123
+  - name: AGENT_SESSION_STORE
+    value: my-sessions
+"""
+
+
+def _bound_workspace():
+    w = fake_workspace_client(
+        source_code_path=_SOURCE,
+        resources=[
+            AppResource(
+                name="agentbricks-trace-experiment",
+                experiment=AppResourceExperiment(
+                    experiment_id="42",
+                    permission=AppResourceExperimentExperimentPermission.CAN_EDIT,
+                ),
+            )
+        ],
+    )
+    w.workspace.download.side_effect = None
+    w.workspace.download.return_value = io.BytesIO(_APP_YAML)
+    api = types.SimpleNamespace(
+        workspace_client=w,
+        delete_memory_store=mock.Mock(return_value={}),
+        delete_session_store=mock.Mock(return_value={}),
+    )
+    ctx = _Ctx()
+    ctx.api_client_provider = types.SimpleNamespace(get=lambda: api)
+    return w, api, ctx
+
+
+def test_delete_all_removes_the_source_stores_and_experiment(monkeypatch):
+    called = []
+    w, api, ctx = _bound_workspace()
+    monkeypatch.setattr(deploy_mod, "_USE_MANAGED_RUNTIME_STORE", False)
+    monkeypatch.setattr(deploy_mod, "_databricks", _apps_cli(called, w))
+
+    result = CliRunner().invoke(
+        deploy_mod.deployments_delete, ["myapp", "--delete-all"], obj=ctx, input="y\n"
+    )
+
+    assert result.exit_code == 0, result.output
+    text = " ".join(result.output.split())
+    # The prompt names everything that will go.
+    assert "memory store 'mem-123'" in text
+    assert "session store 'my-sessions'" in text
+    assert "MLflow experiment '42'" in text
+    w.workspace.download.assert_called_once_with(f"{_SOURCE}/app.yaml")
+    api.delete_memory_store.assert_called_once_with("mem-123")
+    api.delete_session_store.assert_called_once_with("my-sessions")
+    w.experiments.delete_experiment.assert_called_once_with("42")
+    w.workspace.delete.assert_called_once_with(_SOURCE, recursive=True)
+
+
+def test_delete_keeps_the_stores_and_experiment_by_default(monkeypatch):
+    called = []
+    w, api, ctx = _bound_workspace()
+    monkeypatch.setattr(deploy_mod, "_USE_MANAGED_RUNTIME_STORE", False)
+    monkeypatch.setattr(deploy_mod, "_databricks", _apps_cli(called, w))
+
+    result = CliRunner().invoke(deploy_mod.deployments_delete, ["myapp", "--yes"], obj=ctx)
+
+    assert result.exit_code == 0, result.output
+    assert called and called[0][:3] == ["apps", "delete", "myapp"]
+    w.workspace.download.assert_not_called()
+    api.delete_memory_store.assert_not_called()
+    api.delete_session_store.assert_not_called()
+    w.experiments.delete_experiment.assert_not_called()
+    w.workspace.delete.assert_not_called()
+
+
+def test_delete_experiment_alone_keeps_the_stores(monkeypatch):
+    called = []
+    w, api, ctx = _bound_workspace()
+    monkeypatch.setattr(deploy_mod, "_USE_MANAGED_RUNTIME_STORE", False)
+    monkeypatch.setattr(deploy_mod, "_databricks", _apps_cli(called, w))
+
+    result = CliRunner().invoke(
+        deploy_mod.deployments_delete, ["myapp", "--yes", "--delete-experiment"], obj=ctx
+    )
+
+    assert result.exit_code == 0, result.output
+    w.experiments.delete_experiment.assert_called_once_with("42")
+    w.workspace.download.assert_not_called()
+    api.delete_memory_store.assert_not_called()
+    api.delete_session_store.assert_not_called()
+
+
+def test_delete_memory_store_alone_keeps_the_session_store_and_experiment(monkeypatch):
+    called = []
+    w, api, ctx = _bound_workspace()
+    monkeypatch.setattr(deploy_mod, "_USE_MANAGED_RUNTIME_STORE", False)
+    monkeypatch.setattr(deploy_mod, "_databricks", _apps_cli(called, w))
+
+    result = CliRunner().invoke(
+        deploy_mod.deployments_delete, ["myapp", "--yes", "--delete-memory-store"], obj=ctx
+    )
+
+    assert result.exit_code == 0, result.output
+    api.delete_memory_store.assert_called_once_with("mem-123")
+    api.delete_session_store.assert_not_called()
+    w.experiments.delete_experiment.assert_not_called()
+
+
+def test_delete_session_store_alone_keeps_the_memory_store(monkeypatch):
+    called = []
+    w, api, ctx = _bound_workspace()
+    monkeypatch.setattr(deploy_mod, "_USE_MANAGED_RUNTIME_STORE", False)
+    monkeypatch.setattr(deploy_mod, "_databricks", _apps_cli(called, w))
+
+    result = CliRunner().invoke(
+        deploy_mod.deployments_delete, ["myapp", "--yes", "--delete-session-store"], obj=ctx
+    )
+
+    assert result.exit_code == 0, result.output
+    api.delete_session_store.assert_called_once_with("my-sessions")
+    api.delete_memory_store.assert_not_called()
+    w.experiments.delete_experiment.assert_not_called()
+
+
+def test_delete_exits_1_and_prints_the_command_when_a_store_delete_fails(monkeypatch):
+    called = []
+    w, api, ctx = _bound_workspace()
+    api.delete_memory_store.side_effect = AgentCliError(
+        "permission denied", error_code="PERMISSION_DENIED"
+    )
+    monkeypatch.setattr(deploy_mod, "_USE_MANAGED_RUNTIME_STORE", False)
+    monkeypatch.setattr(deploy_mod, "_databricks", _apps_cli(called, w))
+
+    result = CliRunner().invoke(
+        deploy_mod.deployments_delete, ["myapp", "--yes", "--delete-all"], obj=ctx
+    )
+
+    assert result.exit_code == 1
+    text = " ".join(result.output.split())
+    assert "Could not delete memory store 'mem-123': permission denied" in text
+    assert "agentbricks memory stores delete mem-123" in text
+    # The other resources still go.
+    api.delete_session_store.assert_called_once_with("my-sessions")
+    w.experiments.delete_experiment.assert_called_once_with("42")
+
+
+def test_delete_json_reports_each_resource(monkeypatch):
+    called = []
+    w, api, ctx = _bound_workspace()
+    ctx.output = "json"
+    api.delete_session_store.side_effect = AgentCliError("gone", error_code="NOT_FOUND")
+    monkeypatch.setattr(deploy_mod, "_USE_MANAGED_RUNTIME_STORE", False)
+    monkeypatch.setattr(deploy_mod, "_databricks", _apps_cli(called, w))
+
+    result = CliRunner().invoke(
+        deploy_mod.deployments_delete,
+        [
+            "myapp",
+            "--yes",
+            "--delete-memory-store",
+            "--delete-session-store",
+            "--delete-experiment",
+        ],
+        obj=ctx,
+    )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["resources"] == [
+        {"kind": "memory_store", "name": "mem-123", "status": "deleted", "error": None},
+        {"kind": "session_store", "name": "my-sessions", "status": "already_gone", "error": None},
+        {"kind": "experiment", "name": "42", "status": "deleted", "error": None},
+    ]
+
+
+def test_delete_help_says_what_is_deleted_and_kept():
+    result = CliRunner().invoke(deploy_mod.deployments_delete, ["--help"])
+    assert result.exit_code == 0, result.output
+    text = " ".join(result.output.split())
+    for flag in (
+        "--delete-memory-store",
+        "--delete-session-store",
+        "--delete-experiment",
+        "--delete-all",
+    ):
+        assert flag in text
+    assert "By default the deployment's source folder, memory store, session store and" in text
+    assert "The Lakebase project the stores live in is never deleted." in text
 
 
 # --- ML-69245: postgres resources are MERGED, not replaced -------------------

@@ -301,6 +301,7 @@ def test_managed_delete_finishes_before_deleting_app(monkeypatch):
         "source_path": _DEFAULT_SOURCE,
         "source_path_status": "deleted",
         "source_path_error": None,
+        "resources": [],
     }
     assert calls.mock_calls == [
         mock.call.w.apps.get("agent-bricks-myapp"),
