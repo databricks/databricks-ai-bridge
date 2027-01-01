@@ -936,12 +936,14 @@ def _app_provisioner_for_test() -> SimpleNamespace:
     apps.wait_for_active.return_value = False
     reporter = Mock(spec=Reporter)
     reporter.progress.return_value = nullcontext()
+    api_client_provider = Mock(spec=ApiClientProvider)
     return SimpleNamespace(
         apps=apps,
         reporter=reporter,
+        api_client_provider=api_client_provider,
         provisioner=AppProvisioner(
             apps,
-            Mock(spec=ApiClientProvider),
+            api_client_provider,
             Mock(),
             reporter,
         ),
@@ -1142,10 +1144,33 @@ def test_app_provisioner_splits_sync_from_rollout():
     harness.provisioner.roll_out(ctx, "/Workspace/demo")
 
     harness.apps.sync_source.assert_called_once_with(
-        DeploymentName("agent-bricks-demo"), pathlib.Path("."), "/Workspace/demo"
+        DeploymentName("agent-bricks-demo"), pathlib.Path("."), "/Workspace/demo", full=False
     )
     harness.apps.deploy.assert_called_once_with(
         DeploymentName("agent-bricks-demo"), "/Workspace/demo"
+    )
+
+
+@pytest.mark.parametrize(
+    ("lookup_error", "full"),
+    [
+        # After `deployments delete --delete-source` the folder is gone, but the project's sync
+        # snapshot still lists every file, so only a full sync uploads the whole project again.
+        (ResourceDoesNotExist("Path (/Workspace/demo) doesn't exist."), True),
+        (None, False),
+        (InternalError("lookup failed"), False),
+    ],
+)
+def test_app_provisioner_syncs_in_full_only_into_a_missing_folder(lookup_error, full):
+    harness = _app_provisioner_for_test()
+    workspace = harness.api_client_provider.get().workspace_client.workspace
+    workspace.get_status.side_effect = lookup_error
+
+    harness.provisioner.sync_source(_app_context(deployment_exists=True), "/Workspace/demo")
+
+    workspace.get_status.assert_called_once_with("/Workspace/demo")
+    harness.apps.sync_source.assert_called_once_with(
+        DeploymentName("agent-bricks-demo"), pathlib.Path("."), "/Workspace/demo", full=full
     )
 
 

@@ -550,3 +550,21 @@ def test_deploy_retains_the_final_child_exit_code(detail):
         client.deploy("agent-bricks-demo", "/Workspace/demo")
     assert raised.value.failure_detail == detail
     assert raised.value.subprocess_exit_code == 17
+
+
+@pytest.mark.parametrize(("full", "flags"), [(False, []), (True, ["--full"])])
+def test_sync_source_adds_full_only_when_asked(full, flags):
+    calls = []
+    AppsClient("prof", runner=_runner(calls)).sync_source(
+        "agent-bricks-myapp", "src", "/Workspace/x", full=full
+    )
+    assert calls[0][0] == [
+        "sync",
+        *flags,
+        "src",
+        "/Workspace/x",
+        "--exclude",
+        "uv.lock",
+        "--exclude",
+        ".agentbricks",
+    ]
