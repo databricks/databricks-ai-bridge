@@ -521,7 +521,9 @@ class DeployService:
         """
         project = self._project_resolver.load(source_dir)
         app = DeploymentName(
-            _prefixed_name(self._project_resolver.resolve_deployment_name(project, name))
+            _prefixed_name(
+                self._project_resolver.resolve_deployment_name(project, name, source_dir)
+            )
         )
         uses_runtime_api = bool(project and project.server == AgentServer.AGENTBRICKS)
         path = deploy_state.state_path(source_dir, app)
@@ -1011,7 +1013,9 @@ class DeployService:
     ) -> _ResolvedDeployment:
         """Resolve and validate the local project/name identity without mutating workspace state."""
         agent_project = self._project_resolver.load(source_dir)
-        base_name = self._project_resolver.resolve_deployment_name(agent_project, requested_name)
+        base_name = self._project_resolver.resolve_deployment_name(
+            agent_project, requested_name, source_dir
+        )
         name = _prefixed_name(base_name)
         if len(name) > _MAX_DEPLOYMENT_NAME_LEN:
             # Same check DeploymentName makes, but the hint can name the deploy command that fixes it.

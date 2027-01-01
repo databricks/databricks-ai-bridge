@@ -667,8 +667,27 @@ def test_project_resolver_requires_a_name_when_manifest_has_none(tmp_path: pathl
     project = AgentProject.create(tmp_path, framework="langgraph", server="agentbricks")
     project.write()
 
-    with pytest.raises(AgentCliError, match="No deployment name given"):
-        ProjectResolver().resolve_deployment_name(project, None)
+    with pytest.raises(
+        AgentCliError, match="No deployment name given and none recorded in agent.toml"
+    ) as excinfo:
+        ProjectResolver().resolve_deployment_name(project, None, tmp_path)
+
+    assert "agentbricks deploy <name>" in excinfo.value.hint
+    assert "no agent.toml was found" not in excinfo.value.message
+
+
+def test_project_resolver_names_the_missing_manifest(tmp_path: pathlib.Path):
+    with pytest.raises(AgentCliError, match="no agent.toml was found") as excinfo:
+        ProjectResolver().resolve_deployment_name(None, None, tmp_path)
+
+    assert str(tmp_path.resolve()) in excinfo.value.message
+    assert "project directory" in excinfo.value.hint
+    assert "pass the deployment name" in excinfo.value.hint
+
+
+def test_project_resolver_names_the_missing_manifest_without_a_source():
+    with pytest.raises(AgentCliError, match="no agent.toml was found to read one from"):
+        ProjectResolver().resolve_deployment_name(None, None)
 
 
 @pytest.mark.parametrize(

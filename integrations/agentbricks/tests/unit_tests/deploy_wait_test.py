@@ -349,6 +349,24 @@ def test_no_wait_bad_name_fails_synchronously_and_spawns_nothing(
 
 
 @pytest.mark.parametrize("extra", [[], ["--no-wait"]])
+def test_deploy_without_manifest_names_the_missing_manifest(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, popen, extra: list[str]
+):
+    events: list[tuple] = []
+    monkeypatch.setattr(deploy_mod, "_databricks", _DeployRunner(events))
+
+    result = CliRunner().invoke(
+        deploy_mod.deploy,
+        ["--source", str(tmp_path), *extra],
+        obj=_real_deploy_context(_DeployApi(events)),
+    )
+
+    assert result.exit_code == 1
+    assert "no agent.toml was found" in result.output
+    assert popen.calls == [] and events == []
+
+
+@pytest.mark.parametrize("extra", [[], ["--no-wait"]])
 def test_deploy_outside_a_project_fails_fast_and_writes_nothing(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, popen, extra: list[str]
 ):
@@ -451,6 +469,24 @@ def _wait(source: pathlib.Path, *args: str, output: str = "text", runner=None):
         ["wait", *args, "--source", str(source)],
         obj=_real_deploy_context(_DeployApi(events), output=output),
     )
+
+
+def test_wait_without_name_or_manifest_names_the_missing_manifest(tmp_path: pathlib.Path):
+    result = _wait(tmp_path)
+
+    assert result.exit_code != 0
+    assert "no agent.toml was found" in result.output
+
+
+def test_json_wait_without_name_or_manifest_reports_the_missing_manifest(
+    tmp_path: pathlib.Path, json_mode
+):
+    result = _wait(tmp_path, output="json")
+
+    assert result.exit_code != 0
+    error = json.loads(result.stderr)["error"]
+    assert "no agent.toml was found" in error["message"]
+    assert "pass the deployment name" in error["hint"]
 
 
 def test_wait_reports_a_finished_deploy_with_its_url(project: pathlib.Path):
