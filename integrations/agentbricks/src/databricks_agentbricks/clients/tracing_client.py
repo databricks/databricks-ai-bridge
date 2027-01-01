@@ -40,6 +40,11 @@ _UC_TRACE_LOG_TAG = "mlflow.experiment.databricksTraceLogStorageTable"
 _UC_TRACE_ANNOTATION_TAG = "mlflow.experiment.databricksTraceAnnotationStorageTable"
 _UC_TRACE_METRIC_TAG = "mlflow.experiment.databricksTraceMetricStorageTable"
 
+# Marks an experiment as a GenAI one, so the MLflow UI opens it on the GenAI layout (overview,
+# traces, sessions) without first asking the user to confirm an inferred kind.
+_EXPERIMENT_KIND_TAG = "mlflow.experimentKind"
+_GENAI_EXPERIMENT_KIND = "genai_development"
+
 
 @dataclass(frozen=True)
 class MLflowTraceTables:
@@ -142,7 +147,11 @@ class ResolvedTraceExperiment:
 def create_experiment_idempotent(
     profile: Optional[str], client: Any, name: str
 ) -> ResolvedTraceExperiment:
-    """Resolve an experiment by name or create it, including its parent directory when needed."""
+    """Resolve an experiment by name or create it, including its parent directory when needed.
+
+    A created experiment is tagged as a GenAI experiment. An existing one keeps whatever kind it
+    has: it may be bound by the user and already classified.
+    """
     mlflow = _mlflow()
     _set_tracking_uri(mlflow, profile)
     experiment = mlflow.get_experiment_by_name(name)
@@ -153,9 +162,10 @@ def create_experiment_idempotent(
     parent = name.rsplit("/", 1)[0]
     if parent:
         client.ensure_workspace_dir(parent)
-    return ResolvedTraceExperiment(
-        experiment_id=mlflow.create_experiment(name), tables=MLflowTraceTables()
+    experiment_id = mlflow.create_experiment(
+        name, tags={_EXPERIMENT_KIND_TAG: _GENAI_EXPERIMENT_KIND}
     )
+    return ResolvedTraceExperiment(experiment_id=experiment_id, tables=MLflowTraceTables())
 
 
 _TRACE_EXPERIMENT_RESOURCE = "agentbricks-trace-experiment"
