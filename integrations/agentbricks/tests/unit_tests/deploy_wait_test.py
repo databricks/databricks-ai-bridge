@@ -231,6 +231,33 @@ def test_no_wait_spawns_a_detached_child_and_records_it(
     assert not any(call[0] == "sync" for call in app_calls)
 
 
+@pytest.mark.parametrize("failing_step", ["check_auth", "spawn"])
+def test_no_wait_that_fails_after_prepare_leaves_no_claim_behind(
+    project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, failing_step: str
+):
+    events: list[tuple] = []
+    monkeypatch.setattr(deploy_mod, "_databricks", _DeployRunner(events))
+
+    def fail(*args, **kwargs):
+        raise errors.AgentCliError(f"{failing_step} failed")
+
+    if failing_step == "check_auth":
+        monkeypatch.setattr(deploy_service_mod.DeployService, "check_auth", fail)
+    else:
+        monkeypatch.setattr(deploy_mod, "spawn_background_deploy", fail)
+
+    result = CliRunner().invoke(
+        deploy_mod.deploy,
+        ["demo", "--source", str(project), "--no-wait"],
+        obj=_real_deploy_context(_DeployApi(events)),
+    )
+
+    assert result.exit_code == 1
+    assert f"{failing_step} failed" in result.output
+    # A later deploy is not refused, and `deployments wait` reports no crashed deploy.
+    assert not deploy_state.state_path(project, _APP).exists()
+
+
 def test_no_wait_json_reports_the_handoff(
     project: pathlib.Path, monkeypatch: pytest.MonkeyPatch, popen, json_mode
 ):
