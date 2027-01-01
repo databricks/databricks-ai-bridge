@@ -88,6 +88,54 @@ def test_framework_templates_map_to_names():
     )
 
 
+_DEPLOY_VALUE_OPTIONS = {"-p", "--profile", "--source", "--workspace-path", "--pip-index-url"}
+
+
+def _deploy_names(text: str) -> list[str]:
+    """Positional NAME arguments in every `agentbricks ... deploy ...` command in ``text``."""
+    names = []
+    for args in re.findall(r"agentbricks (?:(?:-p|--profile)[ =]\S+ )?deploy\b([^`#\n]*)", text):
+        tokens = args.split()
+        skip_value = False
+        for token in tokens:
+            if skip_value:
+                skip_value = False
+            elif token.startswith("-"):
+                skip_value = token in _DEPLOY_VALUE_OPTIONS
+            else:
+                names.append(token)
+    return names
+
+
+@pytest.mark.parametrize(
+    "template_name",
+    sorted(
+        name
+        for template in init_mod._TEMPLATES.values()
+        for name in (template.agentbricks_server, template.custom_server)
+    ),
+)
+def test_template_docs_deploy_under_the_recorded_name(template_name: str):
+    # init records a deployment name that fits the Apps limit; a NAME in a scaffolded deploy command
+    # would override it (and the template's own name can be too long to deploy at all).
+    template = pathlib.Path(init_mod.__file__).resolve().parents[1] / "templates" / template_name
+    docs = [
+        template / "README.md",
+        *([template / "AGENTS.md"] if (template / "AGENTS.md").exists() else []),
+    ]
+    for doc in docs:
+        text = doc.read_text(encoding="utf-8")
+        assert re.search(r"agentbricks (?:(?:-p|--profile)[ =]\S+ )?deploy\b", text), doc
+        assert _deploy_names(text) == [], doc
+
+
+def test_deploy_names_finds_a_name_after_options():
+    assert _deploy_names("`agentbricks --profile dev deploy --no-wait --source . my-agent`") == [
+        "my-agent"
+    ]
+    assert _deploy_names("agentbricks -p dev deploy --source ./x") == []
+
+
 def test_init_scaffolds_default_directory(tmp_path: pathlib.Path):
     dest = tmp_path / "agent-openai"
     with mock.patch.object(

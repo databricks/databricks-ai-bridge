@@ -19,7 +19,7 @@ chat app shows "Not connected" for memory locally, and the stores connect after
 `agentbricks deploy`. Setting `AGENT_MEMORY_STORE` (the Store ID) or `AGENT_SESSION_STORE`
 (the store name) in the project's `.env` uses real stores locally.
 
-- Empty store: `agentbricks memory bind <name>`, then `agentbricks deploy <name>`. Deploy creates
+- Empty store: `agentbricks memory bind <name>`, then `agentbricks deploy`. Deploy creates
   the store if it doesn't exist and grants the app's service principal access.
 - Store with existing memories: `agentbricks memory stores create --name <name>` (prints a Store
   ID), `agentbricks memory entries create --store <Store ID> --actor-id you@example.com --path

@@ -183,8 +183,11 @@ Use `agentbricks init --framework openai --disable-chat-app` for API-only output
   Session stores are off by default in `agentbricks dev`; the binding takes effect after
   `agentbricks deploy`.
 
+Deploy from the project directory. With no NAME, `agentbricks deploy` uses the deployment name
+`agentbricks init` recorded in `agent.toml`:
+
 ```bash
-agentbricks --profile <profile> deploy agent-openai --source .
+agentbricks --profile <profile> deploy
 ```
 
 When deployment provisions a dedicated Runtime Store, only the app-owned
