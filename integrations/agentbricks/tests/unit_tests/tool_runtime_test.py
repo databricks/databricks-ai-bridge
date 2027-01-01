@@ -373,6 +373,55 @@ def test_mcp_tools_isolates_legacy_and_app_but_rejects_user_auth_failures(
     assert "must-not-be-logged" not in caplog.text
 
 
+@pytest.mark.parametrize("auth,optional", [("app", False), (None, False), (None, True)])
+def test_mcp_tools_logs_discovery_failure_type_and_status_without_message(
+    mcp_discovery, monkeypatch, caplog, auth, optional
+):
+    project, mcp, server_type, client_type = mcp_discovery
+    if auth is not None:
+        manifest = project / "agent.toml"
+        manifest.write_text(
+            manifest.read_text().replace('id = "bad"', f'id = "bad"\nauth = "{auth}"')
+        )
+    extra_servers = None
+    if optional:
+        monkeypatch.setattr(mcp, "load_tools", lambda **kwargs: [])
+        extra_servers = [server_type(name, "https://workspace") for name in ("alpha", "bad")]
+
+    class UpstreamStatusError(Exception):
+        def __init__(self, message, status_code):
+            super().__init__(message)
+            self.response = SimpleNamespace(status_code=status_code)
+
+    class TaskGroupError(Exception):
+        # Stands in for ExceptionGroup, which Python 3.10 lacks: MCP sessions raise from a task group.
+        def __init__(self, message, exceptions):
+            super().__init__(message)
+            self.exceptions = exceptions
+
+    async def get_tools(self, server_name=None):
+        if server_name == "bad":
+            upstream = UpstreamStatusError("503 from upstream Bearer must-not-be-logged", 503)
+            raise TaskGroupError("unhandled errors in a TaskGroup", [upstream])
+        return [f"{server_name}-tool"]
+
+    monkeypatch.setattr(client_type, "get_tools", get_tools)
+    with caplog.at_level(logging.WARNING):
+        tools = asyncio.run(
+            mcp.mcp_tools(
+                extra_servers,
+                **({"workspace_client_for": lambda mode: _FakeWorkspaceClient()} if auth else {}),
+            )
+        )
+
+    assert "alpha-tool" in tools
+    failures = [record for record in caplog.records if "server 'bad'" in record.getMessage()]
+    assert len(failures) == 1
+    assert "TaskGroupError > UpstreamStatusError (HTTP 503)" in failures[0].getMessage()
+    assert failures[0].exc_info is None
+    assert "must-not-be-logged" not in caplog.text
+
+
 def test_mcp_tools_waits_for_blocked_sibling_before_user_auth_failure(mcp_discovery, monkeypatch):
     from databricks_agentkit.runtime.auth import AuthError
 

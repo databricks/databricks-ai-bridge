@@ -31,6 +31,31 @@ _auth_error = mcp_auth.mcp_auth_error
 _tool_error = mcp_auth.mcp_tool_error
 
 
+def _discovery_failure(error: BaseException) -> str:
+    """Name a discovery failure by exception types and HTTP status only.
+
+    Upstream messages can carry credentials, so they stay out of the log; the types and status
+    still tell a token, permission or availability failure apart.
+    """
+    names: list[str] = []
+    status = None
+    current: BaseException | None = error
+    while current is not None and len(names) < 5:
+        names.append(type(current).__name__)
+        if status is None:
+            candidate = getattr(current, "status_code", None) or getattr(
+                getattr(current, "response", None), "status_code", None
+            )
+            status = candidate if isinstance(candidate, int) else None
+        nested = getattr(current, "exceptions", None)
+        current = (
+            nested[0]
+            if isinstance(nested, (list, tuple)) and nested
+            else current.__cause__ or current.__context__
+        )
+    return " > ".join(names) + (f" (HTTP {status})" if status is not None else "")
+
+
 def _server_from_tool(
     tool: ToolRecord,
     *,
@@ -187,7 +212,9 @@ async def mcp_tools(
                         server.name,
                     ) from None
                 logger.warning(
-                    "Failed to fetch MCP tools from server %r; continuing without it.", server.name
+                    "Failed to fetch MCP tools from server %r (%s); continuing without it.",
+                    server.name,
+                    _discovery_failure(error),
                 )
                 return []
 
@@ -204,10 +231,11 @@ async def mcp_tools(
         async def fetch_optional(server: DatabricksMCPServer) -> list:
             try:
                 return await optional_client.get_tools(server_name=server.name)
-            except Exception:
+            except Exception as error:
                 logger.warning(
-                    "Failed to fetch optional MCP tools from server %r; continuing without it.",
+                    "Failed to fetch optional MCP tools from server %r (%s); continuing without it.",
                     server.name,
+                    _discovery_failure(error),
                 )
                 return []
 
