@@ -101,6 +101,9 @@ not prove that paused execution or approvals survive worker loss.
   the store and app grants, and check actor/session identity before creating a replacement store.
 - **Tool failure:** inspect configured `agent.toml` bindings and the requested tool's auth mode.
   `tools list` discovers available workspace integrations; it is not the configured tool inventory.
+  `tools add mcp`, `uc-function`, and `genie-agent` reject a resource that does not exist; any other
+  lookup failure for a UC function or Genie space is only a warning, so confirm that the tool's
+  auth identity can use it.
   Keep user-auth versus app-auth requirements and approvals intact.
 - **Tracing:** local dev traces to a local MLflow store; deployment uses the bound workspace
   experiment. Inspect the appropriate store and one relevant invocation, rather than adding a

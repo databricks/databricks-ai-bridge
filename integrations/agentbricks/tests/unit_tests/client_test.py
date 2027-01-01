@@ -494,6 +494,35 @@ def test_list_mcp_services_query(workspace_client):
     )
 
 
+class _SchemaMissingError(RuntimeError):
+    error_code = "SCHEMA_DOES_NOT_EXIST"
+
+
+@pytest.mark.parametrize(
+    ("method", "argument", "sdk_call"),
+    [
+        ("get_uc_function", "main.tools.lookup", ("functions", "get")),
+        ("get_genie_space", "a" * 32, ("genie", "get_space")),
+    ],
+)
+@mock.patch("databricks.sdk.WorkspaceClient")
+def test_resource_lookup_returns_sdk_result_and_wraps_errors(
+    workspace_client, method, argument, sdk_call
+):
+    client, _ = _client(workspace_client)
+    sdk_method = getattr(getattr(workspace_client.return_value, sdk_call[0]), sdk_call[1])
+    sdk_method.return_value = "found"
+
+    assert getattr(client, method)(argument) == "found"
+    sdk_method.assert_called_once_with(argument)
+
+    sdk_method.side_effect = _SchemaMissingError("Schema 'main.tools' does not exist.")
+    with pytest.raises(AgentCliError) as exc_info:
+        getattr(client, method)(argument)
+    assert exc_info.value.error_code == "SCHEMA_DOES_NOT_EXIST"
+    assert exc_info.value.message == "Schema 'main.tools' does not exist."
+
+
 @mock.patch("databricks.sdk.WorkspaceClient")
 def test_get_mcp_service_uses_encoded_resource_path(workspace_client):
     client, do = _client(workspace_client)

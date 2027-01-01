@@ -29,9 +29,11 @@ class _Ctx:
 
 
 class _Client:
-    def __init__(self, service="system.ai.web_search", error=None):
+    def __init__(self, service="system.ai.web_search", error=None, lookup_error=None):
         self.service = service
         self.error = error
+        # Raised by the UC function and Genie space lookups; None means the resource exists.
+        self.lookup_error = lookup_error
         self.calls = []
 
     def get_mcp_service(self, service):
@@ -41,6 +43,18 @@ class _Client:
         if service != self.service:
             raise AgentCliError("MCP service does not exist.", error_code="NOT_FOUND")
         return {"name": f"mcp-services/{service}"}
+
+    def get_uc_function(self, name):
+        self.calls.append(name)
+        if self.lookup_error:
+            raise self.lookup_error
+        return {"full_name": name}
+
+    def get_genie_space(self, space_id):
+        self.calls.append(space_id)
+        if self.lookup_error:
+            raise self.lookup_error
+        return {"space_id": space_id}
 
 
 @pytest.mark.parametrize("auth", [None, "app", "user"])
@@ -909,3 +923,79 @@ def test_write_refuses_invalid_toml_and_keeps_old_file(tmp_path: pathlib.Path, m
     with pytest.raises(AgentCliError, match="invalid agent manifest"):
         manifest.write()
     assert manifest.path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("arguments", "label", "error_code"),
+    [
+        (
+            ["uc-function", "main.no_such_schema.no_such_fn"],
+            "Unity Catalog function 'main.no_such_schema.no_such_fn'",
+            "SCHEMA_DOES_NOT_EXIST",
+        ),
+        (
+            ["uc-function", "main.tools.no_such_fn"],
+            "Unity Catalog function 'main.tools.no_such_fn'",
+            "RESOURCE_DOES_NOT_EXIST",
+        ),
+        (["genie-agent", "f" * 32], f"Genie space '{'f' * 32}'", "NOT_FOUND"),
+    ],
+)
+def test_add_rejects_missing_uc_function_or_genie_space(tmp_path, arguments, label, error_code):
+    project = _project(tmp_path)
+    manifest = project / "agent.toml"
+    before = manifest.read_text(encoding="utf-8")
+    client = _Client(lookup_error=AgentCliError("It does not exist.", error_code=error_code))
+
+    result = CliRunner().invoke(
+        tools, ["add", *arguments, "--source", str(project)], obj=_Ctx(client=client)
+    )
+
+    output = " ".join(result.output.split())
+    assert result.exit_code == 1, result.output
+    assert error_code in output
+    assert f"Could not find {label}: It does not exist." in output
+    assert client.calls == [arguments[1]]
+    assert manifest.read_text(encoding="utf-8") == before
+
+
+@pytest.mark.parametrize(
+    ("arguments", "label"),
+    [
+        (["uc-function", "main.tools.lookup"], "Unity Catalog function 'main.tools.lookup'"),
+        (["genie-agent", "a" * 32], f"Genie space '{'a' * 32}'"),
+    ],
+)
+def test_add_warns_and_keeps_binding_when_lookup_is_inconclusive(tmp_path, arguments, label):
+    # The tool may run with app auth, which can reach a resource the caller cannot read.
+    project = _project(tmp_path)
+    client = _Client(
+        lookup_error=AgentCliError("Caller lacks access.", error_code="PERMISSION_DENIED")
+    )
+
+    result = CliRunner().invoke(
+        tools,
+        ["add", *arguments, "--auth", "app", "--source", str(project)],
+        obj=_Ctx(client=client),
+    )
+
+    output = " ".join(result.output.split())
+    assert result.exit_code == 0, result.output
+    assert f"Could not validate {label}: Caller lacks access. Adding it anyway" in output
+    assert "app identity" in output
+    assert len(AgentProject.load(project).tools) == 1
+
+
+def test_readding_configured_uc_function_skips_lookup(tmp_path):
+    project = _project(tmp_path)
+    assert _invoke(project, "add", "uc-function", "main.tools.lookup").exit_code == 0
+    client = _Client(lookup_error=AgentCliError("It does not exist.", error_code="NOT_FOUND"))
+
+    result = CliRunner().invoke(
+        tools,
+        ["add", "uc-function", "main.tools.lookup", "--source", str(project)],
+        obj=_Ctx(client=client),
+    )
+
+    assert result.exit_code == 0, result.output
+    assert client.calls == []
