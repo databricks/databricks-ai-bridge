@@ -107,6 +107,7 @@ def test_managed_connection_uses_the_shared_lakebase_connector(monkeypatch):
         username="app-sp",
         workspace_client=client,
         schema="databricks_agentkit_runtime",
+        driver="asyncpg",
         pool_pre_ping=True,
     )
 
@@ -153,11 +154,43 @@ def test_app_resource_connection_uses_injected_coordinates(monkeypatch):
         "attached-db",
         "attached-user",
     )
-    assert create_engine.call_args.kwargs["connect_args"] == {"sslmode": "verify-full"}
+    assert url.drivername == "postgresql+asyncpg"
+    assert create_engine.call_args.kwargs["connect_args"] == {"ssl": "verify-full"}
     params = {}
     hooks[0](None, None, None, params)
     assert params["password"] == "test-oauth-token"
     client.postgres.generate_database_credential.assert_called_once_with(endpoint=endpoint)
+
+
+def test_app_resource_credentials_are_cached_refreshed_and_validated(monkeypatch):
+    client = MagicMock()
+    client.postgres.generate_database_credential.side_effect = [
+        MagicMock(token="first-token"),
+        MagicMock(token="second-token"),
+        MagicMock(token=None),
+    ]
+    clock = [100.0]
+    monkeypatch.setattr(implementation_store.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(implementation_store, "create_async_engine", MagicMock())
+    monkeypatch.setattr(implementation_store.event, "listens_for", lambda *args: lambda fn: fn)
+    store = LakebaseDurableRuntimeStore.from_app_resource(
+        endpoint="projects/test/branches/test/endpoints/test",
+        host="localhost",
+        port=5432,
+        database="postgres",
+        username="app",
+        workspace_client=client,
+    )
+    connector = store._lakebase
+    assert isinstance(connector, implementation_store._AppsPostgresLakebase)
+    assert connector._get_token() == "first-token"
+    assert connector._get_token() == "first-token"
+    assert client.postgres.generate_database_credential.call_count == 1
+    clock[0] += implementation_store._TOKEN_CACHE_SECONDS
+    assert connector._get_token() == "second-token"
+    clock[0] += implementation_store._TOKEN_CACHE_SECONDS
+    with pytest.raises(RuntimeError, match="failed to generate a database credential"):
+        connector._get_token()
 
 
 @pytest.mark.parametrize(
@@ -312,7 +345,7 @@ async def test_initialize_creates_invocation_and_event_tables():
     await store.initialize()
 
     sql = " ".join(str(call.args[0]) for call in connection.execute.await_args_list)
-    assert "databricks_agentkit_runtime.invocations" in sql
+    assert '"databricks_agentkit_runtime".invocations' in sql
     assert "invocation_id TEXT PRIMARY KEY" in sql
     assert "ADD COLUMN IF NOT EXISTS session_id TEXT" in sql
     assert "ADD COLUMN IF NOT EXISTS session_sequence_number BIGINT" in sql
@@ -324,7 +357,7 @@ async def test_initialize_creates_invocation_and_event_tables():
     assert "response JSONB" in sql
     assert "jsonb_typeof(request)" not in sql
     assert "jsonb_typeof(response)" not in sql
-    assert "databricks_agentkit_runtime.invocation_events" in sql
+    assert '"databricks_agentkit_runtime".invocation_events' in sql
     assert "sequence_number BIGSERIAL PRIMARY KEY" in sql
     assert "invocations_session_sequence_number_idx" in sql
     assert "invocations_active_session_idx" in sql

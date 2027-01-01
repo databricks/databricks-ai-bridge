@@ -11,7 +11,7 @@ dependencies = [
     # >=8.4: the --help graying styles the description column with ANSI, and 8.4+ measures column
     # widths / wraps with ANSI-aware `term_len`, so the styling doesn't break table alignment.
     "click>=8.4",
-    "databricks-ai-bridge[memory]>=0.22.0",
+    "databricks-ai-bridge[asyncpg]>=0.23.0",
     "fastapi>=0.129.0",
     "sqlalchemy[asyncio]>=2.0",
     "uvicorn>=0.20.0",
@@ -23,9 +23,6 @@ dependencies = [
     # mlflow[databricks] extra (boto3/azure/gcs/databricks-agents, for artifact blob I/O) isn't needed.
     "mlflow-skinny>=3.10.1",
     "packaging>=23.2",
-    # >=3.3.6: older releases wait on the socket through asyncio.wait_for, which before Python 3.12
-    # can drop a task's cancel, so the runtime's scan loops never stop and shutdown hangs.
-    "psycopg[binary]>=3.3.6",
     "PyYAML>=6.0",
     # app_provisioner retries the SDK's `requests` connection errors; same range databricks-sdk requires.
     "requests>=2.28.1,<3",
@@ -40,7 +37,7 @@ loadtest = [
 ]
 # Framework adapters are optional; the CLI, store SDK, and HTTP runtime install by default.
 langgraph = [
-    "databricks-langchain==0.21.0",
+    "databricks-langchain==0.24.0",
     "langgraph>=1.1.0",
     "langchain>=1.0.0",
     "langchain-mcp-adapters>=0.3.0",
@@ -74,7 +71,7 @@ dev = [
     { include-group = "tests" },
 ]
 tests = [
-    "databricks-ai-bridge[memory]>=0.22.0",
+    "databricks-ai-bridge[asyncpg]>=0.23.0",
     "fastapi>=0.129.0",
     # The model-upgrade optimizer's tests (tests/unit_tests/model_upgrades) need the `upgrade` extra.
     "gepa>=0.0.26",
@@ -106,6 +103,7 @@ packages = ["src/databricks_agentkit", "src/databricks_agentbricks"]
 
 [tool.uv.sources]
 databricks-ai-bridge = { path = "../..", editable = true }
+databricks-langchain = { path = "../langchain", editable = true }
 
 [tool.ruff]
 include = ["pyproject.toml", "src/**/*.py", "tests/**/*.py"]

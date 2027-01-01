@@ -136,13 +136,13 @@ class _AppsPostgresLakebase:
 
         self._endpoint = endpoint
         self._workspace_client = workspace_client
-        self._schema = schema
+        self._schema = schema.lower()
         self._token: str | None = None
         self._token_time = 0.0
         self._token_lock = Lock()
 
         url = URL.create(
-            drivername="postgresql+psycopg",
+            drivername="postgresql+asyncpg",
             username=username,
             host=host,
             port=port,
@@ -152,7 +152,7 @@ class _AppsPostgresLakebase:
             url,
             pool_recycle=_POOL_RECYCLE_SECONDS,
             pool_pre_ping=True,
-            connect_args={"sslmode": sslmode},
+            connect_args={"ssl": sslmode},
         )
 
         @event.listens_for(self.engine.sync_engine, "do_connect")
@@ -161,7 +161,7 @@ class _AppsPostgresLakebase:
 
     async def create_schema(self) -> None:
         async with self.engine.begin() as connection:
-            await connection.execute(text(f"CREATE SCHEMA IF NOT EXISTS {self._schema}"))
+            await connection.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{self._schema}"'))
 
     def _get_token(self) -> str:
         with self._token_lock:
@@ -240,14 +240,16 @@ class LakebaseDurableRuntimeStore(DurableRuntimeStore):
                 database=database or DEFAULT_DATABASE,
                 username=username,
                 workspace_client=workspace_client,
-                schema=schema,
+                schema=schema.lower(),
+                driver="asyncpg",
                 pool_pre_ping=True,
             )
 
         self._lakebase = lakebase
         self._engine = lakebase.engine
-        self._table = f"{schema}.invocations"
-        self._events_table = f"{schema}.invocation_events"
+        self._schema = schema
+        self._table = f'"{schema.lower()}".invocations'
+        self._events_table = f'"{schema.lower()}".invocation_events'
 
     @property
     def worker_id(self) -> str:
@@ -945,5 +947,5 @@ class LakebaseDurableRuntimeStore(DurableRuntimeStore):
     async def _lock_session(self, connection: Any, session_id: str) -> None:
         await connection.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:session_lock_key, 0))"),
-            {"session_lock_key": f"{self._table}:{session_id}"},
+            {"session_lock_key": f"{self._schema}.invocations:{session_id}"},
         )

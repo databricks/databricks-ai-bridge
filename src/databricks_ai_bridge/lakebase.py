@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import logging
 import time
 import uuid
+from contextlib import contextmanager
 from enum import Enum
 from threading import Lock
 from typing import TYPE_CHECKING, Any, List, Literal, Optional, Sequence
@@ -14,17 +16,6 @@ if TYPE_CHECKING:
     from sqlalchemy import URL
     from sqlalchemy.ext.asyncio import AsyncEngine
 
-try:
-    import psycopg
-    from psycopg import sql
-    from psycopg.rows import DictRow, dict_row
-    from psycopg_pool import AsyncConnectionPool, ConnectionPool
-except ImportError as e:
-    raise ImportError(
-        "LakebasePool requires databricks-ai-bridge[memory]. "
-        "Please install with: pip install databricks-ai-bridge[memory]"
-    ) from e
-
 __all__ = [
     "AsyncLakebasePool",
     "AsyncLakebaseSQLAlchemy",
@@ -32,6 +23,18 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+
+
+def _require_asyncpg() -> None:
+    try:
+        importlib.import_module("asyncpg")
+        importlib.import_module("sqlalchemy.ext.asyncio")
+        importlib.import_module("greenlet")
+    except ImportError as error:
+        raise ImportError(
+            "Lakebase requires databricks-ai-bridge[memory] or databricks-ai-bridge[asyncpg]"
+        ) from error
+
 
 # Token cache duration based on Databricks Lakebase docs (15 minutes)
 # https://docs.databricks.com/aws/en/oltp/projects/authentication?language=Python%3A+SQLAlchemy
@@ -91,6 +94,24 @@ class SequencePrivilege(str, Enum):
 def _is_branch_resource_path(branch: str) -> bool:
     """Check if branch is a full resource path like 'projects/{id}/branches/{id}'."""
     return branch.startswith("projects/") and "/branches/" in branch
+
+
+def _quote_identifier(identifier: str) -> str:
+    if not identifier or "\x00" in identifier:
+        raise ValueError("PostgreSQL identifiers must be nonempty and cannot contain NUL")
+    return '"' + identifier.replace('"', '""') + '"'
+
+
+def _sqlstate(error: BaseException) -> str | None:
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        state = getattr(current, "sqlstate", None) or getattr(current, "pgcode", None)
+        if state:
+            return str(state)
+        current = getattr(current, "orig", None) or current.__cause__
+    return None
 
 
 class _LakebaseBase:
@@ -200,11 +221,6 @@ class _LakebaseBase:
 
         self._cached_token: str | None = None
         self._cache_ts: float | None = None
-
-    def _search_path_sql(self) -> sql.Composed:
-        """Return ``SET search_path TO <schema>, public`` as a psycopg sql.Composed."""
-        assert self.schema is not None, "_search_path_sql called without a schema"
-        return sql.SQL("SET search_path TO {}, public").format(sql.Identifier(self.schema))
 
     # --- Host resolution ---
 
@@ -389,15 +405,8 @@ class _LakebaseBase:
         raise ValueError("Unable to infer username for Lakebase connection.")
 
 
-class LakebasePool(_LakebaseBase):
-    """Sync Lakebase connection pool built on psycopg with rotating credentials.
-
-    Supports two modes: Lakebase Provisioned VS Autoscaling
-    https://docs.databricks.com/aws/en/oltp/#feature-comparison
-
-    - **Provisioned**: Pass ``instance_name``.
-    - **Autoscaling**: Pass ``autoscaling_endpoint``, or ``project`` and ``branch``.
-    """
+class LakebasePool:
+    """Synchronous Lakebase SQLAlchemy connection pool backed by asyncpg."""
 
     def __init__(
         self,
@@ -409,9 +418,16 @@ class LakebasePool(_LakebaseBase):
         workspace_client: WorkspaceClient | None = None,
         token_cache_duration_seconds: int = DEFAULT_TOKEN_CACHE_DURATION_SECONDS,
         schema: str | None = None,
-        **pool_kwargs: dict[str, Any],
+        **pool_kwargs: Any,
     ) -> None:
-        super().__init__(
+        from databricks_ai_bridge._lakebase_pool import (
+            SyncLoop,
+            configure_idle_timeout,
+            pool_options,
+        )
+
+        options, max_idle, close_on_checkin = pool_options(pool_kwargs)
+        self._lakebase = AsyncLakebaseSQLAlchemy(
             instance_name=instance_name,
             autoscaling_endpoint=autoscaling_endpoint,
             project=project,
@@ -419,114 +435,69 @@ class LakebasePool(_LakebaseBase):
             workspace_client=workspace_client,
             token_cache_duration_seconds=token_cache_duration_seconds,
             schema=schema,
+            isolation_level="AUTOCOMMIT",
+            **options,
         )
-
-        # Sync lock for thread-safe token caching
-        self._cache_lock = Lock()
-
-        # Create connection pool that fetches a rotating M2M OAuth token
-        # https://docs.databricks.com/aws/en/oltp/instances/query/notebook#psycopg3
-        pool = self
-
-        class RotatingConnection(psycopg.Connection):
-            @classmethod
-            def connect(cls, conninfo: str = "", **kwargs):
-                token = pool._get_token()
-                kwargs["password"] = token
-                logger.debug(
-                    "Connecting to Lakebase: user=%s, host=%s, token=%s...%s (len=%d)",
-                    pool.username,
-                    pool.host,
-                    token[:10],
-                    token[-5:],
-                    len(token),
-                )
-                # Call the superclass's connect method with updated kwargs
-                return super().connect(conninfo, **kwargs)
-
-        default_kwargs: dict[str, object] = {
-            "autocommit": True,
-            "row_factory": dict_row,
-            "keepalives": 1,
-            "keepalives_idle": 30,
-            "keepalives_interval": 10,
-            "keepalives_count": 5,
-        }
-
-        # Get pool config values (overrides by user pool_kwargs)
-        min_size = pool_kwargs.pop("min_size", DEFAULT_MIN_SIZE)
-        max_size = pool_kwargs.pop("max_size", DEFAULT_MAX_SIZE)
-        timeout = pool_kwargs.pop("timeout", DEFAULT_TIMEOUT)
-
-        # Build configure callback: set search_path when schema is specified,
-        # and always preserve any user-provided configure callback.
-        user_configure = pool_kwargs.pop("configure", None)
-        _configure_fn = user_configure
-        if self.schema:
-            _set_path = self._search_path_sql()
-            _user_configure = user_configure
-
-            def _configure_fn(conn):  # type: ignore[misc]  # noqa: F811
-                conn.execute(_set_path)
-                if _user_configure:
-                    _user_configure(conn)  # type: ignore[call-non-callable]
-
-        self._pool: ConnectionPool[psycopg.Connection[DictRow]] = ConnectionPool(  # type: ignore[invalid-assignment]
-            conninfo=self._conninfo(),
-            kwargs=default_kwargs,
-            min_size=min_size,  # type: ignore[invalid-argument-type]
-            max_size=max_size,  # type: ignore[invalid-argument-type]
-            timeout=timeout,  # type: ignore[invalid-argument-type]
-            open=True,
-            connection_class=RotatingConnection,
-            configure=_configure_fn,  # type: ignore[invalid-argument-type]
-            **pool_kwargs,  # type: ignore[invalid-argument-type]
-        )
-
-        logger.info(
-            "lakebase pool ready: host=%s db=%s min=%s max=%s timeout=%s cache=%ss",
-            self.host,
-            self.database,
-            min_size,
-            max_size,
-            timeout,
-            self.token_cache_duration_seconds,
-        )
-
-    def _get_token(self) -> str:
-        """Get cached token or mint a new one if expired (thread-safe)."""
-        with self._cache_lock:
-            if cached_token := self._get_cached_token():
-                return cached_token
-
-            token = self._mint_token()
-            self._cached_token = token
-            self._cache_ts = time.time()
-            return token
+        self.schema = schema
+        self.host = self._lakebase.host
+        self.username = self._lakebase.username
+        self.database = self._lakebase.database
+        self.workspace_client = self._lakebase.workspace_client
+        self._loop = SyncLoop()
+        self._state_lock = Lock()
+        self._closed = False
+        self._borrowers = 0
+        configure_idle_timeout(self._lakebase.engine, max_idle, close_on_checkin)
 
     @property
-    def pool(self) -> ConnectionPool[psycopg.Connection[DictRow]]:
-        """Access the underlying connection pool."""
-        return self._pool
+    def pool(self) -> LakebasePool:
+        """Return this pool's synchronous connection facade."""
+        return self
 
+    @contextmanager
     def connection(self):
-        """Get a connection from the pool."""
-        return self._pool.connection()
+        """Borrow a synchronous SQLAlchemy-style connection."""
+        from databricks_ai_bridge._lakebase_pool import SyncConnection
+
+        async def acquire():
+            return await self._lakebase.engine.connect()
+
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError("Lakebase pool is closed")
+            self._borrowers += 1
+        try:
+            connection = self._loop.run(acquire())
+            try:
+                yield SyncConnection(connection, self._loop)
+            finally:
+                self._loop.run(connection.close())
+        finally:
+            with self._state_lock:
+                self._borrowers -= 1
+                finish = self._closed and self._borrowers == 0
+            if finish:
+                self._finish_close()
+
+    def _finish_close(self) -> None:
+        try:
+            self._loop.run(self._lakebase.engine.dispose())
+        finally:
+            self._loop.close()
 
     def close(self) -> None:
-        """Close the connection pool."""
-        self._pool.close()
+        """Reject new borrowers and dispose after checked-out connections return."""
+        with self._state_lock:
+            if self._closed:
+                return
+            self._closed = True
+            finish = self._borrowers == 0
+        if finish:
+            self._finish_close()
 
 
-class AsyncLakebasePool(_LakebaseBase):
-    """Async Lakebase connection pool built on psycopg with rotating credentials.
-
-    Supports two modes: Lakebase Provisioned VS Autoscaling
-    https://docs.databricks.com/aws/en/oltp/#feature-comparison
-
-    - **Provisioned**: Pass ``instance_name``.
-    - **Autoscaling**: Pass ``autoscaling_endpoint``, or ``project`` and ``branch``.
-    """
+class AsyncLakebasePool:
+    """Async Lakebase SQLAlchemy connection pool backed by asyncpg."""
 
     def __init__(
         self,
@@ -538,9 +509,12 @@ class AsyncLakebasePool(_LakebaseBase):
         workspace_client: WorkspaceClient | None = None,
         token_cache_duration_seconds: int = DEFAULT_TOKEN_CACHE_DURATION_SECONDS,
         schema: str | None = None,
-        **pool_kwargs: object,
+        **pool_kwargs: Any,
     ) -> None:
-        super().__init__(
+        from databricks_ai_bridge._lakebase_pool import configure_idle_timeout, pool_options
+
+        options, max_idle, close_on_checkin = pool_options(pool_kwargs)
+        self._lakebase = AsyncLakebaseSQLAlchemy(
             instance_name=instance_name,
             autoscaling_endpoint=autoscaling_endpoint,
             project=project,
@@ -548,120 +522,44 @@ class AsyncLakebasePool(_LakebaseBase):
             workspace_client=workspace_client,
             token_cache_duration_seconds=token_cache_duration_seconds,
             schema=schema,
+            isolation_level="AUTOCOMMIT",
+            **options,
         )
-
-        # Async lock for coroutine-safe token caching
-        self._cache_lock = asyncio.Lock()
-
-        # Create async connection pool that fetches a rotating M2M OAuth token
-        pool = self
-
-        class AsyncRotatingConnection(psycopg.AsyncConnection):
-            @classmethod
-            async def connect(cls, conninfo: str = "", **kwargs):
-                token = await pool._get_token_async()
-                kwargs["password"] = token
-                logger.debug(
-                    "Connecting to Lakebase (async): user=%s, host=%s, token=%s...%s (len=%d)",
-                    pool.username,
-                    pool.host,
-                    token[:10],
-                    token[-5:],
-                    len(token),
-                )
-                # Call the superclass's connect method with updated kwargs
-                return await super().connect(conninfo, **kwargs)
-
-        default_kwargs: dict[str, object] = {
-            "autocommit": True,
-            "row_factory": dict_row,
-            "keepalives": 1,
-            "keepalives_idle": 30,
-            "keepalives_interval": 10,
-            "keepalives_count": 5,
-        }
-
-        # Get pool config values (overrides by user pool_kwargs)
-        min_size = pool_kwargs.pop("min_size", DEFAULT_MIN_SIZE)
-        max_size = pool_kwargs.pop("max_size", DEFAULT_MAX_SIZE)
-        timeout = pool_kwargs.pop("timeout", DEFAULT_TIMEOUT)
-
-        # Build configure callback: set search_path when schema is specified,
-        # and always preserve any user-provided configure callback.
-        user_configure = pool_kwargs.pop("configure", None)
-        _configure_fn = user_configure
-        if self.schema:
-            _set_path = self._search_path_sql()
-            _user_configure = user_configure
-
-            async def _configure_fn(conn):  # type: ignore[misc]  # noqa: F811
-                await conn.execute(_set_path)
-                if _user_configure:
-                    await _user_configure(conn)  # type: ignore[call-non-callable]
-
-        self._pool: AsyncConnectionPool[psycopg.AsyncConnection[DictRow]] = AsyncConnectionPool(  # type: ignore[invalid-assignment]
-            conninfo=self._conninfo(),
-            kwargs=default_kwargs,
-            min_size=min_size,  # type: ignore[invalid-argument-type]
-            max_size=max_size,  # type: ignore[invalid-argument-type]
-            timeout=timeout,  # type: ignore[invalid-argument-type]
-            open=False,  # Don't open yet, must be opened with await
-            connection_class=AsyncRotatingConnection,
-            configure=_configure_fn,  # type: ignore[invalid-argument-type]
-            **pool_kwargs,  # type: ignore[invalid-argument-type]
-        )
-
-        logger.info(
-            "async lakebase pool created: host=%s db=%s min=%s max=%s timeout=%s cache=%ss",
-            self.host,
-            self.database,
-            min_size,
-            max_size,
-            timeout,
-            self.token_cache_duration_seconds,
-        )
-
-    async def _get_token_async(self) -> str:
-        """Get cached token or mint a new one if expired (async, non-blocking).
-
-        Uses asyncio.Lock for coroutine coordination. Token minting (a sync SDK call)
-        runs in an executor to avoid blocking the event loop.
-        """
-        async with self._cache_lock:
-            if cached_token := self._get_cached_token():
-                return cached_token
-
-            # Run the sync SDK call in an executor to not block the event loop
-            loop = asyncio.get_running_loop()
-            token = await loop.run_in_executor(None, self._mint_token)
-            self._cached_token = token
-            self._cache_ts = time.time()
-            return token
+        self.schema = schema
+        self.host = self._lakebase.host
+        self.username = self._lakebase.username
+        self.database = self._lakebase.database
+        self.workspace_client = self._lakebase.workspace_client
+        self._closed = False
+        configure_idle_timeout(self._lakebase.engine, max_idle, close_on_checkin)
 
     @property
-    def pool(self) -> AsyncConnectionPool[psycopg.AsyncConnection[DictRow]]:
-        """Access the underlying async connection pool."""
-        return self._pool
+    def pool(self) -> Any:
+        """Return the underlying SQLAlchemy async engine."""
+        return self._lakebase.engine
 
     def connection(self):
-        """Get a connection from the async pool."""
-        return self._pool.connection()
+        """Borrow an async SQLAlchemy connection."""
+        if self._closed:
+            raise RuntimeError("Lakebase pool is closed")
+        return self._lakebase.engine.connect()
 
     async def open(self) -> None:
-        """Open the connection pool."""
-        await self._pool.open()
+        """Open the pool lazily on the first connection."""
+        if self._closed:
+            raise RuntimeError("Lakebase pool is closed")
 
     async def close(self) -> None:
-        """Close the connection pool."""
-        await self._pool.close()
+        """Dispose all pooled connections."""
+        if not self._closed:
+            self._closed = True
+            await self._lakebase.engine.dispose()
 
     async def __aenter__(self):
-        """Enter async context manager."""
         await self.open()
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
-        """Exit async context manager and close the connection pool."""
         await self.close()
         return False
 
@@ -821,12 +719,12 @@ class LakebaseClient:
             # Named parameters
             client.execute("SELECT * FROM users WHERE id = %(id)s", {"id": 1})
         """
+        from databricks_ai_bridge._lakebase_pool import prepare_driver_sql
+
+        statement, values = prepare_driver_sql(sql, params)
         with self._pool.connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(sql, params)
-                if cur.description:
-                    return cur.fetchall()
-                return None
+            result = conn.exec_driver_sql(statement, values)
+            return [dict(row) for row in result.mappings().all()] if result.returns_rows else None
 
     # ---------------------------------------------------------
     # Schema Management
@@ -838,10 +736,7 @@ class LakebaseClient:
         if not pool.schema:
             return
         with pool.connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(pool.schema))
-                )
+            conn.exec_driver_sql(f"CREATE SCHEMA IF NOT EXISTS {_quote_identifier(pool.schema)}")
 
     @staticmethod
     async def acreate_schema(pool: AsyncLakebasePool) -> None:
@@ -849,10 +744,9 @@ class LakebaseClient:
         if not pool.schema:
             return
         async with pool.connection() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(
-                    sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(pool.schema))
-                )
+            await conn.exec_driver_sql(
+                f"CREATE SCHEMA IF NOT EXISTS {_quote_identifier(pool.schema)}"
+            )
 
     # ---------------------------------------------------------
     # Permission / Role Management
@@ -896,6 +790,8 @@ class LakebaseClient:
                 "identity_name cannot be empty. Provide a valid Databricks identity "
                 "(user email, service principal UUID, or group ID)."
             )
+        if identity_type not in ("USER", "SERVICE_PRINCIPAL", "GROUP"):
+            raise ValueError("identity_type must be USER, SERVICE_PRINCIPAL, or GROUP")
 
         # Create the databricks_auth extension. Each Postgres database must have its own extension.
         # https://docs.databricks.com/aws/en/oltp/instances/pg-roles#create-postgres-roles-and-grant-privileges-for-databricks-identities
@@ -903,34 +799,33 @@ class LakebaseClient:
             if ensure_extension:
                 self.execute("CREATE EXTENSION IF NOT EXISTS databricks_auth;")
 
-            query = f"SELECT databricks_create_role(%s, '{identity_type}');"
-            return self.execute(query, (identity_name,))
-        except psycopg.errors.DuplicateObject:
-            logger.info("Role '%s' already exists, skipping creation.", identity_name)
-            return None
-        except psycopg.errors.InvalidParameterValue as e:
-            raise ValueError(
-                f"Identity '{identity_name}' not found in the Databricks workspace. "
-                f"Ensure the {identity_type.lower().replace('_', ' ')} exists in your "
-                f"Databricks workspace before creating a role. "
-                f"Original error: {e}"
-            ) from e
-        except psycopg.errors.InsufficientPrivilege as e:
-            raise PermissionError(
-                f"Insufficient privileges to create role '{identity_name}'. "
-                f"Ensure you have 'CAN MANAGE' permission on the Lakebase instance "
-                f"and a Postgres Role which can create other Postgres roles "
-                f"(see https://docs.databricks.com/aws/en/oltp/projects/postgres-roles"
-                f"?language=SQL#create-an-oauth-role-for-databricks-identities). "
-                f"Original error: {e}"
-            ) from e
-        except psycopg.errors.UndefinedFunction as e:
-            raise RuntimeError(
-                f"The databricks_create_role function is not available. "
-                f"Ensure the databricks_auth extension is properly installed. "
-                f"See https://docs.databricks.com/aws/en/oltp/instances/pg-roles?language=PostgreSQL. "
-                f"Original error: {e}"
-            ) from e
+            return self.execute(
+                "SELECT databricks_create_role(%s, %s);", (identity_name, identity_type)
+            )
+        except Exception as error:
+            state = _sqlstate(error)
+            if state == "42710":
+                logger.info("Role '%s' already exists, skipping creation.", identity_name)
+                return None
+            if state == "22023":
+                raise ValueError(
+                    f"Identity '{identity_name}' not found in the Databricks workspace. "
+                    f"Ensure the {identity_type.lower().replace('_', ' ')} exists in your "
+                    f"Databricks workspace before creating a role. Original error: {error}"
+                ) from error
+            if state == "42501":
+                raise PermissionError(
+                    f"Insufficient privileges to create role '{identity_name}'. Ensure you have "
+                    f"'CAN MANAGE' permission on the Lakebase instance and a Postgres Role which "
+                    f"can create other Postgres roles (see https://docs.databricks.com/aws/en/oltp/"
+                    f"projects/postgres-roles?language=SQL#create-an-oauth-role-for-databricks-identities). "
+                    f"Original error: {error}"
+                ) from error
+            if state == "42883":
+                raise RuntimeError(
+                    f"The databricks_create_role function is not available. Ensure the databricks_auth extension is installed. Original error: {error}"
+                ) from error
+            raise
 
     def _format_privileges_str(
         self,
@@ -949,23 +844,18 @@ class LakebaseClient:
         privileges: Sequence[TablePrivilege]
         | Sequence[SchemaPrivilege]
         | Sequence[SequencePrivilege],
-    ) -> sql.SQL | sql.Composed:
+    ) -> str:
         """Format privileges as a safe SQL fragment."""
-        # Check if ALL is in the list - if so, use ALL PRIVILEGES
-        privilege_values = [p.value for p in privileges]
-        if "ALL" in privilege_values:
-            return sql.SQL("ALL PRIVILEGES")
-        # Privileges are SQL keywords, so use sql.SQL for each
-        return sql.SQL(", ").join(sql.SQL(p) for p in privilege_values)  # type: ignore[invalid-argument-type]
+        if any(
+            not isinstance(privilege, (TablePrivilege, SchemaPrivilege, SequencePrivilege))
+            for privilege in privileges
+        ):
+            raise ValueError("Privileges must be members of a privilege enum")
+        return self._format_privileges_str(privileges)
 
-    def _execute_composed(self, query: sql.Composed) -> List[Any] | None:
+    def _execute_composed(self, query: str) -> List[Any] | None:
         """Execute a composed SQL query safely."""
-        with self._pool.connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(query)
-                if cur.description:
-                    return cur.fetchall()
-                return None
+        return self.execute(query)
 
     def _validate_non_empty(self, items: Sequence[Any], param_name: str) -> None:
         """Validate that a sequence is not empty."""
@@ -974,7 +864,7 @@ class LakebaseClient:
                 f"'{param_name}' cannot be empty. Provide at least one {param_name[:-1]}."
             )
 
-    def _execute_grant(self, query: sql.Composed, operation_desc: str, grantee: str) -> None:
+    def _execute_grant(self, query: str, operation_desc: str, grantee: str) -> None:
         """Execute a GRANT query with helpful error handling.
 
         :param query: The composed SQL query to execute.
@@ -985,41 +875,27 @@ class LakebaseClient:
         """
         try:
             self._execute_composed(query)
-        except psycopg.errors.InsufficientPrivilege as e:
-            raise PermissionError(
-                f"Insufficient privileges to {operation_desc}. "
-                f"Ensure you have 'CAN MANAGE' permission on the Lakebase instance, "
-                f"a Postgres Role on the Lakebase instance, "
-                f"and appropriate ownership or GRANT OPTION on the target objects. "
-                f"Original error: {e}"
-            ) from e
-        except psycopg.errors.UndefinedObject as e:
-            raise ValueError(
-                f"Failed to {operation_desc}: object does not exist. "
-                f"Ensure the schema/table/sequence exists and the role '{grantee}' "
-                f"has been created. Original error: {e}"
-            ) from e
-        except psycopg.errors.InvalidSchemaName as e:
-            raise ValueError(
-                f"Failed to {operation_desc}: schema does not exist. "
-                f"Verify the schema name is correct. Original error: {e}"
-            ) from e
-        except psycopg.errors.UndefinedTable as e:
-            raise ValueError(
-                f"Failed to {operation_desc}: table does not exist. "
-                f"Verify the table name is correct. Original error: {e}"
-            ) from e
-        except psycopg.errors.InvalidGrantor as e:
-            raise PermissionError(
-                f"Cannot {operation_desc}: you must be the owner or have "
-                f"GRANT OPTION for these privileges. Original error: {e}"
-            ) from e
+        except Exception as error:
+            state = _sqlstate(error)
+            if state in ("42501", "0L000"):
+                raise PermissionError(
+                    f"Insufficient privileges to {operation_desc}. Ensure you have 'CAN MANAGE' "
+                    f"permission, a Postgres Role on the Lakebase instance, and appropriate ownership "
+                    f"or GRANT OPTION. Original error: {error}"
+                ) from error
+            if state in ("42704", "3F000", "42P01"):
+                missing = {"42704": "object", "3F000": "schema", "42P01": "table"}[state]
+                raise ValueError(
+                    f"Failed to {operation_desc}: {missing} does not exist. "
+                    f"Ensure the role '{grantee}' and target exist. Original error: {error}"
+                ) from error
+            raise
 
-    def _parse_table_identifier(self, table: str) -> sql.Identifier:
+    def _parse_table_identifier(self, table: str) -> str:
         """Parse a table name into a SQL identifier.
 
         :param table: Table name, optionally schema-qualified (e.g., "public.users").
-        :return: A psycopg sql.Identifier for safe SQL composition.
+        :return: A safely quoted SQL identifier.
         :raises ValueError: If the table name format is invalid.
         """
         if not table or not table.strip():
@@ -1037,8 +913,8 @@ class LakebaseClient:
                     f"Invalid table format '{table}'. Expected 'schema.table' "
                     f"(e.g., 'public.users') or just 'table_name'."
                 )
-            return sql.Identifier(schema_name, table_name)
-        return sql.Identifier(table.strip())
+            return f"{_quote_identifier(schema_name)}.{_quote_identifier(table_name)}"
+        return _quote_identifier(table.strip())
 
     def grant_schema(
         self,
@@ -1069,11 +945,7 @@ class LakebaseClient:
         privs_str = self._format_privileges_str(privileges)
 
         for schema in schemas:
-            query = sql.SQL("GRANT {privs} ON SCHEMA {schema} TO {grantee}").format(
-                privs=privs,
-                schema=sql.Identifier(schema),
-                grantee=sql.Identifier(grantee),
-            )
+            query = f"GRANT {privs} ON SCHEMA {_quote_identifier(schema)} TO {_quote_identifier(grantee)}"
             self._execute_grant(query, f"grant {privs_str} on schema '{schema}'", grantee)
             logger.info("Granted %s on schema '%s' to '%s'", privs_str, schema, grantee)
 
@@ -1106,11 +978,7 @@ class LakebaseClient:
         privs_str = self._format_privileges_str(privileges)
 
         for schema in schemas:
-            query = sql.SQL("GRANT {privs} ON ALL TABLES IN SCHEMA {schema} TO {grantee}").format(
-                privs=privs,
-                schema=sql.Identifier(schema),
-                grantee=sql.Identifier(grantee),
-            )
+            query = f"GRANT {privs} ON ALL TABLES IN SCHEMA {_quote_identifier(schema)} TO {_quote_identifier(grantee)}"
             self._execute_grant(
                 query, f"grant {privs_str} on all tables in schema '{schema}'", grantee
             )
@@ -1157,11 +1025,7 @@ class LakebaseClient:
         for table in tables:
             table_ident = self._parse_table_identifier(table)
 
-            query = sql.SQL("GRANT {privs} ON {table} TO {grantee}").format(
-                privs=privs,
-                table=table_ident,
-                grantee=sql.Identifier(grantee),
-            )
+            query = f"GRANT {privs} ON {table_ident} TO {_quote_identifier(grantee)}"
             self._execute_grant(query, f"grant {privs_str} on table '{table}'", grantee)
             logger.info("Granted %s on table '%s' to '%s'", privs_str, table, grantee)
 
@@ -1194,13 +1058,7 @@ class LakebaseClient:
         privs_str = self._format_privileges_str(privileges)
 
         for schema in schemas:
-            query = sql.SQL(
-                "GRANT {privs} ON ALL SEQUENCES IN SCHEMA {schema} TO {grantee}"
-            ).format(
-                privs=privs,
-                schema=sql.Identifier(schema),
-                grantee=sql.Identifier(grantee),
-            )
+            query = f"GRANT {privs} ON ALL SEQUENCES IN SCHEMA {_quote_identifier(schema)} TO {_quote_identifier(grantee)}"
             self._execute_grant(
                 query,
                 f"grant {privs_str} on all sequences in schema '{schema}'",
@@ -1228,7 +1086,8 @@ class AsyncLakebaseSQLAlchemy(_LakebaseBase):
 
     Note:
         This class is **async-only**. The engine uses SQLAlchemy's
-        async extension with the psycopg driver.
+        async extension with asyncpg. Install ``databricks-ai-bridge[asyncpg]``
+        or ``databricks-ai-bridge[memory]``.
 
     Reference:
         https://docs.databricks.com/aws/en/oltp/instances/authentication
@@ -1258,6 +1117,7 @@ class AsyncLakebaseSQLAlchemy(_LakebaseBase):
         token_cache_duration_seconds: int = DEFAULT_TOKEN_CACHE_DURATION_SECONDS,
         pool_recycle: int = DEFAULT_POOL_RECYCLE_SECONDS,
         schema: str | None = None,
+        driver: Literal["asyncpg"] = "asyncpg",
         **engine_kwargs,
     ) -> None:
         """
@@ -1279,9 +1139,14 @@ class AsyncLakebaseSQLAlchemy(_LakebaseBase):
                 Defaults to 14 minutes (before token cache expires).
             schema: Optional PostgreSQL schema name. When provided, all tables
                 are created in and queried from this schema instead of ``public``.
+            driver: SQLAlchemy PostgreSQL driver. Only asyncpg is supported.
             **engine_kwargs: Additional keyword arguments passed to
                 SQLAlchemy's create_async_engine().
         """
+        if driver != "asyncpg":
+            raise ValueError("driver must be 'asyncpg'")
+        _require_asyncpg()
+        self._driver = driver
         super().__init__(
             instance_name=instance_name,
             autoscaling_endpoint=autoscaling_endpoint,
@@ -1313,17 +1178,10 @@ class AsyncLakebaseSQLAlchemy(_LakebaseBase):
         """Create the schema if one was specified at init time. No-op otherwise."""
         if not self.schema:
             return
-        from sqlalchemy import text
+        from sqlalchemy.schema import CreateSchema
 
-        # Use psycopg sql.Identifier for safe quoting, render without a connection
-        # (uses standard SQL quoting which is safe for PostgreSQL identifiers)
-        rendered = (
-            sql.SQL("CREATE SCHEMA IF NOT EXISTS {}")
-            .format(sql.Identifier(self.schema))
-            .as_string(None)
-        )
         async with self._engine.begin() as conn:
-            await conn.execute(text(rendered))
+            await conn.execute(CreateSchema(self.schema, if_not_exists=True))
 
     def get_token(self) -> str:
         """Get cached token or mint a new one (thread-safe)."""
@@ -1342,7 +1200,7 @@ class AsyncLakebaseSQLAlchemy(_LakebaseBase):
         # Create engine without password - token injected via event listener
         # Note: empty password in URL, actual token provided on connect
         return URL.create(
-            drivername="postgresql+psycopg",
+            drivername=f"postgresql+{self._driver}",
             username=self.username,
             host=self.host,
             port=DEFAULT_PORT,
@@ -1353,13 +1211,21 @@ class AsyncLakebaseSQLAlchemy(_LakebaseBase):
         """Create AsyncEngine with do_connect event for token injection."""
         from sqlalchemy import event
         from sqlalchemy.ext.asyncio import create_async_engine
+        from sqlalchemy.util.concurrency import await_only
 
         url = self._create_url()
+        connect_args: dict[str, Any] = {"ssl": DEFAULT_SSLMODE}
+        connect_args.update(engine_kwargs.pop("connect_args", {}))
+        if self.schema:
+            server_settings = dict(connect_args.get("server_settings", {}))
+            quoted_schema = '"' + self.schema.replace('"', '""') + '"'
+            server_settings["search_path"] = f"{quoted_schema}, public"
+            connect_args["server_settings"] = server_settings
 
         engine: AsyncEngine = create_async_engine(
             url,
             pool_recycle=self._pool_recycle,
-            connect_args={"sslmode": DEFAULT_SSLMODE},
+            connect_args=connect_args,
             **engine_kwargs,
         )
 
@@ -1369,7 +1235,7 @@ class AsyncLakebaseSQLAlchemy(_LakebaseBase):
         # Lakebase docs https://docs.databricks.com/aws/en/oltp/projects/authentication?language=Python%3A+SQLAlchemy
         @event.listens_for(engine.sync_engine, "do_connect")
         def inject_token(dialect, conn_rec, cargs, cparams):
-            token = self.get_token()
+            token = await_only(asyncio.to_thread(self.get_token))
             cparams["password"] = token
             logger.debug(
                 "Injected Lakebase token for connection: user=%s, host=%s, token=%s...%s (len=%d)",
@@ -1379,14 +1245,5 @@ class AsyncLakebaseSQLAlchemy(_LakebaseBase):
                 token[-5:],
                 len(token),
             )
-
-        if self.schema:
-            _set_path = self._search_path_sql()
-
-            @event.listens_for(engine.sync_engine, "checkout")
-            def set_search_path(dbapi_conn, connection_record, connection_proxy):
-                cursor = dbapi_conn.cursor()
-                cursor.execute(_set_path)
-                cursor.close()
 
         return engine

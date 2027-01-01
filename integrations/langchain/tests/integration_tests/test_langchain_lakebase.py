@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import os
 import uuid
+from collections.abc import Callable
 
 import pytest
 
@@ -104,6 +105,31 @@ def _drop_tables(tables: list[str], **client_kwargs) -> None:
     with LakebaseClient(**client_kwargs) as client:
         for table in tables:
             client.execute(f"DROP TABLE IF EXISTS {table} CASCADE")
+
+
+def _watch_pool_disposal(lakebase) -> Callable[[], None]:
+    from sqlalchemy import event
+
+    engine = lakebase.engine.sync_engine
+    original_pool = engine.pool
+    idle_count = original_pool.checkedin()
+    assert idle_count > 0
+    assert original_pool.checkedout() == 0
+    closed_connections = []
+
+    def record_close(connection, record):
+        closed_connections.append(connection.driver_connection)
+
+    event.listen(original_pool, "close", record_close)
+
+    def assert_disposed() -> None:
+        assert engine.pool is not original_pool
+        assert original_pool.checkedin() == 0
+        assert original_pool.checkedout() == 0
+        assert len(closed_connections) == idle_count
+        assert all(connection.is_closed() for connection in closed_connections)
+
+    return assert_disposed
 
 
 # =============================================================================
@@ -271,9 +297,9 @@ class TestAsyncDatabricksStore:
             assert item is not None
             assert item.value == {"data": "async hello"}
             assert item.key == "async_key"
+            assert_disposed = _watch_pool_disposal(store._lakebase)
 
-        # Pool should be closed after exiting the context manager
-        assert store._lakebase.pool.closed
+        assert_disposed()
 
     @pytest.mark.asyncio
     async def test_async_store_search(self, unique_namespace, cleanup_store_tables):
@@ -348,9 +374,9 @@ class TestCheckpointSaver:
             result = saver.get_tuple(config)
             assert result is not None
             assert result.checkpoint["id"] == checkpoint["id"]
+            assert_disposed = _watch_pool_disposal(saver._lakebase)
 
-        # Pool should be closed after exiting the context manager
-        assert saver._lakebase.pool.closed
+        assert_disposed()
 
     def test_checkpoint_list(self, cleanup_checkpoint_tables):
         """Test listing checkpoints."""
@@ -395,9 +421,9 @@ class TestAsyncCheckpointSaver:
             result = await saver.aget_tuple(config)
             assert result is not None
             assert result.checkpoint["id"] == checkpoint["id"]
+            assert_disposed = _watch_pool_disposal(saver._lakebase)
 
-        # Pool should be closed after exiting the context manager
-        assert saver._lakebase.pool.closed
+        assert_disposed()
 
     @pytest.mark.asyncio
     async def test_async_checkpoint_list(self, cleanup_checkpoint_tables):
@@ -453,8 +479,9 @@ class TestAutoscalingProjectBranch:
             item = await store.aget(ns, "async_key")
             assert item is not None
             assert item.value == {"data": "async autoscaling"}
+            assert_disposed = _watch_pool_disposal(store._lakebase)
 
-        assert store._lakebase.pool.closed
+        assert_disposed()
 
     def test_checkpoint_write_and_read(self, cleanup_all_tables_project_branch):
         """Test CheckpointSaver: setup + put + get_tuple + pool cleanup."""
@@ -470,8 +497,9 @@ class TestAutoscalingProjectBranch:
             result = saver.get_tuple(config)
             assert result is not None
             assert result.checkpoint["id"] == checkpoint["id"]
+            assert_disposed = _watch_pool_disposal(saver._lakebase)
 
-        assert saver._lakebase.pool.closed
+        assert_disposed()
 
     @pytest.mark.asyncio
     async def test_async_checkpoint_write_and_read(self, cleanup_all_tables_project_branch):
@@ -488,8 +516,9 @@ class TestAutoscalingProjectBranch:
             result = await saver.aget_tuple(config)
             assert result is not None
             assert result.checkpoint["id"] == checkpoint["id"]
+            assert_disposed = _watch_pool_disposal(saver._lakebase)
 
-        assert saver._lakebase.pool.closed
+        assert_disposed()
 
 
 # =============================================================================
@@ -526,8 +555,9 @@ class TestAutoscalingEndpoint:
             item = await store.aget(ns, "async_key")
             assert item is not None
             assert item.value == {"data": "async endpoint"}
+            assert_disposed = _watch_pool_disposal(store._lakebase)
 
-        assert store._lakebase.pool.closed
+        assert_disposed()
 
     def test_checkpoint_write_and_read(self, cleanup_all_tables_endpoint):
         """Test CheckpointSaver: setup + put + get_tuple + pool cleanup."""
@@ -543,8 +573,9 @@ class TestAutoscalingEndpoint:
             result = saver.get_tuple(config)
             assert result is not None
             assert result.checkpoint["id"] == checkpoint["id"]
+            assert_disposed = _watch_pool_disposal(saver._lakebase)
 
-        assert saver._lakebase.pool.closed
+        assert_disposed()
 
     @pytest.mark.asyncio
     async def test_async_checkpoint_write_and_read(self, cleanup_all_tables_endpoint):
@@ -561,5 +592,6 @@ class TestAutoscalingEndpoint:
             result = await saver.aget_tuple(config)
             assert result is not None
             assert result.checkpoint["id"] == checkpoint["id"]
+            assert_disposed = _watch_pool_disposal(saver._lakebase)
 
-        assert saver._lakebase.pool.closed
+        assert_disposed()

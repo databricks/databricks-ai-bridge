@@ -96,6 +96,10 @@ from source can scaffold projects that fail to start. To work on Agent Bricks it
 The base package includes the CLI, store SDK, and `DurableAgentServer` HTTP runtime. Generated projects
 declare their framework dependencies automatically.
 
+PostgreSQL invocation durability, Lakebase pools, OpenAI sessions and LangGraph checkpoint and
+memory integrations use asyncpg (Apache-2.0). Install the appropriate memory extra when using a
+framework integration.
+
 ## Shell completion
 Add this to `~/.zshrc`:
 ```sh

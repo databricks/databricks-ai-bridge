@@ -12,7 +12,8 @@ import pytest
 if __import__("sys").version_info < (3, 11):
     pytest.skip("long_running requires Python 3.11+", allow_module_level=True)
 pytest.importorskip("fastapi")
-pytest.importorskip("psycopg")
+pytest.importorskip("asyncpg")
+pytest.importorskip("greenlet")
 
 from databricks_ai_bridge.long_running.repository import ResponseInfo
 from databricks_ai_bridge.long_running.server import (

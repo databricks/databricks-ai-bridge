@@ -1,722 +1,148 @@
-from __future__ import annotations
-
-import warnings
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-
-pytest.importorskip("psycopg")
-pytest.importorskip("psycopg_pool")
-pytest.importorskip("langgraph.checkpoint.postgres")
-
-from databricks_ai_bridge import lakebase
+from langgraph.store.base import GetOp
 
 from databricks_langchain import AsyncDatabricksStore, DatabricksStore
-from databricks_langchain.embeddings import DatabricksEmbeddings
-
-# =============================================================================
-# Synchronous DatabricksStore Tests
-# ====================
+from databricks_langchain._lakebase_async import make_lakebase
 
 
-class TestConnectionPool:
-    def __init__(self, connection_value="conn"):
-        self.connection_value = connection_value
-        self.conninfo = ""
-
-    def __call__(
-        self,
-        *,
-        conninfo,
-        connection_class=None,
-        **kwargs,
-    ):
-        self.conninfo = conninfo
-        return self
-
-    def connection(self):
-        class _Ctx:
-            def __init__(self, outer):
-                self.outer = outer
-
-            def __enter__(self):
-                return self.outer.connection_value
-
-            def __exit__(self, exc_type, exc, tb):
-                pass
-
-        return _Ctx(self)
+@pytest.fixture
+def lakebase(monkeypatch):
+    factory = MagicMock()
+    factory.return_value.engine.dispose = AsyncMock()
+    factory.return_value.create_schema = AsyncMock()
+    monkeypatch.setattr("databricks_langchain.store.make_lakebase", factory)
+    return factory
 
 
-def test_databricks_store_configures_lakebase(monkeypatch):
-    mock_conn = MagicMock()
-    test_pool = TestConnectionPool(connection_value=mock_conn)
-    monkeypatch.setattr(lakebase, "ConnectionPool", test_pool)
-
-    from langgraph.store.postgres import PostgresStore
-
-    monkeypatch.setattr(PostgresStore, "setup", MagicMock())
-
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"instance_name": "instance"},
+        {"autoscaling_endpoint": "projects/project/branches/main/endpoints/endpoint"},
+        {"project": "project", "branch": "main"},
+    ],
+)
+def test_store_constructor_forwards_lakebase_options(lakebase, options):
     workspace = MagicMock()
-    workspace.database.generate_database_credential.return_value = MagicMock(token="stub-token")
-    workspace.database.get_database_instance.return_value.read_write_dns = "db-host"
-    workspace.current_service_principal.me.side_effect = RuntimeError("no sp")
-    workspace.current_user.me.return_value = MagicMock(user_name="test@databricks.com")
+    store = DatabricksStore(workspace_client=workspace, schema="Schema", max_size=4, **options)
+    try:
+        passed = lakebase.call_args.kwargs
+        assert passed["workspace_client"] is workspace
+        assert passed["schema"] == "Schema"
+        assert passed["max_size"] == 4
+        for name, value in options.items():
+            assert passed[name] == value
+    finally:
+        store.close()
 
+
+def test_store_embedding_configuration(lakebase):
+    embeddings = MagicMock()
     store = DatabricksStore(
-        instance_name="lakebase-instance",
-        workspace_client=workspace,
+        instance_name="instance",
+        embeddings=embeddings,
+        embedding_dims=2,
+        embedding_fields=["content"],
     )
-
-    assert (
-        test_pool.conninfo
-        == "dbname=databricks_postgres user=test@databricks.com host=db-host port=5432 sslmode=require"
-    )
-    assert isinstance(store, DatabricksStore)
-
-    with store._lakebase.connection() as conn:
-        assert conn == mock_conn
-
-    # Without embeddings, index_config should be None
-    assert store.embeddings is None
-    assert store.index_config is None
+    try:
+        assert store.index_config == {"dims": 2, "embed": embeddings, "fields": ["content"]}
+    finally:
+        store.close()
 
 
-def _create_mock_workspace():
-    """Helper to create a mock workspace client."""
-    workspace = MagicMock()
-    workspace.database.generate_database_credential.return_value = MagicMock(token="stub-token")
-    workspace.database.get_database_instance.return_value.read_write_dns = "db-host"
-    workspace.current_service_principal.me.side_effect = RuntimeError("no sp")
-    workspace.current_user.me.return_value = MagicMock(user_name="test@databricks.com")
-    return workspace
-
-
-def test_databricks_store_with_embedding_endpoint(monkeypatch):
-    """Test that embedding_endpoint creates embeddings and index_config."""
-    mock_conn = MagicMock()
-    test_pool = TestConnectionPool(connection_value=mock_conn)
-    monkeypatch.setattr(lakebase, "ConnectionPool", test_pool)
-
-    from langgraph.store.postgres import PostgresStore
-
-    monkeypatch.setattr(PostgresStore, "setup", MagicMock())
-
-    workspace = _create_mock_workspace()
-
-    with patch.object(DatabricksEmbeddings, "__init__", return_value=None) as mock_init:
-        store = DatabricksStore(
-            instance_name="lakebase-instance",
-            workspace_client=workspace,
-            embedding_endpoint="databricks-bge-large-en",
-            embedding_dims=1024,
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store_type", [DatabricksStore, AsyncDatabricksStore])
+async def test_endpoint_embeddings_and_override_warning(lakebase, monkeypatch, store_type):
+    factory = MagicMock()
+    monkeypatch.setattr("databricks_langchain.store.DatabricksEmbeddings", factory)
+    store = store_type(instance_name="instance", embedding_endpoint="endpoint", embedding_dims=3)
+    try:
+        factory.assert_called_once_with(endpoint="endpoint")
+        assert store.embeddings is factory.return_value
+        assert store.index_config["dims"] == 3
+    finally:
+        if isinstance(store, AsyncDatabricksStore):
+            await store.__aexit__(None, None, None)
+        else:
+            store.close()
+    supplied = MagicMock()
+    with pytest.warns(UserWarning, match="Both 'embeddings' and 'embedding_endpoint'"):
+        store = store_type(
+            instance_name="instance",
+            embedding_endpoint="endpoint",
+            embeddings=supplied,
+            embedding_dims=3,
         )
-
-        mock_init.assert_called_once_with(endpoint="databricks-bge-large-en")
-
-    assert store.embeddings is not None
-    assert store.index_config is not None
-    assert store.index_config["dims"] == 1024
-    assert store.index_config["embed"] is store.embeddings
-    assert store.index_config["fields"] == ["$"]
-
-
-def test_databricks_store_embedding_endpoint_requires_dims(monkeypatch):
-    """Test that embedding_dims is required when embedding_endpoint is specified."""
-    mock_conn = MagicMock()
-    test_pool = TestConnectionPool(connection_value=mock_conn)
-    monkeypatch.setattr(lakebase, "ConnectionPool", test_pool)
-
-    workspace = _create_mock_workspace()
-
-    with pytest.raises(ValueError, match="embedding_dims is required"):
-        DatabricksStore(
-            instance_name="lakebase-instance",
-            workspace_client=workspace,
-            embedding_endpoint="databricks-bge-large-en",
-        )
+    try:
+        assert store.embeddings is supplied
+        factory.assert_called_once()
+    finally:
+        if isinstance(store, AsyncDatabricksStore):
+            await store.__aexit__(None, None, None)
+        else:
+            store.close()
 
 
-def test_databricks_store_with_store_passes_index_config(monkeypatch):
-    """Test that _with_store passes index_config to PostgresStore when configured."""
-    mock_conn = MagicMock()
-    test_pool = TestConnectionPool(connection_value=mock_conn)
-    monkeypatch.setattr(lakebase, "ConnectionPool", test_pool)
+@pytest.mark.parametrize("store_type", [DatabricksStore, AsyncDatabricksStore])
+def test_store_requires_embedding_dimensions(lakebase, store_type):
+    with pytest.raises(ValueError, match="embedding_dims"):
+        store_type(instance_name="instance", embeddings=MagicMock())
 
-    from langgraph.store.postgres import PostgresStore
 
-    workspace = _create_mock_workspace()
-
-    with patch.object(DatabricksEmbeddings, "__init__", return_value=None):
-        store = DatabricksStore(
-            instance_name="lakebase-instance",
-            workspace_client=workspace,
-            embedding_endpoint="databricks-bge-large-en",
-            embedding_dims=1024,
-        )
-
-    # Mock PostgresStore to capture how it's called
-    with patch.object(PostgresStore, "__init__", return_value=None) as mock_pg_init:
-        mock_pg_store = MagicMock()
-        mock_pg_store.setup = MagicMock()
-
-        with patch(
-            "databricks_langchain.store.PostgresStore", return_value=mock_pg_store
-        ) as mock_pg_class:
+def test_store_batch_and_close(lakebase):
+    store = DatabricksStore(instance_name="instance")
+    try:
+        with (
+            patch.object(store, "_setup", new_callable=AsyncMock) as setup,
+            patch.object(store, "_batch", new_callable=AsyncMock, return_value=["value"]),
+        ):
             store.setup()
-
-            # Verify PostgresStore was called with index config
-            mock_pg_class.assert_called_once()
-            call_kwargs = mock_pg_class.call_args[1]
-            assert "index" in call_kwargs
-            assert call_kwargs["index"]["dims"] == 1024
-
-
-def test_databricks_store_warns_when_both_embeddings_and_endpoint_specified(monkeypatch):
-    """Test that a warning is issued when both embeddings and embedding_endpoint are specified."""
-    mock_conn = MagicMock()
-    test_pool = TestConnectionPool(connection_value=mock_conn)
-    monkeypatch.setattr(lakebase, "ConnectionPool", test_pool)
-
-    workspace = _create_mock_workspace()
-
-    mock_embeddings = MagicMock(spec=DatabricksEmbeddings)
-
-    with warnings.catch_warnings(record=True) as w:
-        warnings.simplefilter("always")
-        store = DatabricksStore(
-            instance_name="lakebase-instance",
-            workspace_client=workspace,
-            embeddings=mock_embeddings,
-            embedding_endpoint="databricks-bge-large-en",  # This should be ignored
-            embedding_dims=1024,
-        )
-
-        # Verify warning was issued
-        assert len(w) == 1
-        assert issubclass(w[0].category, UserWarning)
-        assert "Both 'embeddings' and 'embedding_endpoint' were specified" in str(w[0].message)
-
-    # Verify embeddings instance takes precedence
-    assert store.embeddings is mock_embeddings
-    assert store.index_config is not None
-    assert store.index_config["embed"] is mock_embeddings
-
-
-# =============================================================================
-# AsyncDatabricksStore Tests
-# =============================================================================
-
-
-class TestAsyncConnectionPool:
-    """Mock async connection pool for testing."""
-
-    def __init__(self, connection_value="async-conn"):
-        self.connection_value = connection_value
-        self.conninfo = ""
-        self._opened = False
-        self._closed = False
-
-    def __call__(
-        self,
-        *,
-        conninfo,
-        connection_class=None,
-        **kwargs,
-    ):
-        self.conninfo = conninfo
-        return self
-
-    def connection(self):
-        class _AsyncCtx:
-            def __init__(self, outer):
-                self.outer = outer
-
-            async def __aenter__(self):
-                return self.outer.connection_value
-
-            async def __aexit__(self, exc_type, exc, tb):
-                pass
-
-        return _AsyncCtx(self)
-
-    async def open(self):
-        self._opened = True
-
-    async def close(self):
-        self._closed = True
+            assert store.batch([GetOp(("users",), "key")]) == ["value"]
+            setup.assert_awaited_once()
+    finally:
+        store.close()
+    lakebase.return_value.engine.dispose.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_async_databricks_store_configures_lakebase(monkeypatch):
-    mock_conn = MagicMock()
-    test_pool = TestAsyncConnectionPool(connection_value=mock_conn)
-    monkeypatch.setattr(lakebase, "AsyncConnectionPool", test_pool)
-
-    from langgraph.store.postgres import AsyncPostgresStore
-
-    monkeypatch.setattr(AsyncPostgresStore, "setup", MagicMock())
-
-    workspace = _create_mock_workspace()
-
-    store = AsyncDatabricksStore(
-        instance_name="lakebase-instance",
-        workspace_client=workspace,
-    )
-
-    assert (
-        test_pool.conninfo
-        == "dbname=databricks_postgres user=test@databricks.com host=db-host port=5432 sslmode=require"
-    )
-    assert isinstance(store, AsyncDatabricksStore)
-
-    # Without embeddings, index_config should be None
-    assert store.embeddings is None
-    assert store.index_config is None
-
-
-@pytest.mark.asyncio
-async def test_async_databricks_store_context_manager(monkeypatch):
-    """Test async context manager opens and closes the pool."""
-    mock_conn = MagicMock()
-    test_pool = TestAsyncConnectionPool(connection_value=mock_conn)
-    monkeypatch.setattr(lakebase, "AsyncConnectionPool", test_pool)
-
-    workspace = _create_mock_workspace()
-
-    async with AsyncDatabricksStore(
-        instance_name="lakebase-instance",
-        workspace_client=workspace,
-    ) as store:
-        assert test_pool._opened
-        assert not test_pool._closed
-
-    assert test_pool._closed
-
-
-@pytest.mark.asyncio
-async def test_async_databricks_store_with_embedding_endpoint(monkeypatch):
-    """Test that embedding_endpoint creates embeddings and index_config."""
-    mock_conn = MagicMock()
-    test_pool = TestAsyncConnectionPool(connection_value=mock_conn)
-    monkeypatch.setattr(lakebase, "AsyncConnectionPool", test_pool)
-
-    from langgraph.store.postgres import AsyncPostgresStore
-
-    monkeypatch.setattr(AsyncPostgresStore, "setup", MagicMock())
-
-    workspace = _create_mock_workspace()
-
-    with patch.object(DatabricksEmbeddings, "__init__", return_value=None) as mock_init:
-        store = AsyncDatabricksStore(
-            instance_name="lakebase-instance",
-            workspace_client=workspace,
-            embedding_endpoint="databricks-bge-large-en",
-            embedding_dims=1024,
-        )
-
-        mock_init.assert_called_once_with(endpoint="databricks-bge-large-en")
-
-    assert store.embeddings is not None
-    assert store.index_config is not None
-    assert store.index_config["dims"] == 1024
-    assert store.index_config["embed"] is store.embeddings
-    assert store.index_config["fields"] == ["$"]
-
-
-@pytest.mark.asyncio
-async def test_async_databricks_store_embedding_endpoint_requires_dims(monkeypatch):
-    """Test that embedding_dims is required when embedding_endpoint is specified."""
-    mock_conn = MagicMock()
-    test_pool = TestAsyncConnectionPool(connection_value=mock_conn)
-    monkeypatch.setattr(lakebase, "AsyncConnectionPool", test_pool)
-
-    workspace = _create_mock_workspace()
-
-    with pytest.raises(ValueError, match="embedding_dims is required"):
-        AsyncDatabricksStore(
-            instance_name="lakebase-instance",
-            workspace_client=workspace,
-            embedding_endpoint="databricks-bge-large-en",
-        )
-
-
-@pytest.mark.asyncio
-async def test_async_databricks_store_with_store_passes_index_config(monkeypatch):
-    """Test that _with_store passes index_config to AsyncPostgresStore when configured."""
-    import asyncio
-
-    mock_conn = MagicMock()
-    test_pool = TestAsyncConnectionPool(connection_value=mock_conn)
-    monkeypatch.setattr(lakebase, "AsyncConnectionPool", test_pool)
-
-    workspace = _create_mock_workspace()
-
-    with patch.object(DatabricksEmbeddings, "__init__", return_value=None):
-        store = AsyncDatabricksStore(
-            instance_name="lakebase-instance",
-            workspace_client=workspace,
-            embedding_endpoint="databricks-bge-large-en",
-            embedding_dims=1024,
-        )
-
-    mock_pg_store = MagicMock()
-    future = asyncio.Future()
-    future.set_result(None)
-    mock_pg_store.setup = MagicMock(return_value=future)
-
-    with patch(
-        "databricks_langchain.store.AsyncPostgresStore", return_value=mock_pg_store
-    ) as mock_pg_class:
-        await store.setup()
-
-        # Verify AsyncPostgresStore was called with index config
-        mock_pg_class.assert_called_once()
-        call_kwargs = mock_pg_class.call_args[1]
-        assert "index" in call_kwargs
-        assert call_kwargs["index"]["dims"] == 1024
-
-
-@pytest.mark.asyncio
-async def test_async_databricks_store_warns_when_both_embeddings_and_endpoint_specified(
-    monkeypatch,
-):
-    """Test that a warning is issued when both embeddings and embedding_endpoint are specified."""
-    mock_conn = MagicMock()
-    test_pool = TestAsyncConnectionPool(connection_value=mock_conn)
-    monkeypatch.setattr(lakebase, "AsyncConnectionPool", test_pool)
-
-    workspace = _create_mock_workspace()
-
-    mock_embeddings = MagicMock(spec=DatabricksEmbeddings)
-
-    with warnings.catch_warnings(record=True) as w:
-        warnings.simplefilter("always")
-        store = AsyncDatabricksStore(
-            instance_name="lakebase-instance",
-            workspace_client=workspace,
-            embeddings=mock_embeddings,
-            embedding_endpoint="databricks-bge-large-en",  # This should be ignored
-            embedding_dims=1024,
-        )
-
-        # Verify warning was issued
-        assert len(w) == 1
-        assert issubclass(w[0].category, UserWarning)
-        assert "Both 'embeddings' and 'embedding_endpoint' were specified" in str(w[0].message)
-
-    # Verify embeddings instance takes precedence
-    assert store.embeddings is mock_embeddings
-    assert store.index_config is not None
-    assert store.index_config["embed"] is mock_embeddings
-
-
-@pytest.mark.asyncio
-async def test_async_databricks_store_connection(monkeypatch):
-    """Test getting a connection from the async store's pool."""
-    mock_conn = MagicMock()
-    test_pool = TestAsyncConnectionPool(connection_value=mock_conn)
-    monkeypatch.setattr(lakebase, "AsyncConnectionPool", test_pool)
-
-    workspace = _create_mock_workspace()
-
-    async with AsyncDatabricksStore(
-        instance_name="lakebase-instance",
-        workspace_client=workspace,
-    ) as store:
-        async with store._lakebase.connection() as conn:
-            assert conn == mock_conn
-
-
-# =============================================================================
-# Autoscaling (project/branch) Tests
-# =============================================================================
-
-
-def _create_autoscaling_workspace():
-    """Helper to create a mock workspace client for autoscaling mode."""
-    workspace = MagicMock()
-    workspace.current_user.me.return_value = MagicMock(user_name="test@databricks.com")
-    workspace.postgres.generate_database_credential.return_value = MagicMock(
-        token="autoscaling-token"
-    )
-    rw_endpoint = MagicMock()
-    rw_endpoint.name = "projects/p/branches/b/endpoints/rw"
-    rw_endpoint.status.endpoint_type = "READ_WRITE"
-    rw_endpoint.status.hosts.host = "auto-db-host"
-    workspace.postgres.list_endpoints.return_value = [rw_endpoint]
-    return workspace
-
-
-def test_databricks_store_autoscaling_configures_lakebase(monkeypatch):
-    """Test that DatabricksStore with project/branch uses autoscaling path."""
-    mock_conn = MagicMock()
-    test_pool = TestConnectionPool(connection_value=mock_conn)
-    monkeypatch.setattr(lakebase, "ConnectionPool", test_pool)
-
-    workspace = _create_autoscaling_workspace()
-
-    store = DatabricksStore(
-        project="my-project",
-        branch="my-branch",
-        workspace_client=workspace,
-    )
-
-    assert "host=auto-db-host" in test_pool.conninfo
-    assert store._lakebase._is_autoscaling is True
-    workspace.postgres.list_endpoints.assert_called_once_with(
-        parent="projects/my-project/branches/my-branch"
-    )
-
-
-def test_databricks_store_provisioned_uses_provisioned_path(monkeypatch):
-    """Test that DatabricksStore with instance_name uses provisioned path."""
-    mock_conn = MagicMock()
-    test_pool = TestConnectionPool(connection_value=mock_conn)
-    monkeypatch.setattr(lakebase, "ConnectionPool", test_pool)
-
-    workspace = _create_mock_workspace()
-
-    store = DatabricksStore(
-        instance_name="lakebase-instance",
-        workspace_client=workspace,
-    )
-
-    assert "host=db-host" in test_pool.conninfo
-    assert store._lakebase._is_autoscaling is False
-    workspace.database.get_database_instance.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_async_databricks_store_autoscaling_configures_lakebase(monkeypatch):
-    """Test that AsyncDatabricksStore with project/branch uses autoscaling path."""
-    mock_conn = MagicMock()
-    test_pool = TestAsyncConnectionPool(connection_value=mock_conn)
-    monkeypatch.setattr(lakebase, "AsyncConnectionPool", test_pool)
-
-    workspace = _create_autoscaling_workspace()
-
-    store = AsyncDatabricksStore(
-        project="my-project",
-        branch="my-branch",
-        workspace_client=workspace,
-    )
-
-    assert "host=auto-db-host" in test_pool.conninfo
-    assert store._lakebase._is_autoscaling is True
-
-
-@pytest.mark.asyncio
-async def test_async_databricks_store_autoscaling_context_manager(monkeypatch):
-    """Test autoscaling async store context manager opens and closes the pool."""
-    mock_conn = MagicMock()
-    test_pool = TestAsyncConnectionPool(connection_value=mock_conn)
-    monkeypatch.setattr(lakebase, "AsyncConnectionPool", test_pool)
-
-    workspace = _create_autoscaling_workspace()
-
-    async with AsyncDatabricksStore(
-        project="my-project",
-        branch="my-branch",
-        workspace_client=workspace,
-    ) as store:
-        assert test_pool._opened
-        assert store._lakebase._is_autoscaling is True
-
-    assert test_pool._closed
-
-
-# =============================================================================
-# Validation: missing parameters
-# =============================================================================
-
-
-def test_databricks_store_no_params_raises_error(monkeypatch):
-    """DatabricksStore with no connection parameters raises ValueError."""
-    test_pool = TestConnectionPool()
-    monkeypatch.setattr(lakebase, "ConnectionPool", test_pool)
-
-    workspace = _create_mock_workspace()
-
-    with pytest.raises(ValueError, match="Must provide either 'instance_name'"):
-        DatabricksStore(workspace_client=workspace)
-
-
-def test_databricks_store_only_branch_raises_error(monkeypatch):
-    """DatabricksStore with only branch (no project) raises ValueError."""
-    test_pool = TestConnectionPool()
-    monkeypatch.setattr(lakebase, "ConnectionPool", test_pool)
-
-    workspace = _create_mock_workspace()
-
-    with pytest.raises(ValueError, match="'project' is required"):
-        DatabricksStore(branch="my-branch", workspace_client=workspace)
-
-
-@pytest.mark.asyncio
-async def test_async_databricks_store_no_params_raises_error(monkeypatch):
-    """AsyncDatabricksStore with no connection parameters raises ValueError."""
-    test_pool = TestAsyncConnectionPool()
-    monkeypatch.setattr(lakebase, "AsyncConnectionPool", test_pool)
-
-    workspace = _create_mock_workspace()
-
-    with pytest.raises(ValueError, match="Must provide either 'instance_name'"):
-        AsyncDatabricksStore(workspace_client=workspace)
-
-
-# =============================================================================
-# Autoscaling: autoscaling_endpoint Tests
-# =============================================================================
-
-
-def _create_endpoint_workspace():
-    """Helper to create a mock workspace client for autoscaling_endpoint mode."""
-    workspace = MagicMock()
-    workspace.current_user.me.return_value = MagicMock(user_name="test@databricks.com")
-    workspace.postgres.generate_database_credential.return_value = MagicMock(token="endpoint-token")
-    ep = MagicMock()
-    ep.status.hosts.host = "ep-db-host"
-    workspace.postgres.get_endpoint.return_value = ep
-    return workspace
-
-
-def test_databricks_store_autoscaling_endpoint(monkeypatch):
-    """DatabricksStore with autoscaling_endpoint resolves host via get_endpoint."""
-    mock_conn = MagicMock()
-    test_pool = TestConnectionPool(connection_value=mock_conn)
-    monkeypatch.setattr(lakebase, "ConnectionPool", test_pool)
-
-    workspace = _create_endpoint_workspace()
-
-    store = DatabricksStore(
-        autoscaling_endpoint="projects/p/branches/b/endpoints/ep1",
-        workspace_client=workspace,
-    )
-
-    assert "host=ep-db-host" in test_pool.conninfo
-    assert store._lakebase._is_autoscaling is True
-    workspace.postgres.get_endpoint.assert_called_once_with(
-        name="projects/p/branches/b/endpoints/ep1"
-    )
-
-
-@pytest.mark.asyncio
-async def test_async_databricks_store_autoscaling_endpoint(monkeypatch):
-    """AsyncDatabricksStore with autoscaling_endpoint resolves host via get_endpoint."""
-    mock_conn = MagicMock()
-    test_pool = TestAsyncConnectionPool(connection_value=mock_conn)
-    monkeypatch.setattr(lakebase, "AsyncConnectionPool", test_pool)
-
-    workspace = _create_endpoint_workspace()
-
-    store = AsyncDatabricksStore(
-        autoscaling_endpoint="projects/p/branches/b/endpoints/ep1",
-        workspace_client=workspace,
-    )
-
-    assert "host=ep-db-host" in test_pool.conninfo
-    assert store._lakebase._is_autoscaling is True
-
-
-# =============================================================================
-# Autoscaling: branch as resource path Tests
-# =============================================================================
-
-
-def test_databricks_store_branch_resource_path(monkeypatch):
-    """DatabricksStore with branch as full resource path (no project needed)."""
-    mock_conn = MagicMock()
-    test_pool = TestConnectionPool(connection_value=mock_conn)
-    monkeypatch.setattr(lakebase, "ConnectionPool", test_pool)
-
-    workspace = _create_autoscaling_workspace()
-
-    store = DatabricksStore(
-        branch="projects/my-project/branches/my-branch",
-        workspace_client=workspace,
-    )
-
-    assert "host=auto-db-host" in test_pool.conninfo
-    assert store._lakebase._is_autoscaling is True
-    workspace.postgres.list_endpoints.assert_called_once_with(
-        parent="projects/my-project/branches/my-branch"
-    )
-
-
-@pytest.mark.asyncio
-async def test_async_databricks_store_branch_resource_path(monkeypatch):
-    """AsyncDatabricksStore with branch as full resource path (no project needed)."""
-    mock_conn = MagicMock()
-    test_pool = TestAsyncConnectionPool(connection_value=mock_conn)
-    monkeypatch.setattr(lakebase, "AsyncConnectionPool", test_pool)
-
-    workspace = _create_autoscaling_workspace()
-
-    store = AsyncDatabricksStore(
-        branch="projects/my-project/branches/my-branch",
-        workspace_client=workspace,
-    )
-
-    assert "host=auto-db-host" in test_pool.conninfo
-    assert store._lakebase._is_autoscaling is True
-
-
-# =============================================================================
-# Schema Tests
-# =============================================================================
-
-
-def test_databricks_store_setup_calls_create_schema(monkeypatch):
-    """DatabricksStore.setup() delegates schema creation to LakebaseClient.create_schema()."""
-    test_pool = TestConnectionPool()
-    monkeypatch.setattr(lakebase, "ConnectionPool", test_pool)
-
-    from langgraph.store.postgres import PostgresStore
-
-    monkeypatch.setattr(PostgresStore, "setup", MagicMock())
-
-    mock_create_schema = MagicMock()
+async def test_async_store_batch_and_close(lakebase):
+    async with AsyncDatabricksStore(instance_name="instance") as store:
+        with (
+            patch.object(store, "_setup", new_callable=AsyncMock) as setup,
+            patch.object(store, "_batch", new_callable=AsyncMock, return_value=["value"]),
+        ):
+            await store.setup()
+            assert await store.abatch([GetOp(("users",), "key")]) == ["value"]
+            setup.assert_awaited_once()
+    lakebase.return_value.engine.dispose.assert_awaited_once()
+
+
+def test_pool_options_are_mapped_and_unknown_options_fail(monkeypatch):
+    pytest.importorskip("asyncpg")
+    pytest.importorskip("greenlet")
+    pytest.importorskip("sqlalchemy.ext.asyncio")
+    factory = MagicMock()
+    monkeypatch.setattr("databricks_langchain._lakebase_async.AsyncLakebaseSQLAlchemy", factory)
+    configure_idle = MagicMock()
     monkeypatch.setattr(
-        "databricks_langchain.store.LakebaseClient.create_schema", mock_create_schema
+        "databricks_langchain._lakebase_async._configure_idle_timeout", configure_idle
     )
-
-    workspace = _create_mock_workspace()
-
-    store = DatabricksStore(
-        instance_name="lakebase-instance",
-        workspace_client=workspace,
-        schema="my_schema",
-    )
-    store.setup()
-
-    mock_create_schema.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_async_databricks_store_setup_calls_create_schema(monkeypatch):
-    """AsyncDatabricksStore.setup() delegates schema creation to LakebaseClient.acreate_schema()."""
-    from unittest.mock import AsyncMock
-
-    test_pool = TestAsyncConnectionPool()
-    monkeypatch.setattr(lakebase, "AsyncConnectionPool", test_pool)
-
-    from langgraph.store.postgres import AsyncPostgresStore
-
-    monkeypatch.setattr(AsyncPostgresStore, "setup", AsyncMock())
-
-    mock_acreate_schema = AsyncMock()
-    monkeypatch.setattr(
-        "databricks_langchain.store.LakebaseClient.acreate_schema", mock_acreate_schema
-    )
-
-    workspace = _create_mock_workspace()
-
-    store = AsyncDatabricksStore(
-        instance_name="lakebase-instance",
-        workspace_client=workspace,
-        schema="my_schema",
-    )
-    await store.setup()
-
-    mock_acreate_schema.assert_called_once()
+    make_lakebase(instance_name="instance", min_size=2, max_size=5, timeout=7)
+    assert factory.call_args.kwargs == {
+        "driver": "asyncpg",
+        "instance_name": "instance",
+        "pool_size": 2,
+        "max_overflow": 3,
+        "pool_timeout": 7,
+    }
+    with pytest.raises(TypeError, match="Unsupported Lakebase pool options: configure"):
+        make_lakebase(instance_name="instance", configure=object())
+    make_lakebase(instance_name="instance", max_idle=12, max_lifetime=600)
+    assert factory.call_args.kwargs["pool_size"] == 1
+    assert factory.call_args.kwargs["max_overflow"] == 9
+    assert factory.call_args.kwargs["pool_recycle"] == 600
+    configure_idle.assert_called_with(factory.return_value, 12, close_on_checkin=False)
+    with pytest.raises(ValueError, match="max_size"):
+        make_lakebase(instance_name="instance", min_size=0, max_size=None)

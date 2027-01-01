@@ -55,3 +55,26 @@ This project is licensed under the [MIT License](LICENSE).
 
 Thank you for using Databricks LangChain!
 
+# PostgreSQL checkpointing and memory
+
+Install `databricks-langchain[memory]` to use `CheckpointSaver`,
+`AsyncCheckpointSaver`, `DatabricksStore`, and `AsyncDatabricksStore`
+with Lakebase. Call `setup()` before the first operation. The asynchronous
+classes support async context managers, and the synchronous checkpoint saver
+supports a context manager. Call `close()` on a synchronous store when finished.
+
+These classes use asyncpg and implement LangGraph's base checkpoint and store
+interfaces. Existing LangGraph PostgreSQL checkpoint and store tables are used
+directly. They no longer inherit LangGraph's psycopg-specific PostgreSQL
+classes or expose their underlying pools. The common `min_size`, `max_size`,
+and `timeout` pool options map to SQLAlchemy pool settings. `max_lifetime`
+limits connection age, capped at the 14-minute OAuth recycle interval, and
+`max_idle` expires idle connections when they are next checked out. Setting
+`min_size=0` closes each connection when returned while retaining the `max_size`
+concurrency limit. Driver-specific
+callbacks such as `configure` are unsupported and raise an error. Semantic search
+requires the PostgreSQL vector extension.
+For TTL-enabled stores, call `sweep_ttl()` periodically to remove expired
+items, and use `ttl={"omit_expired": True}` to hide expired items before a
+sweep. The async store's `sweep_ttl()` must be awaited.
+
