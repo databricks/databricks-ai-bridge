@@ -21,6 +21,8 @@ as `[agent].deployment_name` and prints it as `Deploy name`; from the project di
 `agentbricks deploy` uses it.
 Provisioning takes real time; do not start repeated deployments merely because one is still running.
 Inspect `agentbricks deployments get <app-name>` or logs for a failed deployment before retrying.
+`agentbricks deployments logs <app-name>` keeps streaming until interrupted; from a non-interactive
+shell, add `--no-follow` to print the recent lines and exit.
 
 Deploy output includes an Agent details management link when the workspace's Agent Memory
 Sessions beta and new Agents UI are both enabled. JSON exposes it as `details_url`; `url` remains

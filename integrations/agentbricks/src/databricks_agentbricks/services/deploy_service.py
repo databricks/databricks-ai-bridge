@@ -346,7 +346,7 @@ def _not_answering(name: str, last: ProbeResult) -> AgentCliError:
     last_seen = f" (last: {last.detail})" if last.detail else ""
     return AgentCliError(
         f"Agent '{name}' didn't answer within {format_elapsed(_READY_TIMEOUT_S)}{last_seen}.",
-        hint=f"check `agentbricks deployments logs {name}`, fix the cause, then re-run "
+        hint=f"check `agentbricks deployments logs {name} --no-follow`, fix the cause, then re-run "
         "`agentbricks deploy`",
     )
 
@@ -418,9 +418,9 @@ class DeployService:
         """One deployment's raw Apps payload."""
         return self._apps_client.get(name)
 
-    def logs(self, name: DeploymentName) -> None:
-        """Stream the deployment's logs to the terminal until the user interrupts."""
-        self._apps_client.stream_logs(name)
+    def logs(self, name: DeploymentName, *, follow: bool = True) -> None:
+        """Print the deployment's recent logs, then stream new lines until interrupted if ``follow``."""
+        self._apps_client.stream_logs(name, follow=follow)
 
     def start(self, name: DeploymentName) -> None:
         """Start a stopped deployment's compute. Unconfirmed: starting one destroys nothing."""
