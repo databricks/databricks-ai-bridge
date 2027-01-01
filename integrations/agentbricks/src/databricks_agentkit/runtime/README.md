@@ -17,13 +17,14 @@ managed servers receive a Lakebase-backed Runtime Store. Register a recovery han
 can restart interrupted app-auth work and mark interrupted request-user work failed.
 `DurableAgentServer` is a FastAPI application: you can add custom endpoints alongside the invocation API.
 
-If any configured tool uses `auth = "user"`, trusted Databricks Apps ingress headers supply a
-process-local credential for the first execution attempt. Synchronous, streaming, and background
-requests continue through the normal Runtime queue and Runtime Store. Admission reserves the receiving
-worker, so another replica cannot claim queued work through normal scheduling. The store contains token-free
-request state, events, and results; it never contains the forwarded credential. A replacement
-attempt after failure recovery stops before agent code runs because the original credential is no
-longer available.
+On Databricks Apps, each invocation requires user credentials if a managed tool uses `auth = "user"` or
+`[auth.user]` sets `required = true`, even with only app-auth tools. Trusted Apps ingress
+headers supply a process-local credential for the first execution attempt.
+Synchronous, streaming, and background requests continue through the normal Runtime queue and
+Runtime Store. Admission reserves the receiving worker, so another replica cannot claim queued
+work through normal scheduling. The store saves request state, events, and results without the
+forwarded credential. A replacement attempt after failure recovery stops before agent code runs
+because the original credential is no longer available.
 
 **Your own server (`server = "custom"`).** Keep your existing HTTP server, or scaffold a minimal
 FastAPI server with `agentbricks init --server custom`. You own the endpoints, request and response
@@ -273,8 +274,12 @@ stale active attempts can transfer within the same recovery group; app-auth call
 handler. OBO takeover fails with `MCP_USER_AUTH_RECOVERY_UNSUPPORTED`, even before the first attempt.
 
 Reconnecting replays saved events; it does not restore execution credentials. Fresh credentials on
-an idempotent retry do not authorize recovery. Generated adapters also reject OBO approval/resume
-with `MCP_USER_AUTH_HITL_UNSUPPORTED`.
+an idempotent retry do not authorize recovery.
+
+For a pending approval, the same signed-in user can resume a saved interruption in the current
+LangGraph and OpenAI Agents templates. Submit the decision with a new invocation `id` and the
+same `session_id`. This invocation uses its own request credentials. Bind a Session Store to keep
+the paused state across worker restarts. The Runtime Store alone does not preserve that state.
 
 Schema additions are automatic. Upgrade every replica sharing the store before relying on affinity.
 See [worker affinity and request auth](ARCHITECTURE.md#worker-affinity-and-request-auth) for the
