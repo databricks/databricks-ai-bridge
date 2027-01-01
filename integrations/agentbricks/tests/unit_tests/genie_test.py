@@ -11,6 +11,8 @@ SPACE = "a" * 32
 CONVERSATION = "b" * 32
 MESSAGE = "c" * 32
 ATTACHMENT = "d" * 32
+# The Genie UI path; the REST API path (/genie/spaces/.../conversations/...) is Page Not Found.
+DEEP_LINK = f"https://example.databricks.com/genie/rooms/{SPACE}/chats/{CONVERSATION}"
 
 
 def _response(**values):
@@ -76,7 +78,7 @@ async def test_ask_starts_and_returns_grounded_answer(client):
     assert answer["attachments"][0]["text"]["content"] == "42"
     assert answer["conversation_id"] == CONVERSATION
     assert answer["message_id"] == MESSAGE
-    assert CONVERSATION in answer["deep_link"]
+    assert answer["deep_link"] == DEEP_LINK
 
 
 @pytest.mark.asyncio
@@ -206,7 +208,7 @@ async def test_setup_and_submission_are_deducted_from_poll_budget(
     assert answer["timed_out"] is True
     assert answer["conversation_id"] == CONVERSATION
     assert answer["message_id"] == MESSAGE
-    assert CONVERSATION in answer["deep_link"]
+    assert answer["deep_link"] == DEEP_LINK
     assert not answer.get("indeterminate_submission")
     assert deadline.budgets == pytest.approx([0.06, 0.02])
     submit.assert_called_once()

@@ -154,8 +154,9 @@ class GenieAgent:
             "space_id": self.space_id,
             "conversation_id": conversation_id,
             "message_id": message_id,
-            "deep_link": f"{client.config.host.rstrip('/')}/genie/spaces/{self.space_id}"
-            f"/conversations/{conversation_id}",
+            # The Genie UI path, not the REST API path (/api/2.0/genie/spaces/...).
+            "deep_link": f"{client.config.host.rstrip('/')}/genie/rooms/{self.space_id}"
+            f"/chats/{conversation_id}",
         }
 
     async def _wait(
