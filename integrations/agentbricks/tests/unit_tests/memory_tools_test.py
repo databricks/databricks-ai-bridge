@@ -45,7 +45,16 @@ class FakeMemoryApi:
         return name
 
     def create_memory_entry(
-        self, store, actor_id, path, *, content=None, description=None, session_id=None, **_
+        self,
+        store,
+        actor_id,
+        path,
+        *,
+        content=None,
+        description=None,
+        session_id=None,
+        source_type=None,
+        **_,
     ):
         self.calls.append("create")
         for entry in self.entries.values():
@@ -58,6 +67,8 @@ class FakeMemoryApi:
         name = self.seed(
             path, content, actor_id=actor_id, session_id=session_id, description=description
         )
+        if source_type is not None:
+            self.entries[name]["source_type"] = source_type
         return dict(self.entries[name])
 
     def list_memory_entries(self, store, actor_id, *, path=None, page_token=None, **_):
@@ -199,6 +210,29 @@ async def test_facts_with_a_shared_prefix_append_to_one_topic_file(framework, ap
     assert entry["content"] == "User prefers email.\nUser prefers dark mode."
     assert entry["actor_id"] == "alice"
     assert "session_id" not in entry
+
+
+@pytest.mark.asyncio
+async def test_remember_attributes_conversation_tool_creates_to_agent(framework, api):
+    remember = _tools(framework)["remember"]
+
+    await _invoke(remember, {"fact": "User prefers email.", "topic": "preferences"}, framework)
+
+    (entry,) = api.entries.values()
+    assert entry["source_type"] == "MANAGED_MEMORY_ENTRY_SOURCE_TYPE_AGENT"
+
+
+@pytest.mark.asyncio
+async def test_remember_appends_without_changing_an_existing_source(framework, api):
+    name = api.seed("/preferences.md", "User prefers email.")
+    api.entries[name]["source_type"] = "MANAGED_MEMORY_ENTRY_SOURCE_TYPE_UNSPECIFIED"
+    remember = _tools(framework)["remember"]
+
+    await _invoke(remember, {"fact": "User prefers dark mode.", "topic": "preferences"}, framework)
+
+    assert api.calls == ["create", "list", "update"]
+    assert api.entries[name]["content"] == "User prefers email.\nUser prefers dark mode."
+    assert api.entries[name]["source_type"] == "MANAGED_MEMORY_ENTRY_SOURCE_TYPE_UNSPECIFIED"
 
 
 @pytest.mark.asyncio

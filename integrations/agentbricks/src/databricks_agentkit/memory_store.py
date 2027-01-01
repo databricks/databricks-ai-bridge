@@ -151,12 +151,13 @@ class MemoryStore:
         description: Optional[str] = None,
         session_id: Optional[str] = None,
         append: bool = False,
+        source_type: Optional[str] = None,
     ) -> Memory:
         """Create the memory at ``(actor_id, session_id, path)``, or update it if one exists.
 
         An existing memory's content is replaced, or with ``append`` gains ``content`` as new lines
         unless those lines are already present, so a retried append is a no-op. An omitted
-        ``description`` keeps the existing one.
+        ``description`` keeps the existing one. ``source_type`` applies only when creating a memory.
 
         The API has no atomic upsert, so this creates and, on conflict, looks up and updates:
         concurrent writers to the same path can overwrite each other, and an append is a
@@ -170,6 +171,7 @@ class MemoryStore:
             description=description,
             session_id=session_id,
             append=append,
+            source_type=source_type,
         )
 
     def list(
