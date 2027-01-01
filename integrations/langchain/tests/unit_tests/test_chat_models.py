@@ -575,6 +575,7 @@ def test_chat_model_bind_tools(llm: ChatDatabricks) -> None:
         ("required", "required"),
         # "any" should be replaced with "required"
         ("any", "required"),
+        (True, "required"),
         ("GetWeather", {"type": "function", "function": {"name": "GetWeather"}}),
         (
             {"type": "function", "function": {"name": "GetWeather"}},
