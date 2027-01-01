@@ -336,6 +336,10 @@ class AgentBricksCommand(_FlushEpilog, click.Command):
             return
 
 
+class AgentBricksPassthroughCommand(AgentBricksCommand):
+    """Leaf whose option and help behavior belongs to a delegated command."""
+
+
 class AgentBricksContext(click.Context):
     """Context that renders help through `AgentBricksHelpFormatter`."""
 
@@ -396,6 +400,9 @@ def _upgrade(command: click.Command) -> None:
     else:
         if not isinstance(command, AgentBricksCommand):
             command.__class__ = AgentBricksCommand
+    # Delegated leaves own their option and help contract, including `-o/--output`.
+    if isinstance(command, AgentBricksPassthroughCommand):
+        return
     # Accept `-o/--output` after any command or group name, unless it already defines the option.
     taken = {opt for param in command.params for opt in param.opts}
     if not taken & {"-o", "--output"}:
